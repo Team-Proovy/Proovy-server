@@ -188,7 +188,12 @@ class StagingKakaoOnlyStartupTest {
                             .findByProviderAndProviderUserId(OAuthProvider.KAKAO, "123456789"))
                             .thenReturn(Optional.of(existingUser));
                     when(ctx.getBean(JwtTokenProvider.class).generateTokens(anyLong()))
-                            .thenReturn(new TokenDto("Bearer", "jwt-access", "jwt-refresh", 3600L));
+                            .thenReturn(TokenDto.builder()
+                                    .accessToken("jwt-access")
+                                    .refreshToken("jwt-refresh")
+                                    .accessTokenExpiresIn(3600L)
+                                    .refreshTokenExpiresIn(604800L)
+                                    .build());
                     when(ctx.getBean(RefreshTokenRepository.class).save(any())).thenAnswer(i -> i.getArgument(0));
 
                     LoginResponse loginResponse = authService.kakaoLogin(new KakaoLoginRequest("kakao-auth-code"));

@@ -80,8 +80,12 @@ jobs:
             OAUTH_NAVER_ENABLED="false"
           fi
 
-          if [[ ! "$CORS_ORIGIN" =~ ^https://[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?(:[0-9]{1,5})?$ ]]; then
+          if [[ ! "$CORS_ORIGIN" =~ ^https://[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?(:([0-9]{1,5}))?$ ]]; then
             echo "::error::CORS_ALLOWED_ORIGIN must be a single exact https://host[:port] origin without path, query, comma, or wildcard: $CORS_ORIGIN"
+            exit 1
+          fi
+          if [[ -n "${BASH_REMATCH[3]}" ]] && (( 10#${BASH_REMATCH[3]} < 1 || 10#${BASH_REMATCH[3]} > 65535 )); then
+            echo "::error::CORS_ALLOWED_ORIGIN port out of range (1..65535): $CORS_ORIGIN"
             exit 1
           fi
 
@@ -188,7 +192,26 @@ jobs:
             --project "${{ steps.config.outputs.project_id }}" \
             --to-revisions "${REV_NAME}=100"
 
-          gcloud run revisions describe "${REV_NAME}" \
+          REV_READY="$(gcloud run revisions describe "${REV_NAME}" \
             --region "${{ env.GCP_REGION }}" \
             --project "${{ steps.config.outputs.project_id }}" \
-            --format='value(status.conditions[0].status)'
+            --format='value(status.conditions[?type="Ready"].status)')"
+          if [[ "$REV_READY" != "True" ]]; then
+            echo "::error::Deployed revision ${REV_NAME} Ready condition is '${REV_READY}', expected 'True'."
+            exit 1
+          fi
+
+          TRAFFIC_JSON="$(gcloud run services describe "${{ env.SERVICE_NAME }}" \
+            --region "${{ env.GCP_REGION }}" \
+            --project "${{ steps.config.outputs.project_id }}" \
+            --format='json(status.traffic)')"
+          python3 -c '
+          import json, sys
+          rev = sys.argv[1]
+          traffic = json.loads(sys.argv[2]).get("status", {}).get("traffic", [])
+          target = [t for t in traffic if t.get("revisionName") == rev]
+          others = [t for t in traffic if t.get("revisionName") != rev and t.get("percent", 0) > 0]
+          if not target or target[0].get("percent") != 100 or others:
+              print(f"Unexpected Cloud Run traffic split for {rev}: {traffic}", file=sys.stderr)
+              sys.exit(1)
+          ' "${REV_NAME}" "${TRAFFIC_JSON}"
