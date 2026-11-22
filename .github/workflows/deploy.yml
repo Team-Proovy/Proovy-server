@@ -16,9 +16,11 @@ permissions:
   contents: read
   id-token: write
 
+# Serialize deployments per environment so concurrent runs do not race on
+# Cloud Run service state or traffic routing; never cancel an in-flight rollout.
 concurrency:
-  group: backend-deploy-${{ inputs.environment }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: backend-deploy-${{ inputs.environment }}
+  cancel-in-progress: false
 
 jobs:
   deploy:
@@ -78,8 +80,8 @@ jobs:
             OAUTH_NAVER_ENABLED="false"
           fi
 
-          if [[ "$CORS_ORIGIN" == *"*"* ]]; then
-            echo "::error::Wildcard CORS_ALLOWED_ORIGIN is forbidden."
+          if [[ ! "$CORS_ORIGIN" =~ ^https://[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?(:[0-9]{1,5})?$ ]]; then
+            echo "::error::CORS_ALLOWED_ORIGIN must be a single exact https://host[:port] origin without path, query, comma, or wildcard: $CORS_ORIGIN"
             exit 1
           fi
 
@@ -104,30 +106,36 @@ jobs:
       - name: Set up Cloud SDK
         uses: google-github-actions/setup-gcloud@v2
 
-      - name: Resolve Cloud Run service URLs
+      - name: Resolve and verify Cloud Run service URLs
         id: urls
         run: |
-          BRAIN_URL="${{ vars.BRAIN_URL || '' }}"
-          if [[ -z "$BRAIN_URL" ]]; then
-            BRAIN_URL="$(gcloud run services describe "${{ env.BRAIN_SERVICE_NAME }}" \
-              --region="${{ env.GCP_REGION }}" \
-              --project="${{ steps.config.outputs.project_id }}" \
-              --format='value(status.url)')"
-          fi
-          SERVER_URL="${{ vars.SERVER_URL || '' }}"
-          if [[ -z "$SERVER_URL" ]]; then
-            SERVER_URL="$(gcloud run services describe "${{ env.SERVICE_NAME }}" \
-              --region="${{ env.GCP_REGION }}" \
-              --project="${{ steps.config.outputs.project_id }}" \
-              --format='value(status.url)')"
-          fi
-          if [[ -z "$BRAIN_URL" || -z "$SERVER_URL" ]]; then
+          ACTUAL_BRAIN_URL="$(gcloud run services describe "${{ env.BRAIN_SERVICE_NAME }}" \
+            --region="${{ env.GCP_REGION }}" \
+            --project="${{ steps.config.outputs.project_id }}" \
+            --format='value(status.url)')"
+          ACTUAL_SERVER_URL="$(gcloud run services describe "${{ env.SERVICE_NAME }}" \
+            --region="${{ env.GCP_REGION }}" \
+            --project="${{ steps.config.outputs.project_id }}" \
+            --format='value(status.url)')"
+          if [[ -z "$ACTUAL_BRAIN_URL" || -z "$ACTUAL_SERVER_URL" ]]; then
             echo "::error::BRAIN_URL and SERVER_URL could not be resolved from Cloud Run status.url."
             exit 1
           fi
+
+          OVERRIDE_BRAIN_URL="${{ vars.BRAIN_URL || '' }}"
+          if [[ -n "$OVERRIDE_BRAIN_URL" && "$OVERRIDE_BRAIN_URL" != "$ACTUAL_BRAIN_URL" ]]; then
+            echo "::error::vars.BRAIN_URL ($OVERRIDE_BRAIN_URL) does not match Cloud Run status.url ($ACTUAL_BRAIN_URL)."
+            exit 1
+          fi
+          OVERRIDE_SERVER_URL="${{ vars.SERVER_URL || '' }}"
+          if [[ -n "$OVERRIDE_SERVER_URL" && "$OVERRIDE_SERVER_URL" != "$ACTUAL_SERVER_URL" ]]; then
+            echo "::error::vars.SERVER_URL ($OVERRIDE_SERVER_URL) does not match Cloud Run status.url ($ACTUAL_SERVER_URL)."
+            exit 1
+          fi
+
           {
-            echo "brain_url=${BRAIN_URL}"
-            echo "server_url=${SERVER_URL}"
+            echo "brain_url=${ACTUAL_BRAIN_URL}"
+            echo "server_url=${ACTUAL_SERVER_URL}"
           } >> "$GITHUB_OUTPUT"
 
       - name: Configure Docker for Artifact Registry
@@ -148,28 +156,39 @@ jobs:
             SECRETS="${SECRETS},NAVER_CLIENT_ID=naver-client-id:latest,NAVER_CLIENT_SECRET=naver-client-secret:latest,NAVER_REDIRECT_URI=naver-redirect-uri:latest"
           fi
 
+          REV_SUFFIX="${{ github.run_id }}-${{ github.run_attempt }}"
+          REV_NAME="${{ env.SERVICE_NAME }}-${REV_SUFFIX}"
+
           # IAM (public access) is managed by 04-cloud-run-and-hosting.sh;
           # proovyCloudRunDeployer omits run.services.setIamPolicy, so omit IAM flags here.
-          # Enforce service-level --max=1 (plus revision-level --max-instances=1) and
-          # route 100% traffic to the latest single revision to preserve single-coordinator invariant.
+          # --no-cpu-throttling keeps background CPU allocated for the browser-independent RunCoordinator.
+          # Service-level --max=1 (plus revision-level --max-instances=1) and explicit
+          # --to-revisions="${REV_NAME}=100" enforce the Plan 09 single-coordinator invariant.
           gcloud run deploy "${{ env.SERVICE_NAME }}" \
             --image "${{ env.IMAGE }}" \
+            --revision-suffix "${REV_SUFFIX}" \
             --region "${{ env.GCP_REGION }}" \
             --platform managed \
             --service-account "${{ steps.config.outputs.server_sa_email }}" \
             --cpu 1 \
             --memory "${{ steps.config.outputs.memory }}" \
+            --no-cpu-throttling \
             --min "${{ steps.config.outputs.min_instances }}" \
             --max "${{ steps.config.outputs.max_instances }}" \
             --min-instances "${{ steps.config.outputs.min_instances }}" \
             --max-instances "${{ steps.config.outputs.max_instances }}" \
             --concurrency 80 \
             --timeout 960 \
-            --set-env-vars "SPRING_PROFILES_ACTIVE=prod,RUN_COORDINATOR_ENABLED=true,BRAIN_BASE_URL=${{ steps.urls.outputs.brain_url }},BRAIN_AUTH_MODE=id-token,BRAIN_ID_TOKEN_AUDIENCE=${{ steps.urls.outputs.brain_url }},GCS_PROJECT_ID=${{ steps.config.outputs.project_id }},GCS_BUCKET=${{ steps.config.outputs.gcs_bucket }},PROOVY_API_BASE_URL=${{ steps.urls.outputs.server_url }},CORS_ALLOWED_ORIGIN=${{ steps.config.outputs.cors_origin }},REDIS_SSL_ENABLED=true,OAUTH_KAKAO_ENABLED=true,OAUTH_NAVER_ENABLED=${{ steps.config.outputs.oauth_naver_enabled }}" \
+            --set-env-vars "SPRING_PROFILES_ACTIVE=prod,RUN_COORDINATOR_ENABLED=true,BRAIN_BASE_URL=${{ steps.urls.outputs.brain_url }},BRAIN_AUTH_MODE=id-token,BRAIN_ID_TOKEN_AUDIENCE=${{ steps.urls.outputs.brain_url }},GCS_PROJECT_ID=${{ steps.config.outputs.project_id }},GCS_BUCKET=${{ steps.config.outputs.gcs_bucket }},PROOVY_API_BASE_URL=${{ steps.urls.outputs.server_url }},CORS_ALLOWED_ORIGIN=${{ steps.config.outputs.cors_origin }},REDIS_SSL_ENABLED=true,OAUTH_NAVER_ENABLED=${{ steps.config.outputs.oauth_naver_enabled }}" \
             --set-secrets "${SECRETS}" \
             --project "${{ steps.config.outputs.project_id }}"
 
           gcloud run services update-traffic "${{ env.SERVICE_NAME }}" \
             --region "${{ env.GCP_REGION }}" \
             --project "${{ steps.config.outputs.project_id }}" \
-            --to-latest
+            --to-revisions "${REV_NAME}=100"
+
+          gcloud run revisions describe "${REV_NAME}" \
+            --region "${{ env.GCP_REGION }}" \
+            --project "${{ steps.config.outputs.project_id }}" \
+            --format='value(status.conditions[0].status)'

@@ -66,9 +66,7 @@ server:
 gcs:
   project-id: ${GCS_PROJECT_ID}
   bucket: ${GCS_BUCKET:proovy-assets-dev}
-  # 서비스 계정 JSON 키 (문자열 전체). 미설정 시 ADC 사용 (Cloud Run 권장)
-  credentials-json: ${GCS_CREDENTIALS_JSON:}
-  # 로컬 GCS 에뮬레이터 endpoint. 미설정 시 실제 GCS 사용
+  # 로컬 GCS 에뮬레이터 endpoint. 미설정 시 실제 GCS(ADC) 사용
   endpoint: ${GCS_ENDPOINT:}
   read-url-ttl-minutes: ${GCS_READ_URL_TTL_MINUTES:15}
   # 로컬 Docker stack 사진 저장 opt-in 전용. 기본 false에서는 운영 GCS/ADC 경로가 그대로 유지된다.
@@ -84,7 +82,6 @@ gcs:
 # ===============================
 oauth:
   kakao:
-    enabled: ${OAUTH_KAKAO_ENABLED:true}
     client-id: ${KAKAO_CLIENT_ID}
     client-secret: ${KAKAO_CLIENT_SECRET}
     redirect-uri: ${KAKAO_REDIRECT_URI:http://localhost:5173/oauth/kakao/callback}
@@ -184,6 +181,10 @@ spring:
   config:
     activate:
       on-profile: prod
+
+  datasource:
+    # Supabase Session Pooler(IPv4) TLS 연결. 인증서 검증이 구성되면 DB_SSL_MODE=verify-full 사용.
+    url: jdbc:postgresql://${DB_HOST:localhost}:${DB_PORT:5432}/${DB_NAME:proovy}?sslmode=${DB_SSL_MODE:require}
 
   jpa:
     hibernate:

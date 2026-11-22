@@ -16,7 +16,7 @@ import org.junit.jupiter.api.Test;
 class DeployWorkflowHygieneTest {
 
     @Test
-    @DisplayName("deploy.yml은 WIF·단일 coordinator·status.url·기존 IAM 유지를 따르고 구형 키/시크릿을 포함하지 않는다")
+    @DisplayName("deploy.yml은 WIF·단일 coordinator·no-cpu-throttling·환경별 concurrency·status.url·기존 IAM 유지를 따른다")
     void deployWorkflowHasNoStaticKeysOrLegacySecrets() throws IOException {
         Path deployYml = Path.of(".github/workflows/deploy.yml");
         assertThat(deployYml).exists();
@@ -26,21 +26,29 @@ class DeployWorkflowHygieneTest {
                 .contains("workflow_dispatch:")
                 .contains("- staging")
                 .contains("- production")
+                .contains("group: backend-deploy-${{ inputs.environment }}")
+                .contains("cancel-in-progress: false")
                 .contains("inputs.environment == 'staging' || github.ref == 'refs/heads/dev'")
                 .contains("id-token: write")
                 .contains("workload_identity_provider:")
                 .contains("status.url")
+                .contains("OVERRIDE_BRAIN_URL")
+                .contains("OVERRIDE_SERVER_URL")
+                .contains("--no-cpu-throttling")
+                .contains("--revision-suffix")
+                .contains("--to-revisions \"${REV_NAME}=100\"")
                 .contains("BRAIN_AUTH_MODE=id-token")
                 .contains("RUN_COORDINATOR_ENABLED=true")
                 .contains("REDIS_SSL_ENABLED=true")
                 .contains("MIN_INSTANCES=\"0\"")
                 .contains("MAX_INSTANCES=\"1\"")
-                .contains("--max \"${{ steps.config.outputs.max_instances }}\"")
-                .contains("--to-latest");
+                .contains("--max \"${{ steps.config.outputs.max_instances }}\"");
 
         assertThat(content)
                 .doesNotContain("--allow-unauthenticated")
                 .doesNotContain("--no-allow-unauthenticated")
+                .doesNotContain("--to-latest")
+                .doesNotContain("OAUTH_KAKAO_ENABLED")
                 .doesNotContain("GCP_SA_KEY")
                 .doesNotContain("credentials_json")
                 .doesNotContain("GCS_CREDENTIALS_JSON")
@@ -53,10 +61,15 @@ class DeployWorkflowHygieneTest {
     }
 
     @Test
-    @DisplayName("application.yaml prod profile에 구형 api.proovy.ai.kr 기본값이 없다")
-    void applicationYamlHasNoLegacyApiDomainDefault() throws IOException {
+    @DisplayName("application.yaml에 구형 도메인·GCS 키 JSON·미사용 OAUTH_KAKAO_ENABLED가 없다")
+    void applicationYamlHasNoLegacyApiDomainOrGcsCredentialsJson() throws IOException {
         Path appYaml = Path.of("src/main/resources/application.yaml");
         String content = Files.readString(appYaml);
-        assertThat(content).doesNotContain("api.proovy.ai.kr");
+        assertThat(content)
+                .doesNotContain("api.proovy.ai.kr")
+                .doesNotContain("GCS_CREDENTIALS_JSON")
+                .doesNotContain("credentials-json")
+                .doesNotContain("OAUTH_KAKAO_ENABLED")
+                .contains("sslmode=${DB_SSL_MODE:require}");
     }
 }

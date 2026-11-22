@@ -6,7 +6,6 @@ import com.google.cloud.NoCredentials;
 import com.google.cloud.storage.Storage;
 import com.google.cloud.storage.StorageOptions;
 import com.proovy.global.infra.gcs.GcsLocalSigning;
-import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
@@ -46,16 +45,7 @@ public class GcsConfig {
             return builder.build().getService();
         }
 
-        String credentialsJson = properties.credentialsJson();
-        if (credentialsJson != null && !credentialsJson.isBlank()) {
-            ServiceAccountCredentials credentials = ServiceAccountCredentials
-                    .fromStream(new ByteArrayInputStream(
-                            credentialsJson.getBytes(StandardCharsets.UTF_8)));
-            builder.setCredentials(credentials);
-        }
-        // credentialsJson 미설정 시 ADC(Application Default Credentials) 사용
-        // Cloud Run에서는 서비스 계정이 자동 적용됨
-
+        // Cloud Run에서는 연결된 서비스 계정의 ADC(Application Default Credentials)를 사용한다.
         String endpoint = properties.endpoint();
         if (endpoint != null && !endpoint.isBlank()) {
             builder.setHost(endpoint);
@@ -80,10 +70,6 @@ public class GcsConfig {
     }
 
     static String validateLocalEmulatorConfig(GcsProperties properties) {
-        if (properties.credentialsJson() != null && !properties.credentialsJson().isBlank()) {
-            throw new IllegalStateException(
-                    "gcs.credentials-json must not be set when gcs.local-emulator.enabled=true");
-        }
         String endpoint = properties.endpoint();
         if (endpoint == null || endpoint.isBlank()) {
             throw new IllegalStateException(
