@@ -178,15 +178,47 @@ class TurnAttachmentAdmissionPostgresTest {
                 .extracting(e -> ((RunAdmissionRejectedException) e).getErrorCode())
                 .isEqualTo(ErrorCode.RUN4221);
 
-        // 차감 실패(RUN4021) 롤백 시 staging 귀속도 함께 롤백되어 이후 정상 접수 가능해야 한다
+        // 차감 실패(RUN4021) 롤백 시 staging 귀속·메시지·run이 남지 않고 이후 잔액 충전 후 동일 UUID로 재접수 가능해야 한다
+        Asset bobAsset = Asset.builder()
+                .userId(BOB)
+                .noteId(BOB_NOTE)
+                .purpose(AssetPurpose.TURN_ATTACHMENT)
+                .fileName("bob-att.png")
+                .fileSize(1024L)
+                .mimeType("image/png")
+                .objectKey("users/1002/notes/2002/bob-att.png")
+                .source(Asset.AssetSource.upload)
+                .status(AssetStatus.PENDING)
+                .build();
+        bobAsset.confirmMetadata("d".repeat(64), 1024L, null, 200, 200, 40_000L);
+        bobAsset = assetRepository.saveAndFlush(bobAsset);
+        UUID bobAttachmentId = stagingService.createOrGetForConfirmedTurnAttachment(bobAsset);
+
+        jdbc.update("UPDATE credit_balance SET daily_free_credit = 0, free_credit = 0, paid_credit = 0 WHERE user_id = ?",
+                BOB);
+        String bobInsufficientReqId = UUID.randomUUID().toString();
         ConversationRunRequest bobInsufficientReq = new ConversationRunRequest(
-                UUID.randomUUID().toString(), String.valueOf(BOB_NOTE), "잔액 부족 테스트", null,
-                List.of(), List.of(), List.of(), null);
+                bobInsufficientReqId, String.valueOf(BOB_NOTE), "잔액 부족 테스트", null,
+                List.of(), List.of(), List.of(bobAttachmentId.toString()), null);
         assertThatThrownBy(() -> admissionTransaction.admit(
                 BOB, bobInsufficientReq, BrowserRequestFingerprint.of(bobInsufficientReq)))
                 .isInstanceOf(RunAdmissionRejectedException.class)
                 .extracting(e -> ((RunAdmissionRejectedException) e).getErrorCode())
                 .isEqualTo(ErrorCode.RUN4021);
+        assertThat(jdbc.queryForObject(
+                "SELECT count(*) FROM ai_runs WHERE request_id = ?", Integer.class, bobInsufficientReqId)).isZero();
+        assertThat(jdbc.queryForObject(
+                "SELECT count(*) FROM turn_attachments WHERE attachment_id = ?", Integer.class, bobAttachmentId)).isZero();
+        assertThat(jdbc.queryForObject(
+                "SELECT bound_run_id FROM turn_attachment_staging WHERE attachment_id = ?", UUID.class, bobAttachmentId))
+                .isNull();
+
+        jdbc.update("UPDATE credit_balance SET daily_free_credit = 100 WHERE user_id = ?", BOB);
+        ConversationRunRequest bobRetryReq = new ConversationRunRequest(
+                UUID.randomUUID().toString(), String.valueOf(BOB_NOTE), "잔액 충전 후 재접수", null,
+                List.of(), List.of(), List.of(bobAttachmentId.toString()), null);
+        RunAdmission bobAdmitted = admissionTransaction.admit(BOB, bobRetryReq, BrowserRequestFingerprint.of(bobRetryReq));
+        assertThat(bobAdmitted.run().getId()).isNotNull();
 
         // 정상 접수 + 동일 requestId replay
         String reqId = UUID.randomUUID().toString();

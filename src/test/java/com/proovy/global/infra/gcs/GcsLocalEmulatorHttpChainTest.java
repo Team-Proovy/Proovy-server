@@ -161,7 +161,8 @@ class GcsLocalEmulatorHttpChainTest {
                     });
             when(jdbc.query(anyString(), org.mockito.ArgumentMatchers.<RowMapper<?>>any(),
                     org.mockito.ArgumentMatchers.eq(42L), org.mockito.ArgumentMatchers.eq(userMsgId),
-                    org.mockito.ArgumentMatchers.eq(7L), org.mockito.ArgumentMatchers.eq(attId)))
+                    org.mockito.ArgumentMatchers.eq(7L), org.mockito.ArgumentMatchers.eq(7L),
+                    org.mockito.ArgumentMatchers.eq(attId)))
                     .thenAnswer(inv -> {
                         @SuppressWarnings("unchecked")
                         RowMapper<Object> mapper = inv.getArgument(1);

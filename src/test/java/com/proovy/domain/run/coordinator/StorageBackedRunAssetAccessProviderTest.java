@@ -77,7 +77,7 @@ class StorageBackedRunAssetAccessProviderTest {
                 .thenAnswer(inv -> mapViewerAssetRow(
                         inv.getArgument(1), "users/10/notes/20/assets/viewer.pdf", viewerSha, 1024L));
         when(jdbc.query(anyString(), any(RowMapper.class),
-                eq(20L), eq(userMsgId), eq(10L), eq(approvedAttachmentId), eq(unapprovedAttachmentId)))
+                eq(20L), eq(userMsgId), eq(10L), eq(10L), eq(approvedAttachmentId), eq(unapprovedAttachmentId)))
                 .thenAnswer(inv -> {
                     @SuppressWarnings("unchecked")
                     RowMapper<?> mapper = inv.getArgument(1);
@@ -232,6 +232,43 @@ class StorageBackedRunAssetAccessProviderTest {
         RunAssetAccess partial = advancingProvider.accessFor(multiRun, null);
         assertThat(partial.activeNotePdfReadUrls()).containsOnlyKeys("401");
         verify(gcsService).generatePresignedReadUrl("users/10/notes/20/assets/a.pdf", 1);
+    }
+
+    @Test
+    void attachmentWithDeletedOrRevokedSourceAssetSkipsSigningWhileLegacyNullProvenanceWorks() {
+        UUID runId = UUID.randomUUID();
+        UUID userMsgId = UUID.randomUUID();
+        UUID legacyAttachmentId = UUID.randomUUID();
+        UUID revokedAttachmentId = UUID.randomUUID();
+
+        ObjectNode snapshot = MAPPER.createObjectNode();
+        ArrayNode attachments = snapshot.putArray("turn_attachments");
+        attachments.addObject().put("attachment_id", legacyAttachmentId.toString());
+        attachments.addObject().put("attachment_id", revokedAttachmentId.toString());
+
+        AiRun run = mockRun(runId, userMsgId, 10L, 20L, snapshot, NOW.plusSeconds(300));
+        when(jdbc.query(anyString(), any(RowMapper.class),
+                eq(20L), eq(userMsgId), eq(10L), eq(10L), eq(legacyAttachmentId), eq(revokedAttachmentId)))
+                .thenAnswer(inv -> {
+                    @SuppressWarnings("unchecked")
+                    RowMapper<Object> mapper = inv.getArgument(1);
+                    java.sql.ResultSet rs = mock(java.sql.ResultSet.class);
+                    when(rs.getObject("attachment_id", UUID.class)).thenReturn(legacyAttachmentId);
+                    when(rs.getString("object_key")).thenReturn("users/10/notes/20/attachments/legacy.png");
+                    when(rs.getString("sha256")).thenReturn("f".repeat(64));
+                    when(rs.getLong("byte_size")).thenReturn(128L);
+                    when(rs.wasNull()).thenReturn(false);
+                    return List.of(mapper.mapRow(rs, 0));
+                });
+        when(gcsService.generatePresignedReadUrl("users/10/notes/20/attachments/legacy.png", 5))
+                .thenReturn("https://mac.ts.net/bucket/users/10/notes/20/attachments/legacy.png?sig=l");
+
+        RunAssetAccess access = provider.accessFor(run, null);
+
+        assertThat(access.turnAttachmentReadUrls())
+                .containsOnlyKeys(legacyAttachmentId.toString())
+                .doesNotContainKey(revokedAttachmentId.toString());
+        verify(gcsService).generatePresignedReadUrl("users/10/notes/20/attachments/legacy.png", 5);
     }
 
     @Test

@@ -4,6 +4,7 @@ import com.fasterxml.jackson.core.JsonParser;
 import com.fasterxml.jackson.core.JsonToken;
 import com.fasterxml.jackson.databind.DeserializationContext;
 import com.fasterxml.jackson.databind.JsonDeserializer;
+import com.fasterxml.jackson.databind.JsonMappingException;
 import com.fasterxml.jackson.databind.exc.MismatchedInputException;
 import java.io.IOException;
 import java.util.ArrayList;
@@ -27,7 +28,7 @@ final class ActiveNotePdfsDeserializer extends JsonDeserializer<List<ActiveNoteP
     }
 
     @Override
-    public List<ActiveNotePdf> getNullValue(DeserializationContext ctxt) throws IOException {
+    public List<ActiveNotePdf> getNullValue(DeserializationContext ctxt) throws JsonMappingException {
         throw MismatchedInputException.from(ctxt.getParser(), List.class, "active_note_pdfs must not be null");
     }
 
