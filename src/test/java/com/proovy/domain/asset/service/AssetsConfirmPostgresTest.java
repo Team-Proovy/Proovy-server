@@ -395,27 +395,45 @@ class AssetsConfirmPostgresTest {
                         new GcsService.PinnedBlobBytes(png1, 101L),
                         new GcsService.PinnedBlobBytes(png2, 102L));
 
+        var firstStartedUpload = new java.util.concurrent.CountDownLatch(1);
+        var allowFirstToFinish = new java.util.concurrent.CountDownLatch(1);
         doAnswer(invocation -> {
-            // 첫 번째 요청이 durable intent를 선점한 직후, 별도 요청 트랜잭션에서 두 번째 세대가 confirmUpload에 진입한 경쟁 재현
-            TransactionTemplate competingRequestTx = new TransactionTemplate(transactionManager);
-            competingRequestTx.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
-            assertThatThrownBy(() -> competingRequestTx.executeWithoutResult(
-                            status -> assetsService.confirmUpload(ALICE, pending.getId())))
-                    .isInstanceOf(BusinessException.class)
-                    .extracting(e -> ((BusinessException) e).getErrorCode())
-                    .isEqualTo(ErrorCode.ASSET4091);
+            firstStartedUpload.countDown();
+            allowFirstToFinish.await(5, java.util.concurrent.TimeUnit.SECONDS);
             return "https://example.test/confirmed1";
         }).when(gcsService).uploadFile(org.mockito.ArgumentMatchers.argThat(k -> k.startsWith(sha1Prefix)),
                 any(), eq((long) png1.length), eq("image/png"));
 
-        assetsService.confirmUpload(ALICE, pending.getId());
+        var executor = java.util.concurrent.Executors.newFixedThreadPool(2);
+        try {
+            var firstFuture = executor.submit(() -> assetsService.confirmUpload(ALICE, pending.getId()));
+            assertThat(firstStartedUpload.await(5, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
 
-        verify(gcsService, never()).uploadFile(org.mockito.ArgumentMatchers.argThat(k -> k.startsWith(sha2Prefix)),
-                any(), anyLong(), anyString());
-        Asset finalized = assetRepository.findById(pending.getId()).orElseThrow();
-        assertThat(finalized.getStatus()).isEqualTo(AssetStatus.ACTIVE);
-        assertThat(finalized.getObjectKey()).startsWith(sha1Prefix);
-        assertThat(finalized.getPendingConfirmedObjectKey()).isNull();
+            var secondFuture = executor.submit(() -> assetsService.confirmUpload(ALICE, pending.getId()));
+            // 두 번째 스레드가 Note 잠금 대기 진입 후 첫 번째 스레드가 쓰기·커밋을 마칠 수 있도록 해제
+            Thread.sleep(150);
+            allowFirstToFinish.countDown();
+
+            var firstResult = firstFuture.get(10, java.util.concurrent.TimeUnit.SECONDS);
+            assertThat(firstResult.getAssetId()).isEqualTo(pending.getId());
+
+            assertThatThrownBy(() -> secondFuture.get(10, java.util.concurrent.TimeUnit.SECONDS))
+                    .isInstanceOf(java.util.concurrent.ExecutionException.class)
+                    .hasCauseInstanceOf(BusinessException.class)
+                    .satisfies(ex -> assertThat(((BusinessException) ex.getCause()).getErrorCode())
+                            .isEqualTo(ErrorCode.ASSET4091));
+
+            verify(gcsService, never()).uploadFile(org.mockito.ArgumentMatchers.argThat(k -> k.startsWith(sha2Prefix)),
+                    any(), anyLong(), anyString());
+            Asset finalized = assetRepository.findById(pending.getId()).orElseThrow();
+            assertThat(finalized.getStatus()).isEqualTo(AssetStatus.ACTIVE);
+            assertThat(finalized.getObjectKey()).startsWith(sha1Prefix);
+            assertThat(finalized.getPendingConfirmedObjectKey()).isNull();
+        } finally {
+            allowFirstToFinish.countDown();
+            executor.shutdownNow();
+            assetRepository.deleteById(pending.getId());
+        }
     }
 
     @Test
@@ -769,6 +787,50 @@ class AssetsConfirmPostgresTest {
         assertThat(cleaned.getPromotionClaimedUntil()).isNull();
 
         assetRepository.deleteById(claimed.getId());
+    }
+
+    @Test
+    void staleConfirmWorkerCannotActivateAfterExpiredLeaseReclaimedByReconciler() throws Exception {
+        byte[] png = encodeTestPng(18, 18, Color.MAGENTA);
+        String stagingKey = "users/1001/notes/2001/assets/uuid-stale_lease.png";
+        String shaPrefix = "users/1001/notes/2001/confirmed/uuid-stale-" + HashUtils.sha256(png).substring(0, 16) + "-";
+
+        Asset pending = assetRepository.saveAndFlush(Asset.builder()
+                .userId(ALICE)
+                .noteId(ALICE_NOTE)
+                .fileName("stale.png")
+                .fileSize((long) png.length)
+                .mimeType("image/png")
+                .objectKey(stagingKey)
+                .source(Asset.AssetSource.upload)
+                .status(AssetStatus.PENDING)
+                .build());
+
+        when(gcsService.readFileBytesBoundedPinned(eq(stagingKey), anyLong(), eq(ErrorCode.ASSET4002)))
+                .thenReturn(new GcsService.PinnedBlobBytes(png, 355L));
+
+        doAnswer(invocation -> {
+            // GCS 쓰기 도중 별도 커밋으로 lease가 만료되고 reconciler가 회수·정리한 상황 재현
+            TransactionTemplate expireTx = new TransactionTemplate(transactionManager);
+            expireTx.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+            expireTx.executeWithoutResult(status -> jdbcTemplate.update(
+                    "UPDATE assets SET promotion_claimed_until = ? WHERE id = ?",
+                    java.sql.Timestamp.valueOf(LocalDateTime.now().minusMinutes(1)),
+                    pending.getId()));
+            assetsService.cleanupFailedUploadAssets();
+            return "https://example.test/stale";
+        }).when(gcsService).uploadFile(org.mockito.ArgumentMatchers.argThat(k -> k.startsWith(shaPrefix)),
+                any(), eq((long) png.length), eq("image/png"));
+
+        assertThatThrownBy(() -> assetsService.confirmUpload(ALICE, pending.getId()))
+                .isInstanceOf(BusinessException.class)
+                .extracting(e -> ((BusinessException) e).getErrorCode())
+                .isEqualTo(ErrorCode.ASSET4091);
+
+        Asset afterStale = assetRepository.findById(pending.getId()).orElseThrow();
+        assertThat(afterStale.getStatus()).isEqualTo(AssetStatus.PENDING);
+        assertThat(afterStale.getObjectKey()).isEqualTo(stagingKey);
+        assetRepository.deleteById(pending.getId());
     }
 
     @Test

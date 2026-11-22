@@ -158,7 +158,7 @@ public class ThumbnailService {
     @Async
     public void generateThumbnailAsync(Long assetId, String s3Key, String mimeType) {
         String thumbnailS3Key = null;
-        boolean thumbnailUploaded = false;
+        Long safetyOutboxId = null;
         try {
             log.info("[Thumbnail] 썸네일 생성 시작 - assetId: {}, s3Key: {}, mimeType: {}",
                     assetId, s3Key, mimeType);
@@ -178,9 +178,10 @@ public class ThumbnailService {
                 return;
             }
 
-            // 4. 썸네일 S3 키 생성 및 Note 잠금 하에 업로드 intent 등록 (삭제와 경합 시 업로드 차단)
+            // 4. 썸네일 S3 키 생성 및 Note 잠금 하에 안전망 outbox 등록 (삭제/크래시/모호한 쓰기 오류 대비)
             thumbnailS3Key = generateThumbnailS3Key(s3Key);
-            if (!getSelf().claimAsyncThumbnailIntent(assetId, thumbnailS3Key)) {
+            safetyOutboxId = getSelf().claimAsyncThumbnailIntentWithSafetyOutbox(assetId, thumbnailS3Key);
+            if (safetyOutboxId == null && noteRepository != null) {
                 log.info("[Thumbnail] 자산이 이미 삭제/비활성 상태라 썸네일 업로드를 중단 - assetId: {}", assetId);
                 return;
             }
@@ -189,21 +190,22 @@ public class ThumbnailService {
             try (InputStream thumbnailStream = new ByteArrayInputStream(thumbnailBytes)) {
                 s3Service.uploadFile(thumbnailS3Key, thumbnailStream,
                         thumbnailBytes.length, "image/jpeg");
-                thumbnailUploaded = true;
             }
 
-            // 6. Asset 엔티티 업데이트 (별도 트랜잭션, 프록시를 통해 호출)
-            getSelf().updateAssetThumbnail(assetId, thumbnailS3Key);
+            // 6. Asset 엔티티 업데이트 및 안전망 outbox 제거 (같은 트랜잭션)
+            getSelf().updateAssetThumbnail(assetId, thumbnailS3Key, safetyOutboxId);
 
             log.info("[Thumbnail] 썸네일 생성 완료 - assetId: {}, thumbnailS3Key: {}",
                     assetId, thumbnailS3Key);
 
         } catch (Exception e) {
-            if (thumbnailUploaded && thumbnailS3Key != null) {
-                if (storageCleanupOutboxService != null) {
-                    storageCleanupOutboxService.enqueueRequiresNew(
-                            thumbnailS3Key, null, java.time.LocalDateTime.now());
-                }
+            if (safetyOutboxId != null && storageCleanupOutboxService != null) {
+                storageCleanupOutboxService.expediteRequiresNew(safetyOutboxId);
+            } else if (thumbnailS3Key != null && storageCleanupOutboxService != null) {
+                storageCleanupOutboxService.enqueueRequiresNew(
+                        thumbnailS3Key, null, java.time.LocalDateTime.now());
+            }
+            if (thumbnailS3Key != null) {
                 try {
                     s3Service.deleteFile(thumbnailS3Key);
                     log.warn("[Thumbnail] Asset 업데이트 실패로 고아 썸네일 삭제 - assetId: {}, thumbnailS3Key: {}",
@@ -219,21 +221,25 @@ public class ThumbnailService {
     }
 
     @Transactional(propagation = Propagation.REQUIRES_NEW)
-    public boolean claimAsyncThumbnailIntent(Long assetId, String thumbnailS3Key) {
+    public Long claimAsyncThumbnailIntentWithSafetyOutbox(Long assetId, String thumbnailS3Key) {
         Asset asset = assetRepository.findById(assetId).orElse(null);
         if (asset == null || asset.getStatus() != AssetStatus.ACTIVE) {
-            return false;
+            return null;
         }
         if (noteRepository != null) {
             noteRepository.lockByIdForNoKeyUpdate(asset.getNoteId());
         }
         Asset locked = assetRepository.findById(assetId).orElse(null);
         if (locked == null || locked.getStatus() != AssetStatus.ACTIVE) {
-            return false;
+            return null;
         }
         locked.claimPendingThumbnail(thumbnailS3Key);
         assetRepository.saveAndFlush(locked);
-        return true;
+        if (storageCleanupOutboxService != null) {
+            return storageCleanupOutboxService.enqueueInCurrentTx(
+                    thumbnailS3Key, null, java.time.LocalDateTime.now().plusMinutes(2));
+        }
+        return -1L;
     }
 
     /**
@@ -418,6 +424,11 @@ public class ThumbnailService {
      */
     @Transactional(propagation = Propagation.REQUIRES_NEW)
     public void updateAssetThumbnail(Long assetId, String thumbnailS3Key) {
+        updateAssetThumbnail(assetId, thumbnailS3Key, null);
+    }
+
+    @Transactional(propagation = Propagation.REQUIRES_NEW)
+    public void updateAssetThumbnail(Long assetId, String thumbnailS3Key, Long safetyOutboxId) {
         Asset asset = assetRepository.findById(assetId)
                 .orElseThrow(() -> {
                     log.warn("[Thumbnail] Asset 미존재로 썸네일 연결 실패 - assetId: {}, thumbnailS3Key: {}",
@@ -428,9 +439,17 @@ public class ThumbnailService {
         if (noteRepository != null) {
             noteRepository.lockByIdForNoKeyUpdate(asset.getNoteId());
         }
-        asset.updateThumbnail(thumbnailS3Key);
-        asset.clearPendingThumbnailObjectKey();
-        assetRepository.save(asset);
+        Asset locked = assetRepository.findById(assetId)
+                .orElseThrow(() -> new BusinessException(ErrorCode.ASSET4041));
+        if (locked.getStatus() != AssetStatus.ACTIVE) {
+            throw new BusinessException(ErrorCode.ASSET4041);
+        }
+        locked.updateThumbnail(thumbnailS3Key);
+        locked.clearPendingThumbnailObjectKey();
+        assetRepository.save(locked);
+        if (safetyOutboxId != null && safetyOutboxId > 0 && storageCleanupOutboxService != null) {
+            storageCleanupOutboxService.deleteOutboxByIdInCurrentTx(safetyOutboxId);
+        }
         log.info("[Thumbnail] Asset 업데이트 완료 - assetId: {}, thumbnailS3Key: {}",
                 assetId, thumbnailS3Key);
     }

@@ -136,15 +136,50 @@ public class StorageCleanupOutboxService {
     /**
      * 별도 트랜잭션(REQUIRES_NEW)으로 outbox에 등록한다 (예: confirm 롤백 시 고아 객체 정리).
      */
-    public void enqueueRequiresNew(String objectKey, Long generation, LocalDateTime notBefore) {
+    public Long enqueueRequiresNew(String objectKey, Long generation, LocalDateTime notBefore) {
         if (objectKey == null || objectKey.isBlank()) {
-            return;
+            return null;
         }
-        executeRequiresNew(() -> outboxRepository.saveAndFlush(StorageCleanupOutbox.builder()
+        StorageCleanupOutbox saved = executeRequiresNew(() -> outboxRepository.saveAndFlush(StorageCleanupOutbox.builder()
                 .objectKey(objectKey)
                 .generation(generation)
                 .notBefore(notBefore != null ? notBefore : LocalDateTime.now())
                 .build()));
+        return saved != null ? saved.getId() : null;
+    }
+
+    /**
+     * 현재 트랜잭션 안에서 outbox에 안전망 항목을 등록하고 ID를 반환한다.
+     */
+    public Long enqueueInCurrentTx(String objectKey, Long generation, LocalDateTime notBefore) {
+        if (objectKey == null || objectKey.isBlank()) {
+            return null;
+        }
+        StorageCleanupOutbox saved = outboxRepository.saveAndFlush(StorageCleanupOutbox.builder()
+                .objectKey(objectKey)
+                .generation(generation)
+                .notBefore(notBefore != null ? notBefore : LocalDateTime.now())
+                .build());
+        return saved.getId();
+    }
+
+    public void deleteOutboxByIdInCurrentTx(Long outboxId) {
+        if (outboxId != null) {
+            outboxRepository.deleteById(outboxId);
+        }
+    }
+
+    public void expediteRequiresNew(Long outboxId) {
+        if (outboxId == null) {
+            return;
+        }
+        executeRequiresNew(() -> {
+            outboxRepository.findById(outboxId).ifPresent(item -> {
+                item.recordFailure(item.getLastError(), LocalDateTime.now());
+                outboxRepository.saveAndFlush(item);
+            });
+            return true;
+        });
     }
 
     public void processDueOutboxItems() {

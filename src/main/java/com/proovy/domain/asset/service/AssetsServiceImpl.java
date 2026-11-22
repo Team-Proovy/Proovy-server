@@ -262,8 +262,16 @@ public class AssetsServiceImpl implements AssetsService {
             throw e;
         }
 
-        // 4.5. 검증 완료된 바이트를 시도별 고유 불변 확정 경로로 승격하기 전에 REQUIRES_NEW로 DB 기반 토큰·lease를 원자 선점한다.
-        //      시도별 고유 키와 토큰 소유권으로 롤백 재시도/reconciler 경합 시 다른 성공 시도의 객체 오삭제를 원천 차단한다.
+        // 4.5. 이전 만료 시도의 잔여 intent 키가 있다면 먼저 outbox에 보존한 뒤, REQUIRES_NEW로 새 토큰·lease를 원자 선점한다.
+        if (asset.getPendingConfirmedObjectKey() != null) {
+            storageCleanupOutboxService.enqueueRequiresNew(
+                    asset.getPendingConfirmedObjectKey(), null, LocalDateTime.now());
+        }
+        if (asset.getPendingThumbnailObjectKey() != null) {
+            storageCleanupOutboxService.enqueueRequiresNew(
+                    asset.getPendingThumbnailObjectKey(), null, LocalDateTime.now());
+        }
+
         final String promotionToken = UUID.randomUUID().toString();
         final String attemptSuffix = promotionToken.substring(0, 8);
         final String confirmedS3Key = buildConfirmedS3Key(stagingS3Key, validated.sha256(), attemptSuffix);
@@ -306,30 +314,27 @@ public class AssetsServiceImpl implements AssetsService {
             }
         }
 
-        // 5. 쓰기 완료 시점에도 우리 시도 토큰이 유효한지 재확인 후 PENDING → ACTIVE 전이
-        Asset latestBeforeActivate = assetRepository.findById(assetIdRef).orElse(asset);
-        if (latestBeforeActivate.getStatus() != AssetStatus.PENDING
-                || !promotionToken.equals(latestBeforeActivate.getPromotionToken())) {
-            log.warn("[Asset] 승격 토큰 소유권 상실로 확정 중단 - assetId: {}", assetId);
+        // 5. PENDING + promotionToken + 유효 lease 조건부 DB UPDATE로만 ACTIVE 전이 (만료된 지연 쓰기 차단)
+        int activated = assetRepository.activateIfPendingAndTokenMatches(
+                assetIdRef,
+                promotionToken,
+                LocalDateTime.now(),
+                confirmedS3Key,
+                validated.sha256(),
+                validated.byteSize(),
+                validated.pageCount(),
+                validated.pixelWidth(),
+                validated.pixelHeight(),
+                validated.pixelCount()
+        );
+        if (activated == 0) {
+            log.warn("[Asset] 승격 토큰/lease 소유권 상실로 확정 중단 - assetId: {}", assetId);
             throw new BusinessException(ErrorCode.ASSET4091);
         }
-        asset = latestBeforeActivate;
-
-        try {
-            asset.relocateObjectKey(confirmedS3Key);
-            asset.confirmMetadata(
-                    validated.sha256(),
-                    validated.byteSize(),
-                    validated.pageCount(),
-                    validated.pixelWidth(),
-                    validated.pixelHeight(),
-                    validated.pixelCount()
-            );
-            assetRepository.saveAndFlush(asset);
-        } catch (OptimisticLockingFailureException e) {
-            log.warn("[Asset] 업로드 확인 동시 요청 충돌 - assetId: {}", assetId);
-            throw new BusinessException(ErrorCode.ASSET4091);
+        if (entityManager != null) {
+            entityManager.clear();
         }
+        asset = assetRepository.findById(assetIdRef).orElse(asset);
 
         // 6. 썸네일 생성 및 스테이징 객체 정리
         final Long savedAssetId = asset.getId();
@@ -420,11 +425,18 @@ public class AssetsServiceImpl implements AssetsService {
         // run이 의존한 asset은 hard delete할 수 없다 (S13 DELETING 전환 전, 접수와 같은 Note 잠금 순서)
         runAssetDeletionGuard.requireNoRunDependency(List.of(asset.getNoteId()), List.of(assetId));
 
+        // Note 잠금 획득 후 L1 캐시를 비우고 최신 자산 상태·키를 재조회한다.
+        if (entityManager != null) {
+            entityManager.clear();
+        }
+        Asset freshAsset = assetRepository.findById(assetId)
+                .orElseThrow(() -> new BusinessException(ErrorCode.ASSET4041));
+
         List<StorageCleanupOutboxService.CleanupTarget> cleanupTargets =
-                storageCleanupOutboxService.collectTargets(List.of(asset));
+                storageCleanupOutboxService.collectTargets(List.of(freshAsset));
 
         // 3. DB Asset 레코드 삭제 (먼저 수행)
-        assetRepository.delete(asset);
+        assetRepository.delete(freshAsset);
 
         // 4. 영속 cleanup outbox 등록 및 커밋 후 즉시 삭제 시도 (staging/pendingConfirmed 포함, 미만료 write window 보호)
         storageCleanupOutboxService.enqueueAndScheduleAfterCommit(cleanupTargets);
@@ -533,11 +545,9 @@ public class AssetsServiceImpl implements AssetsService {
 
     private void reconcileRolledBackPromotion(
             Long assetId, String confirmedKey, String pendingThumbKey, String promotionToken) {
-        boolean deletedAll = true;
         try {
             s3Service.deleteFile(confirmedKey);
         } catch (Exception e) {
-            deletedAll = false;
             log.warn("[Asset] 롤백된 confirmed GCS 객체 정리 실패 (outbox 이월) - assetId: {}, key: {}, error: {}",
                     assetId, confirmedKey, e.getMessage());
             storageCleanupOutboxService.enqueueRequiresNew(confirmedKey, null, LocalDateTime.now());
@@ -546,15 +556,13 @@ public class AssetsServiceImpl implements AssetsService {
             try {
                 s3Service.deleteFile(pendingThumbKey);
             } catch (Exception e) {
-                deletedAll = false;
                 log.warn("[Asset] 롤백된 고아 썸네일 GCS 객체 정리 실패 (outbox 이월) - assetId: {}, key: {}, error: {}",
                         assetId, pendingThumbKey, e.getMessage());
                 storageCleanupOutboxService.enqueueRequiresNew(pendingThumbKey, null, LocalDateTime.now());
             }
         }
-        if (deletedAll) {
-            executeRequiresNew(() -> assetRepository.clearPendingPromotionIfTokenMatches(assetId, promotionToken) > 0);
-        }
+        // 시도별 고유 키를 사용하므로 outbox 이월 여부와 무관하게 이전 토큰·lease를 즉시 해제해 재시도를 허용한다.
+        executeRequiresNew(() -> assetRepository.clearPendingPromotionIfTokenMatches(assetId, promotionToken) > 0);
     }
 
     private void attemptActiveStagingCleanup(Long assetId, String stagingKey, Long generation) {

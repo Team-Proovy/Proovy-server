@@ -17,11 +17,12 @@ import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.jar.JarFile;
 
 /**
- * PDF 파싱/렌더링을 제한된 힙(-Xmx)과 타임아웃을 가진 별도 JVM 프로세스로 격리 실행한다.
+ * PDF 파싱/렌더링을 제한된 동시성·힙(-Xmx)·단일 deadline을 가진 별도 JVM 프로세스로 격리 실행한다.
  */
 @Slf4j
 public final class PdfIsolationRunner {
@@ -30,6 +31,9 @@ public final class PdfIsolationRunner {
     private static final String WORKER_MAX_HEAP = "-Xmx128m";
     private static final long VALIDATE_TIMEOUT_SECONDS = 15L;
     private static final long RENDER_TIMEOUT_SECONDS = 20L;
+    private static final int MAX_CONCURRENT_WORKERS = 4;
+    private static final long PERMIT_ACQUIRE_TIMEOUT_SECONDS = 10L;
+    private static final Semaphore WORKER_PERMITS = new Semaphore(MAX_CONCURRENT_WORKERS);
     private static final String SPRING_BOOT_PROPERTIES_LAUNCHER =
             "org.springframework.boot.loader.launch.PropertiesLauncher";
 
@@ -47,8 +51,8 @@ public final class PdfIsolationRunner {
         try {
             return MAPPER.readValue(result, AssetContentValidator.ValidatedAssetMetadata.class);
         } catch (Exception e) {
-            log.warn("[PdfIsolation] 워커 메타데이터 역직렬화 실패: {}", e.getMessage());
-            throw new BusinessException(ErrorCode.ASSET4001);
+            log.warn("[PdfIsolation] 워커 메타데이터 역직렬화 실패 (인프라/프로토콜 오류): {}", e.getMessage());
+            throw new BusinessException(ErrorCode.COMMON500);
         }
     }
 
@@ -94,12 +98,26 @@ public final class PdfIsolationRunner {
     }
 
     private static byte[] runWorker(String mode, byte[] input, long timeoutSeconds) {
+        boolean acquired = false;
+        try {
+            acquired = WORKER_PERMITS.tryAcquire(PERMIT_ACQUIRE_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+            if (!acquired) {
+                log.warn("[PdfIsolation] 워커 동시 실행 슬롯 대기 초과 - mode: {}", mode);
+                throw new BusinessException(ErrorCode.COMMON500);
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new BusinessException(ErrorCode.COMMON500);
+        }
+
         String javaBin = Path.of(System.getProperty("java.home"), "bin", "java").toString();
         String classpath = resolveWorkerClasspath();
         boolean fatJar = isSpringBootFatJar(classpath);
 
         Path outputFile = null;
         Process process = null;
+        final long deadlineNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(timeoutSeconds);
+
         try {
             outputFile = Files.createTempFile("proovy-pdf-out-", ".bin");
 
@@ -135,23 +153,29 @@ public final class PdfIsolationRunner {
             stdoutReader.start();
             stderrReader.start();
 
-            try (OutputStream stdin = process.getOutputStream()) {
-                stdin.write(input);
-                stdin.flush();
-            } catch (Exception ignored) {
-                // 워커가 조기 종료한 경우 broken pipe 가능 — exit code로 판별
-            }
+            // stdin 쓰기까지 동일 deadline 내에서 비동기/타임아웃 제어
+            Thread stdinWriter = new Thread(() -> {
+                try (OutputStream stdin = p.getOutputStream()) {
+                    stdin.write(input);
+                    stdin.flush();
+                } catch (Exception ignored) {
+                }
+            }, "pdf-worker-stdin");
+            stdinWriter.start();
 
-            boolean finished = process.waitFor(timeoutSeconds, TimeUnit.SECONDS);
+            long remainingMs = Math.max(1L, TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime()));
+            boolean finished = process.waitFor(remainingMs, TimeUnit.MILLISECONDS);
             if (!finished) {
                 process.destroyForcibly();
                 process.waitFor(2, TimeUnit.SECONDS);
-                log.warn("[PdfIsolation] 워커 타임아웃 ({}s) - mode: {}", timeoutSeconds, mode);
+                stdinWriter.interrupt();
+                log.warn("[PdfIsolation] 워커 단일 deadline 초과 ({}s) - mode: {}", timeoutSeconds, mode);
                 throw new BusinessException(ErrorCode.ASSET4002);
             }
 
-            stdoutReader.join(2_000);
-            stderrReader.join(2_000);
+            stdinWriter.join(1_000);
+            stdoutReader.join(1_000);
+            stderrReader.join(1_000);
 
             int exitCode = process.exitValue();
             if (exitCode == 0) {
@@ -164,12 +188,13 @@ public final class PdfIsolationRunner {
                 throw new BusinessException(ErrorCode.ASSET4001);
             }
             String errText = stderrBuf.toString();
-            log.warn("[PdfIsolation] 워커 비정상 종료 - mode: {}, exitCode: {}, stderr: {}",
+            log.warn("[PdfIsolation] 워커 인프라/실행 장애 - mode: {}, exitCode: {}, stderr: {}",
                     mode, exitCode, errText);
             if (errText.contains("OutOfMemoryError")) {
                 throw new BusinessException(ErrorCode.ASSET4002);
             }
-            throw new BusinessException(ErrorCode.ASSET4001);
+            // 미정의 exitCode 및 EXIT_INFRA_ERROR는 파일 검증 거부가 아닌 재시도 가능 내부 오류(COMMON500)로 처리
+            throw new BusinessException(ErrorCode.COMMON500);
         } catch (BusinessException e) {
             throw e;
         } catch (InterruptedException e) {
@@ -177,16 +202,22 @@ public final class PdfIsolationRunner {
             if (process != null) {
                 process.destroyForcibly();
             }
-            throw new BusinessException(ErrorCode.ASSET4002);
+            throw new BusinessException(ErrorCode.COMMON500);
         } catch (Exception e) {
             log.error("[PdfIsolation] 워커 실행 실패 - mode: {}, error: {}", mode, e.getMessage(), e);
             throw new BusinessException(ErrorCode.COMMON500);
         } finally {
+            if (process != null && process.isAlive()) {
+                process.destroyForcibly();
+            }
             if (outputFile != null) {
                 try {
                     Files.deleteIfExists(outputFile);
                 } catch (Exception ignored) {
                 }
+            }
+            if (acquired) {
+                WORKER_PERMITS.release();
             }
         }
     }

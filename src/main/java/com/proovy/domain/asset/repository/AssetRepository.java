@@ -170,4 +170,38 @@ public interface AssetRepository extends JpaRepository<Asset, Long> {
            "    a.promotionClaimedUntil = NULL " +
            "WHERE a.id = :assetId AND a.promotionToken = :token")
     int clearPendingPromotionIfTokenMatches(@Param("assetId") Long assetId, @Param("token") String token);
+
+    /**
+     * 승격 최종화: PENDING + promotionToken + 유효 lease 조건을 만족할 때만 ATOMIC하게 ACTIVE로 전이한다.
+     */
+    @Modifying(clearAutomatically = true, flushAutomatically = true)
+    @Query("UPDATE Asset a " +
+           "SET a.status = com.proovy.domain.asset.entity.AssetStatus.ACTIVE, " +
+           "    a.objectKey = :confirmedKey, " +
+           "    a.sha256 = :sha256, " +
+           "    a.fileSize = :actualFileSize, " +
+           "    a.pageCount = :pageCount, " +
+           "    a.pixelWidth = :pixelWidth, " +
+           "    a.pixelHeight = :pixelHeight, " +
+           "    a.pixelCount = :pixelCount, " +
+           "    a.ocrStatus = com.proovy.domain.asset.entity.Asset$OcrStatus.processing, " +
+           "    a.pendingConfirmedObjectKey = NULL, " +
+           "    a.pendingThumbnailObjectKey = NULL, " +
+           "    a.promotionToken = NULL, " +
+           "    a.promotionClaimedUntil = NULL, " +
+           "    a.version = COALESCE(a.version, 0) + 1 " +
+           "WHERE a.id = :assetId " +
+           "  AND a.status = com.proovy.domain.asset.entity.AssetStatus.PENDING " +
+           "  AND a.promotionToken = :token " +
+           "  AND (a.promotionClaimedUntil IS NULL OR a.promotionClaimedUntil >= :now)")
+    int activateIfPendingAndTokenMatches(@Param("assetId") Long assetId,
+                                         @Param("token") String token,
+                                         @Param("now") LocalDateTime now,
+                                         @Param("confirmedKey") String confirmedKey,
+                                         @Param("sha256") String sha256,
+                                         @Param("actualFileSize") long actualFileSize,
+                                         @Param("pageCount") Integer pageCount,
+                                         @Param("pixelWidth") Integer pixelWidth,
+                                         @Param("pixelHeight") Integer pixelHeight,
+                                         @Param("pixelCount") Long pixelCount);
 }

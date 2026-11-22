@@ -20,6 +20,8 @@ import com.proovy.global.exception.BusinessException;
 import com.proovy.global.infra.gcs.GcsService;
 import com.proovy.global.response.ErrorCode;
 import com.proovy.domain.run.admission.RunAssetDeletionGuard;
+import jakarta.persistence.EntityManager;
+import jakarta.persistence.PersistenceContext;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
@@ -48,6 +50,9 @@ public class StorageService {
     private final RunAssetDeletionGuard runAssetDeletionGuard;
     private final StorageCleanupOutboxService storageCleanupOutboxService;
 
+    @PersistenceContext
+    private EntityManager entityManager;
+
     /**
      * 자산 일괄 삭제
      * TODO: JWT 인증 구현 후 @AuthenticationPrincipal로 userId 추출
@@ -75,20 +80,30 @@ public class StorageService {
         // run이 의존한 asset은 hard delete할 수 없다 (S13 DELETING 전환 전, 접수와 같은 Note 잠금 순서)
         runAssetDeletionGuard.requireNoRunDependency(assets.stream().map(Asset::getNoteId).toList(), assetIds);
 
-        List<StorageCleanupOutboxService.CleanupTarget> cleanupTargets = storageCleanupOutboxService.collectTargets(assets);
-        long totalFileSize = assets.stream()
+        // Note 잠금 획득 후 L1 캐시를 비우고 최신 자산 상태·키를 재조회한다.
+        if (entityManager != null) {
+            entityManager.clear();
+        }
+        List<Asset> freshAssets = assetRepository.findAllByIdIn(assetIds);
+        if (freshAssets.size() != assetIds.size()) {
+            throw new BusinessException(ErrorCode.STORAGE4001);
+        }
+
+        List<StorageCleanupOutboxService.CleanupTarget> cleanupTargets =
+                storageCleanupOutboxService.collectTargets(freshAssets);
+        long totalFileSize = freshAssets.stream()
                 .mapToLong(Asset::getFileSize)
                 .sum();
 
         // DB에서 자산 삭제
-        assetRepository.deleteAllInBatch(assets);
+        assetRepository.deleteAllInBatch(freshAssets);
 
         // 영속 cleanup outbox 등록 및 커밋 후 즉시 삭제 시도 (staging/pendingConfirmed 포함, 미만료 write window 보호)
         storageCleanupOutboxService.enqueueAndScheduleAfterCommit(cleanupTargets);
 
         // 스토리지 용량 반환 로깅
         log.info("[Storage] 사용자 {} - {} 개 파일 삭제, 용량 반환: {} bytes",
-                userId, assets.size(), totalFileSize);
+                userId, freshAssets.size(), totalFileSize);
 
         return BulkDeleteResponse.of(assetIds);
     }

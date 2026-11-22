@@ -5,6 +5,7 @@ import com.proovy.global.exception.BusinessException;
 import com.proovy.global.infra.thumbnail.ThumbnailService;
 
 import java.io.ByteArrayOutputStream;
+import java.io.IOException;
 import java.io.InputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -19,11 +20,13 @@ import java.nio.file.Path;
  * - exit 0: 출력 파일에 결과 기록 완료
  * - exit 11: ASSET4001 (손상·암호화·비정상 PDF)
  * - exit 12: ASSET4002 (용량·쪽수·스트림·메모리·렌더 한도 초과)
+ * - exit 13 / 기타 non-zero: 워커 인프라/I/O 장애 (재시도 가능 COMMON500으로 처리)
  */
 public final class PdfWorkerMain {
 
     public static final int EXIT_INVALID_PDF = 11;
     public static final int EXIT_LIMIT_EXCEEDED = 12;
+    public static final int EXIT_INFRA_ERROR = 13;
 
     private static final ObjectMapper MAPPER = new ObjectMapper();
 
@@ -32,37 +35,46 @@ public final class PdfWorkerMain {
 
     public static void main(String[] args) {
         if (args.length < 2) {
-            System.exit(2);
+            System.exit(EXIT_INFRA_ERROR);
             return;
         }
         String mode = args[0];
         Path outputPath = Path.of(args[1]);
         try {
             byte[] input = readAllBounded(System.in, AssetContentValidator.PDF_MAX_BYTES + 1L);
+            byte[] outputBytes;
             if ("VALIDATE".equals(mode)) {
                 AssetContentValidator.ValidatedAssetMetadata meta =
                         AssetContentValidator.validatePdfDirect(input);
-                Files.write(outputPath, MAPPER.writeValueAsBytes(meta));
+                outputBytes = MAPPER.writeValueAsBytes(meta);
             } else if ("RENDER_THUMBNAIL".equals(mode)) {
-                byte[] jpeg = ThumbnailService.createPdfThumbnailDirect(input);
-                Files.write(outputPath, jpeg);
+                outputBytes = ThumbnailService.createPdfThumbnailDirect(input);
             } else {
-                System.exit(2);
+                System.exit(EXIT_INFRA_ERROR);
+                return;
+            }
+            try {
+                Files.write(outputPath, outputBytes);
+            } catch (IOException ioe) {
+                System.err.println("OUTPUT_WRITE_ERROR: " + ioe.getMessage());
+                System.exit(EXIT_INFRA_ERROR);
             }
         } catch (BusinessException e) {
             String code = e.getErrorCode().name();
             System.err.println(code);
             if ("ASSET4002".equals(code)) {
                 System.exit(EXIT_LIMIT_EXCEEDED);
-            } else {
+            } else if ("ASSET4001".equals(code)) {
                 System.exit(EXIT_INVALID_PDF);
+            } else {
+                System.exit(EXIT_INFRA_ERROR);
             }
         } catch (OutOfMemoryError oom) {
             System.err.println("OOM");
             System.exit(EXIT_LIMIT_EXCEEDED);
         } catch (Throwable t) {
             System.err.println(t.getClass().getSimpleName() + ": " + t.getMessage());
-            System.exit(EXIT_INVALID_PDF);
+            System.exit(EXIT_INFRA_ERROR);
         }
     }
 
