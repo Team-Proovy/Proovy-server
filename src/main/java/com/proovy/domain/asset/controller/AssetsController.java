@@ -3,6 +3,7 @@ package com.proovy.domain.asset.controller;
 import com.proovy.domain.asset.dto.request.UploadUrlRequest;
 import com.proovy.domain.asset.dto.response.AssetDetailResponse;
 import com.proovy.domain.asset.dto.response.DownloadUrlResponse;
+import com.proovy.domain.asset.dto.response.UploadPolicyResponse;
 import com.proovy.domain.asset.dto.response.UploadUrlResponse;
 import com.proovy.domain.asset.service.AssetsService;
 import com.proovy.global.response.ApiResponse;
@@ -23,6 +24,15 @@ import com.proovy.global.security.UserPrincipal;
 public class AssetsController {
 
     private final AssetsService assetsService;
+
+    @GetMapping("/upload-policy")
+    @Operation(
+            summary = "업로드 정책 조회",
+            description = "플랜과 무관한 형식별 단일 업로드 한도(PDF 20MB·100쪽, 이미지 15MB), 허용 MIME, 턴당 첨부 상한을 반환합니다."
+    )
+    public ApiResponse<UploadPolicyResponse> getUploadPolicy() {
+        return ApiResponse.success("업로드 정책이 조회되었습니다.", UploadPolicyResponse.current());
+    }
 
     @PostMapping("/upload-url")
     @Operation(

@@ -1,9 +1,11 @@
 package com.proovy.domain.note.service;
 
 import com.proovy.domain.asset.entity.Asset;
+import com.proovy.domain.asset.entity.AssetPurpose;
 import com.proovy.domain.asset.entity.AssetStatus;
 import com.proovy.domain.asset.entity.FileCategory;
 import com.proovy.domain.asset.repository.AssetRepository;
+import com.proovy.domain.asset.service.StorageCleanupOutboxService;
 import com.proovy.domain.conversation.entity.ChatMessage;
 import com.proovy.domain.conversation.entity.MessageRole;
 import com.proovy.domain.conversation.repository.ChatMessageRepository;
@@ -53,6 +55,7 @@ public class NoteServiceImpl implements NoteService {
     private final com.proovy.domain.user.repository.UserPlanRepository userPlanRepository;
     private final GcsService s3Service;
     private final GeminiClient geminiClient;
+    private final StorageCleanupOutboxService storageCleanupOutboxService;
 
     private static final ZoneId SERVICE_ZONE = ZoneId.of("Asia/Seoul");
 
@@ -358,30 +361,25 @@ public class NoteServiceImpl implements NoteService {
         List<Asset> assets = assetRepository.findAllByNoteId(noteId);
         int assetCount = (int) assets.stream()
                 .filter(asset -> asset.getStatus() != AssetStatus.FAILED)
+                .filter(asset -> asset.getPurpose() == AssetPurpose.NOTE_ASSET)
                 .count();
 
-        Set<String> objectKeysToDelete = new HashSet<>();
-        long freedStorageBytes = 0L;
+        long freedStorageBytes = assets.stream()
+                .filter(asset -> asset.getStatus() != AssetStatus.FAILED)
+                .filter(asset -> asset.getPurpose() == AssetPurpose.NOTE_ASSET)
+                .filter(asset -> asset.getObjectKey() != null)
+                .mapToLong(Asset::getFileSize)
+                .sum();
 
-        for (Asset asset : assets) {
-            if (asset.getObjectKey() != null) {
-                objectKeysToDelete.add(asset.getObjectKey());
-                freedStorageBytes += asset.getFileSize();
-            }
-            if (asset.getThumbnailObjectKey() != null && !asset.getThumbnailObjectKey().equals(asset.getObjectKey())) {
-                objectKeysToDelete.add(asset.getThumbnailObjectKey());
-            }
-        }
+        List<StorageCleanupOutboxService.CleanupTarget> cleanupTargets =
+                storageCleanupOutboxService.collectTargets(assets);
 
-        // 4. GCS 파일 삭제
-        if (!objectKeysToDelete.isEmpty()) {
-            s3Service.deleteFiles(new ArrayList<>(objectKeysToDelete));
-            log.info("GCS 파일 삭제 완료 - {} 개 파일", objectKeysToDelete.size());
-        }
-
-        // 5. Note 삭제: 메시지·run·event·asset·attachment·solution은 DB FK cascade로 함께 정리된다.
+        // 4. Note 삭제: 메시지·run·event·asset·attachment·solution은 DB FK cascade로 함께 정리된다.
         // TODO(S13): Active Run 취소·DELETING 상태·Brain cleanup ack 경로로 교체
         noteRepository.delete(note);
+
+        // 5. 영속 cleanup outbox 등록 및 커밋 후 즉시 삭제 시도 (staging/pendingConfirmed 포함, 미만료 write window 보호)
+        storageCleanupOutboxService.enqueueAndScheduleAfterCommit(cleanupTargets);
 
         log.info("노트 삭제 완료 - noteId: {}, conversations: {}, assets: {}, freedStorage: {} bytes",
                 noteId, conversationCount, assetCount, freedStorageBytes);
@@ -431,9 +429,10 @@ public class NoteServiceImpl implements NoteService {
                 ? conversationPairs.subList(startIndex, endIndex)
                 : List.of();
 
-        // 11. 노트의 모든 자산 조회 (실패 업로드 정리 추적 행 제외)
+        // 11. 노트의 보관함(NOTE_ASSET) 자산 조회 (실패 업로드 정리 추적 행 및 TURN_ATTACHMENT 제외)
         List<Asset> noteAssets = assetRepository.findAllByNoteId(noteId).stream()
                 .filter(asset -> asset.getStatus() != AssetStatus.FAILED)
+                .filter(asset -> asset.getPurpose() == AssetPurpose.NOTE_ASSET)
                 .toList();
 
         // 12. 자산 정보 DTO 생성
@@ -572,9 +571,10 @@ public class NoteServiceImpl implements NoteService {
             assets = assetRepository.findAllByNoteId(noteId);
         }
 
-        // 3. 자산 정보 DTO 생성 (실패 업로드 정리 추적 행 제외)
+        // 3. 보관함(NOTE_ASSET) 자산 정보 DTO 생성 (실패 업로드 정리 추적 행 및 TURN_ATTACHMENT 제외)
         List<AssetListResponse.AssetInfo> assetInfos = assets.stream()
                 .filter(asset -> asset.getStatus() != AssetStatus.FAILED)
+                .filter(asset -> asset.getPurpose() == AssetPurpose.NOTE_ASSET)
                 .map(asset -> {
                     String thumbnailUrl = asset.getThumbnailObjectKey() != null
                             ? s3Service.getThumbnailUrl(asset.getThumbnailObjectKey())

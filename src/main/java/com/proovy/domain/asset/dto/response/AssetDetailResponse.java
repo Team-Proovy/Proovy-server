@@ -4,6 +4,7 @@ import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.proovy.domain.asset.entity.Asset;
+import com.proovy.domain.asset.entity.AssetPurpose;
 import io.swagger.v3.oas.annotations.media.Schema;
 import lombok.Builder;
 import lombok.Getter;
@@ -21,6 +22,9 @@ public class AssetDetailResponse {
 
     @Schema(description = "소속 노트 ID", example = "10")
     private Long noteId;
+
+    @Schema(description = "업로드 용도 (NOTE_ASSET, TURN_ATTACHMENT)", example = "NOTE_ASSET")
+    private String purpose;
 
     @Schema(description = "파일 출처 (upload: 업로드)", example = "upload")
     private String source;
@@ -87,6 +91,7 @@ public class AssetDetailResponse {
         AssetDetailResponseBuilder builder = AssetDetailResponse.builder()
                 .assetId(asset.getId())
                 .noteId(asset.getNoteId())
+                .purpose((asset.getPurpose() != null ? asset.getPurpose() : AssetPurpose.NOTE_ASSET).name())
                 .source(asset.getSource().name())
                 .fileName(asset.getFileName())
                 .fileSize(asset.getFileSize())

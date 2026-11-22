@@ -51,8 +51,18 @@ public class Asset {
     @Column(name = "pending_confirmed_object_key", length = 500)
     private String pendingConfirmedObjectKey; // 승격 copy 전 기록하는 확정 경로 intent (롤백·경쟁 정리)
 
+    @Column(name = "promotion_claimed_until")
+    private LocalDateTime promotionClaimedUntil; // DB 기반 승격 선점 만료 시각 (reconciler 경합 방지)
+
+    @Column(name = "pending_thumbnail_object_key", length = 500)
+    private String pendingThumbnailObjectKey; // 동기 썸네일 업로드 전 기록하는 intent (롤백 시 고아 정리)
+
     @Column(name = "thumbnail_object_key", length = 500)
     private String thumbnailObjectKey; // 썸네일 GCS 경로
+
+    @Column(name = "purpose", nullable = false, length = 32)
+    @Enumerated(EnumType.STRING)
+    private AssetPurpose purpose = AssetPurpose.NOTE_ASSET; // NOTE_ASSET(보관함) vs TURN_ATTACHMENT(턴 첨부)
 
     @Column(nullable = false, length = 20)
     @Enumerated(EnumType.STRING)
@@ -118,7 +128,7 @@ public class Asset {
     @Builder
     public Asset(Long userId, Long noteId, String fileName, Long fileSize,
                  String mimeType, String objectKey, String thumbnailObjectKey, AssetSource source,
-                 AssetStatus status, LocalDateTime uploadExpiresAt) {
+                 AssetStatus status, LocalDateTime uploadExpiresAt, AssetPurpose purpose) {
         this.userId = userId;
         this.noteId = noteId;
         this.fileName = fileName;
@@ -129,6 +139,7 @@ public class Asset {
         this.source = source;
         this.status = status;
         this.uploadExpiresAt = uploadExpiresAt;
+        this.purpose = purpose != null ? purpose : AssetPurpose.NOTE_ASSET;
     }
 
     public enum AssetSource {
@@ -165,19 +176,26 @@ public class Asset {
         this.pixelCount = pixelCount;
         this.ocrStatus = OcrStatus.processing;
         this.pendingConfirmedObjectKey = null;
+        this.promotionClaimedUntil = null;
+        this.pendingThumbnailObjectKey = null;
     }
 
     /**
-     * 확정 copy 전 durable promotion intent와 staging 정보를 기록한다.
+     * 확정 copy 전 durable promotion intent와 DB 기반 선점 만료 시각, staging 정보를 기록한다.
      */
-    public void claimPromotionIntent(String confirmedObjectKey, String stagingKey, Long stagingGeneration) {
+    public void claimPromotionIntent(String confirmedObjectKey, String stagingKey, Long stagingGeneration,
+                                     LocalDateTime claimedUntil, String pendingThumbnailKey) {
         this.pendingConfirmedObjectKey = confirmedObjectKey;
         this.stagingObjectKey = stagingKey;
         this.stagingGeneration = stagingGeneration;
+        this.promotionClaimedUntil = claimedUntil;
+        this.pendingThumbnailObjectKey = pendingThumbnailKey;
     }
 
     public void clearPendingConfirmedObjectKey() {
         this.pendingConfirmedObjectKey = null;
+        this.promotionClaimedUntil = null;
+        this.pendingThumbnailObjectKey = null;
     }
 
     public void clearStagingGeneration() {

@@ -25,13 +25,21 @@ import org.apache.pdfbox.cos.COSArray;
 import org.apache.pdfbox.cos.COSBase;
 import org.apache.pdfbox.cos.COSDictionary;
 import org.apache.pdfbox.cos.COSName;
+import org.apache.pdfbox.cos.COSStream;
 import org.apache.pdfbox.filter.Filter;
 import org.apache.pdfbox.filter.FilterFactory;
+import org.apache.pdfbox.io.MemoryUsageSetting;
+import org.apache.pdfbox.io.RandomAccessReadBuffer;
 import org.apache.pdfbox.pdfparser.PDFStreamParser;
 import org.apache.pdfbox.pdmodel.PDDocument;
 import org.apache.pdfbox.pdmodel.PDPage;
 import org.apache.pdfbox.pdmodel.PDResources;
+import org.apache.pdfbox.pdmodel.common.COSObjectable;
 import org.apache.pdfbox.pdmodel.common.PDRectangle;
+import org.apache.pdfbox.pdmodel.common.PDStream;
+import org.apache.pdfbox.pdmodel.font.PDFont;
+import org.apache.pdfbox.pdmodel.font.PDType3CharProc;
+import org.apache.pdfbox.pdmodel.font.PDType3Font;
 import org.apache.pdfbox.pdmodel.graphics.PDXObject;
 import org.apache.pdfbox.pdmodel.graphics.form.PDFormXObject;
 import org.apache.pdfbox.pdmodel.graphics.image.PDImageXObject;
@@ -60,6 +68,7 @@ public class AssetContentValidator {
     public static final int MAX_PDF_INSPECTED_XOBJECTS = 2_048;
     public static final long MAX_PDF_CONTENT_STREAM_BYTES = 8L * 1024 * 1024;
     public static final int MAX_PDF_CONTENT_STREAM_TOKENS = 200_000;
+    public static final long MAX_PDF_MEMORY_BYTES = 32L * 1024 * 1024;
     public static final long MAX_INLINE_IMAGE_DECODED_BYTES = 16L * 1024 * 1024;
     public static final long MAX_PAGE_INLINE_IMAGE_DECODED_BYTES = 32L * 1024 * 1024;
 
@@ -94,7 +103,12 @@ public class AssetContentValidator {
         if (!hasPdfSignature(bytes)) {
             throw new BusinessException(ErrorCode.ASSET4001);
         }
-        try (PDDocument document = Loader.loadPDF(bytes)) {
+        try (PDDocument document = Loader.loadPDF(
+                new RandomAccessReadBuffer(bytes),
+                null,
+                null,
+                null,
+                MemoryUsageSetting.setupMainMemoryOnly(MAX_PDF_MEMORY_BYTES).streamCache)) {
             if (document.isEncrypted()) {
                 throw new BusinessException(ErrorCode.ASSET4001);
             }
@@ -220,12 +234,61 @@ public class AssetContentValidator {
                 inspectPdfFormXObject(softMask.getGroup(), visited, stats);
             }
         }
+        for (COSName fontName : resources.getFontNames()) {
+            countInspectedPdfObject(stats);
+            PDFont font = resources.getFont(fontName);
+            if (font instanceof PDType3Font type3Font) {
+                COSBase fontCos = type3Font.getCOSObject();
+                if (fontCos == null || visited.add(fontCos)) {
+                    inspectPdfResources(type3Font.getResources(), visited, stats);
+                    COSDictionary charProcs = type3Font.getCharProcs();
+                    if (charProcs != null) {
+                        for (COSName glyphName : charProcs.keySet()) {
+                            COSBase rawProc = charProcs.getDictionaryObject(glyphName);
+                            if (rawProc instanceof COSStream procStream) {
+                                PDType3CharProc charProc = new PDType3CharProc(type3Font, procStream);
+                                if (visited.add(procStream)) {
+                                    countInspectedPdfObject(stats);
+                                    inspectPdfContentStream(charProc, visited, stats);
+                                    inspectPdfResources(charProc.getResources(), visited, stats);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     private static void inspectPdfContentStream(
             PDContentStream contentStream, Set<COSBase> visited, long[] stats) throws IOException {
         if (contentStream == null) {
             return;
+        }
+        if (contentStream instanceof PDPage page) {
+            Iterator<PDStream> streams = page.getContentStreams();
+            while (streams.hasNext()) {
+                PDStream pdStream = streams.next();
+                if (pdStream == null) {
+                    continue;
+                }
+                COSStream cosStream = pdStream.getCOSObject();
+                checkRawStreamLengthBound(cosStream);
+                byte[] contentBytes;
+                try (InputStream decoded = pdStream.createInputStream()) {
+                    if (decoded == null) {
+                        continue;
+                    }
+                    contentBytes = readBounded(decoded, MAX_PDF_CONTENT_STREAM_BYTES);
+                }
+                parseContentStreamTokens(contentBytes, stats);
+            }
+            return;
+        }
+
+        if (contentStream instanceof COSObjectable cosObj
+                && cosObj.getCOSObject() instanceof COSStream cosStream) {
+            checkRawStreamLengthBound(cosStream);
         }
         byte[] contentBytes;
         try (InputStream raw = contentStream.getContents()) {
@@ -234,6 +297,40 @@ public class AssetContentValidator {
             }
             contentBytes = readBounded(raw, MAX_PDF_CONTENT_STREAM_BYTES);
         }
+        parseContentStreamTokens(contentBytes, stats);
+    }
+
+    /**
+     * 압축 해제 전에 raw COSStream 길이와 raw 스트림 바이트 상한을 검사한다.
+     */
+    private static void checkRawStreamLengthBound(COSStream cosStream) throws IOException {
+        if (cosStream == null) {
+            return;
+        }
+        long declaredLength = cosStream.getLength();
+        if (declaredLength > MAX_PDF_CONTENT_STREAM_BYTES) {
+            throw new BusinessException(ErrorCode.ASSET4002);
+        }
+        try (InputStream rawEncoded = cosStream.createRawInputStream()) {
+            if (rawEncoded != null) {
+                readBoundedCountOnly(rawEncoded, MAX_PDF_CONTENT_STREAM_BYTES);
+            }
+        }
+    }
+
+    private static void readBoundedCountOnly(InputStream in, long maxBytes) throws IOException {
+        byte[] buf = new byte[8192];
+        long total = 0L;
+        int read;
+        while ((read = in.read(buf)) != -1) {
+            total += read;
+            if (total > maxBytes) {
+                throw new BusinessException(ErrorCode.ASSET4002);
+            }
+        }
+    }
+
+    private static void parseContentStreamTokens(byte[] contentBytes, long[] stats) throws IOException {
         if (contentBytes.length == 0) {
             return;
         }

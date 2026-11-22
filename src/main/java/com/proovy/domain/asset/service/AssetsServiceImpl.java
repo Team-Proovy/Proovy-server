@@ -6,12 +6,11 @@ import com.proovy.domain.asset.dto.response.AssetDetailResponse;
 import com.proovy.domain.asset.dto.response.DownloadUrlResponse;
 import com.proovy.domain.asset.dto.response.UploadUrlResponse;
 import com.proovy.domain.asset.entity.Asset;
+import com.proovy.domain.asset.entity.AssetPurpose;
 import com.proovy.domain.asset.entity.AssetStatus;
 import com.proovy.domain.asset.repository.AssetRepository;
 import com.proovy.domain.note.entity.Note;
 import com.proovy.domain.note.repository.NoteRepository;
-import com.proovy.domain.user.entity.PlanType;
-import com.proovy.domain.user.repository.UserPlanRepository;
 import com.proovy.global.exception.BusinessException;
 import com.proovy.global.infra.gcs.GcsService;
 import com.proovy.global.infra.thumbnail.ThumbnailService;
@@ -38,7 +37,6 @@ import java.io.ByteArrayInputStream;
 import java.time.LocalDateTime;
 import java.util.List;
 import java.util.UUID;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Supplier;
 
 @Slf4j
@@ -50,18 +48,17 @@ public class AssetsServiceImpl implements AssetsService {
     private final AssetRepository assetRepository;
     private final NoteRepository noteRepository;
     private final GcsService s3Service;
-    private final UserPlanRepository userPlanRepository;
     private final ThumbnailService thumbnailService;
     private final RunAssetDeletionGuard runAssetDeletionGuard;
     private final AssetContentValidator assetContentValidator;
+    private final StorageCleanupOutboxService storageCleanupOutboxService;
     private final PlatformTransactionManager transactionManager;
 
     private static final int PRESIGNED_URL_DURATION_MINUTES = 15;
-    private static final long BYTES_PER_MB = 1024L * 1024L;
+    private static final int PROMOTION_CLAIM_MINUTES = 5;
     private static final int OCR_TIMEOUT_MINUTES = 30; // OCR 처리 타임아웃
-    private static final long NOTE_STORAGE_LIMIT = 536_870_912L; // 512MB
+    public static final long NOTE_STORAGE_LIMIT = 536_870_912L; // 512MB
     private final ApplicationContext applicationContext;
-    private final ConcurrentHashMap<Long, String> inFlightPromotions = new ConcurrentHashMap<>();
 
     @PersistenceContext
     private EntityManager entityManager;
@@ -76,13 +73,13 @@ public class AssetsServiceImpl implements AssetsService {
     @Override
     @Transactional
     public UploadUrlResponse generateUploadUrl(Long userId, UploadUrlRequest request) {
-        // 1. 파일 형식 검증 (PDF, PNG, JPEG만 허용)
+        AssetPurpose purpose = request.getPurpose() != null ? request.getPurpose() : AssetPurpose.NOTE_ASSET;
+
+        // 1. 파일 형식 검증 (PDF, PNG, JPEG, WEBP 허용)
         validateMimeType(request.getMimeType());
 
-        // 2. 파일 크기 검증
-        PlanType planType = userPlanRepository.findActivePlanTypeByUserId(userId)
-                .orElse(PlanType.FREE);
-        validateFileSize(request.getFileSize(), planType);
+        // 2. 파일 크기 검증 (플랜 차등 없이 형식별 단일 기준: PDF 20MB, 이미지 15MB)
+        validateFileSize(request.getFileSize(), request.getMimeType());
 
         // 3. 파일명 검증
         validateFileName(request.getFileName());
@@ -95,8 +92,10 @@ public class AssetsServiceImpl implements AssetsService {
             throw new BusinessException(ErrorCode.NOTE4031);
         }
 
-        // 5. 스토리지 용량 검증
-        validateStorageCapacity(request.getNoteId(), request.getFileSize());
+        // 5. 스토리지 용량 검증 (NOTE_ASSET만 512MB 노트 저장 용량에 포함; TURN_ATTACHMENT 제외)
+        if (purpose == AssetPurpose.NOTE_ASSET) {
+            validateStorageCapacity(request.getNoteId(), request.getFileSize());
+        }
 
         // 6. S3 Key 생성
         String s3Key = generateS3Key(userId, request.getNoteId(), request.getFileName());
@@ -114,6 +113,7 @@ public class AssetsServiceImpl implements AssetsService {
                 .source(Asset.AssetSource.upload)
                 .status(AssetStatus.PENDING)
                 .uploadExpiresAt(expiresAt)
+                .purpose(purpose)
                 .build();
 
         Asset savedAsset = assetRepository.save(asset);
@@ -125,10 +125,10 @@ public class AssetsServiceImpl implements AssetsService {
                 PRESIGNED_URL_DURATION_MINUTES
         );
 
-        log.info("[Asset] Presigned URL 발급 완료 - assetId: {}, noteId: {}, userId: {}",
-                savedAsset.getId(), request.getNoteId(), userId);
+        log.info("[Asset] Presigned URL 발급 완료 - assetId: {}, noteId: {}, userId: {}, purpose: {}",
+                savedAsset.getId(), request.getNoteId(), userId, purpose);
 
-        return UploadUrlResponse.of(savedAsset.getId(), presignedUrl, expiresAt);
+        return UploadUrlResponse.of(savedAsset.getId(), presignedUrl, expiresAt, purpose);
     }
 
     private void validateMimeType(String mimeType) {
@@ -137,11 +137,17 @@ public class AssetsServiceImpl implements AssetsService {
         }
     }
 
-    private void validateFileSize(Long fileSize, PlanType planType) {
-        long maxFileSize = (long) planType.getSingleFileLimitMb() * BYTES_PER_MB;
-        if (fileSize > maxFileSize) {
+    private void validateFileSize(Long fileSize, String mimeType) {
+        long maxFileSize = maxBytesForMimeType(mimeType);
+        if (fileSize == null || fileSize < 1 || fileSize > maxFileSize) {
             throw new BusinessException(ErrorCode.ASSET4002);
         }
+    }
+
+    private static long maxBytesForMimeType(String mimeType) {
+        return "application/pdf".equals(mimeType)
+                ? AssetContentValidator.PDF_MAX_BYTES
+                : AssetContentValidator.IMAGE_MAX_BYTES;
     }
 
     private static final int MAX_FILE_NAME_LENGTH = 255;
@@ -218,17 +224,11 @@ public class AssetsServiceImpl implements AssetsService {
             throw new BusinessException(ErrorCode.ASSET4006);
         }
 
-        // 4. S3/GCS 메타데이터·바이트 스트림 상한(플랜 vs 포맷 최솟값)·시그니처·SHA-256 검증
+        // 4. S3/GCS 메타데이터·바이트 스트림 상한(형식별 단일 한도)·시그니처·SHA-256 검증
         //    검증/정책 거부 시에만 PENDING→FAILED 전환 후 객체를 정리하고, 일시적 GCS 오류는 재시도 가능 상태로 보존한다.
         final String stagingS3Key = asset.getObjectKey();
         final String mimeType = asset.getMimeType();
-        PlanType planType = userPlanRepository.findActivePlanTypeByUserId(userId)
-                .orElse(PlanType.FREE);
-        long planMaxBytes = (long) planType.getSingleFileLimitMb() * BYTES_PER_MB;
-        long formatMaxBytes = "application/pdf".equals(mimeType)
-                ? AssetContentValidator.PDF_MAX_BYTES
-                : AssetContentValidator.IMAGE_MAX_BYTES;
-        long effectiveMaxBytes = Math.min(planMaxBytes, formatMaxBytes);
+        long effectiveMaxBytes = maxBytesForMimeType(mimeType);
 
         GcsService.PinnedBlobBytes pinned = null;
         byte[] verifiedBytes;
@@ -237,8 +237,8 @@ public class AssetsServiceImpl implements AssetsService {
             pinned = s3Service.readFileBytesBoundedPinned(stagingS3Key, effectiveMaxBytes, ErrorCode.ASSET4002);
             verifiedBytes = pinned != null ? pinned.bytes() : null;
             validated = assetContentValidator.validate(verifiedBytes, mimeType);
-            validateFileSize(validated.byteSize(), planType);
-            if (validated.byteSize() > asset.getFileSize()) {
+            validateFileSize(validated.byteSize(), mimeType);
+            if (asset.getPurpose() == AssetPurpose.NOTE_ASSET && validated.byteSize() > asset.getFileSize()) {
                 validateStorageCapacity(asset.getNoteId(), validated.byteSize() - asset.getFileSize());
             }
         } catch (BusinessException e) {
@@ -248,107 +248,103 @@ public class AssetsServiceImpl implements AssetsService {
             throw e;
         }
 
-        // 4.5. 검증 완료된 바이트를 불변 확정 경로로 승격하기 전에 REQUIRES_NEW로 durable intent를 선점한다.
-        //      롤백·단절 또는 서로 다른 generation 경쟁 시 고아 confirmed 객체가 남지 않도록 한다.
+        // 4.5. 검증 완료된 바이트를 불변 확정 경로로 승격하기 전에 REQUIRES_NEW로 DB 기반 durable intent를 선점한다.
+        //      롤백·단절 또는 서로 다른 generation/인스턴스 경쟁 시 고아 confirmed·thumbnail 객체가 남지 않도록 한다.
         final String confirmedS3Key = buildConfirmedS3Key(stagingS3Key, validated.sha256());
+        final String expectedPendingThumbnailKey = mimeType.startsWith("image/")
+                ? ThumbnailService.generateThumbnailS3Key(confirmedS3Key)
+                : null;
         final Long stagingGeneration = pinned != null ? pinned.generation() : null;
         final Long assetIdRef = asset.getId();
         final boolean txSyncActive = TransactionSynchronizationManager.isSynchronizationActive();
+        final LocalDateTime claimUntil = LocalDateTime.now().plusMinutes(PROMOTION_CLAIM_MINUTES);
 
         executeRequiresNew(() -> claimPendingPromotionIntent(
-                assetIdRef, confirmedS3Key, stagingS3Key, stagingGeneration));
+                assetIdRef, confirmedS3Key, stagingS3Key, stagingGeneration, claimUntil, expectedPendingThumbnailKey));
         if (entityManager != null && entityManager.contains(asset)) {
             entityManager.refresh(asset);
         }
 
-        inFlightPromotions.put(assetIdRef, confirmedS3Key);
+        if (txSyncActive) {
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCompletion(int status) {
+                    if (status != TransactionSynchronization.STATUS_COMMITTED) {
+                        reconcileRolledBackPromotion(assetIdRef, confirmedS3Key);
+                    }
+                }
+            });
+        }
+
+        if (!confirmedS3Key.equals(stagingS3Key)) {
+            try (ByteArrayInputStream verifiedStream = new ByteArrayInputStream(verifiedBytes)) {
+                s3Service.uploadFile(confirmedS3Key, verifiedStream, verifiedBytes.length, mimeType);
+            } catch (BusinessException e) {
+                throw e;
+            } catch (Exception e) {
+                throw new BusinessException(ErrorCode.COMMON500);
+            }
+        }
+
+        // 5. Asset 상태 업데이트 (PENDING → ACTIVE, 불변 key·SHA-256·메타데이터 확정)
+        // Optimistic Locking으로 동시 요청 처리
         try {
-            if (txSyncActive) {
-                TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
-                    @Override
-                    public void afterCompletion(int status) {
-                        inFlightPromotions.remove(assetIdRef, confirmedS3Key);
-                        if (status != TransactionSynchronization.STATUS_COMMITTED) {
-                            reconcileRolledBackPromotion(assetIdRef, confirmedS3Key);
-                        }
-                    }
-                });
-            }
+            asset.relocateObjectKey(confirmedS3Key);
+            asset.confirmMetadata(
+                    validated.sha256(),
+                    validated.byteSize(),
+                    validated.pageCount(),
+                    validated.pixelWidth(),
+                    validated.pixelHeight(),
+                    validated.pixelCount()
+            );
+            assetRepository.saveAndFlush(asset);
+        } catch (OptimisticLockingFailureException e) {
+            // 동시 요청으로 인한 충돌 - 이미 다른 요청이 처리됨
+            log.warn("[Asset] 업로드 확인 동시 요청 충돌 - assetId: {}", assetId);
+            throw new BusinessException(ErrorCode.ASSET4091);
+        }
 
-            if (!confirmedS3Key.equals(stagingS3Key)) {
-                try (ByteArrayInputStream verifiedStream = new ByteArrayInputStream(verifiedBytes)) {
-                    s3Service.uploadFile(confirmedS3Key, verifiedStream, verifiedBytes.length, mimeType);
-                } catch (BusinessException e) {
-                    throw e;
-                } catch (Exception e) {
-                    throw new BusinessException(ErrorCode.COMMON500);
-                }
-            }
+        // 6. 썸네일 생성 및 스테이징 객체 정리
+        final Long savedAssetId = asset.getId();
 
-            // 5. Asset 상태 업데이트 (PENDING → ACTIVE, 불변 key·SHA-256·메타데이터 확정)
-            // Optimistic Locking으로 동시 요청 처리
+        // 이미지 파일인 경우: 이미 검증·고정된 verifiedBytes로 동기 썸네일 생성 (mutable key 재조회 차단)
+        if (mimeType.startsWith("image/")) {
             try {
-                asset.relocateObjectKey(confirmedS3Key);
-                asset.confirmMetadata(
-                        validated.sha256(),
-                        validated.byteSize(),
-                        validated.pageCount(),
-                        validated.pixelWidth(),
-                        validated.pixelHeight(),
-                        validated.pixelCount()
-                );
-                assetRepository.saveAndFlush(asset);
-            } catch (OptimisticLockingFailureException e) {
-                // 동시 요청으로 인한 충돌 - 이미 다른 요청이 처리됨
-                log.warn("[Asset] 업로드 확인 동시 요청 충돌 - assetId: {}", assetId);
-                throw new BusinessException(ErrorCode.ASSET4091);
-            }
-
-            // 6. 썸네일 생성 및 스테이징 객체 정리
-            final Long savedAssetId = asset.getId();
-
-            // 이미지 파일인 경우: 이미 검증·고정된 verifiedBytes로 동기 썸네일 생성 (mutable key 재조회 차단)
-            if (mimeType.startsWith("image/")) {
-                try {
-                    String thumbnailS3Key = thumbnailService.generateThumbnailSync(verifiedBytes, confirmedS3Key, mimeType);
-                    if (thumbnailS3Key == null) {
-                        // 디코딩 이슈가 있어도 이미지는 즉시 미리보기가 가능해야 하므로 불변 확정 원본을 fallback으로 사용
-                        thumbnailS3Key = confirmedS3Key;
-                        log.warn("[Asset] 이미지 썸네일 생성 실패 - 확정 원본 fallback 사용 - assetId: {}, mimeType: {}",
-                                savedAssetId, mimeType);
-                    }
-
-                    // 썸네일 생성 성공 또는 fallback - 같은 트랜잭션 내에서 직접 업데이트
-                    asset.updateThumbnail(thumbnailS3Key);
-                    assetRepository.save(asset);
-                    log.info("[Asset] 이미지 썸네일 생성 완료 (동기) - assetId: {}, thumbnailS3Key: {}",
-                            savedAssetId, thumbnailS3Key);
-                } catch (Exception e) {
-                    log.error("[Asset] 이미지 썸네일 생성 중 오류 - assetId: {}, error: {}", savedAssetId, e.getMessage(), e);
+                String thumbnailS3Key = thumbnailService.generateThumbnailSync(verifiedBytes, confirmedS3Key, mimeType);
+                if (thumbnailS3Key == null) {
+                    // 디코딩 이슈가 있어도 이미지는 즉시 미리보기가 가능해야 하므로 불변 확정 원본을 fallback으로 사용
+                    thumbnailS3Key = confirmedS3Key;
+                    log.warn("[Asset] 이미지 썸네일 생성 실패 - 확정 원본 fallback 사용 - assetId: {}, mimeType: {}",
+                            savedAssetId, mimeType);
                 }
-            }
 
-            final boolean hasSeparateStaging = !confirmedS3Key.equals(stagingS3Key);
-            final boolean asyncPdfThumb = mimeType.equals("application/pdf");
-            if (txSyncActive) {
-                TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
-                    @Override
-                    public void afterCommit() {
-                        if (hasSeparateStaging) {
-                            attemptActiveStagingCleanup(savedAssetId, stagingS3Key, stagingGeneration);
-                        }
-                        if (asyncPdfThumb) {
-                            thumbnailService.generateThumbnailAsync(savedAssetId, confirmedS3Key, mimeType);
-                        }
+                // 썸네일 생성 성공 또는 fallback - 같은 트랜잭션 내에서 직접 업데이트
+                asset.updateThumbnail(thumbnailS3Key);
+                assetRepository.save(asset);
+                log.info("[Asset] 이미지 썸네일 생성 완료 (동기) - assetId: {}, thumbnailS3Key: {}",
+                        savedAssetId, thumbnailS3Key);
+            } catch (Exception e) {
+                log.error("[Asset] 이미지 썸네일 생성 중 오류 - assetId: {}, error: {}", savedAssetId, e.getMessage(), e);
+            }
+        }
+
+        final boolean hasSeparateStaging = !confirmedS3Key.equals(stagingS3Key);
+        final boolean asyncPdfThumb = mimeType.equals("application/pdf");
+        if (txSyncActive) {
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCommit() {
+                    if (hasSeparateStaging) {
+                        attemptActiveStagingCleanup(savedAssetId, stagingS3Key, stagingGeneration);
                     }
-                });
-            } else if (hasSeparateStaging) {
-                attemptActiveStagingCleanup(savedAssetId, stagingS3Key, stagingGeneration);
-            }
-        } finally {
-            if (!txSyncActive) {
-                inFlightPromotions.remove(assetIdRef, confirmedS3Key);
-            }
+                    if (asyncPdfThumb) {
+                        thumbnailService.generateThumbnailAsync(savedAssetId, confirmedS3Key, mimeType);
+                    }
+                }
+            });
+        } else if (hasSeparateStaging) {
+            attemptActiveStagingCleanup(savedAssetId, stagingS3Key, stagingGeneration);
         }
 
         log.info("[Asset] 업로드 확인 완료 - assetId: {}, userId: {}, ocrStatus: {}",
@@ -398,56 +394,14 @@ public class AssetsServiceImpl implements AssetsService {
         // run이 의존한 asset은 hard delete할 수 없다 (S13 DELETING 전환 전, 접수와 같은 Note 잠금 순서)
         runAssetDeletionGuard.requireNoRunDependency(List.of(asset.getNoteId()), List.of(assetId));
 
-        // GCS 키 저장 (트랜잭션 커밋 후 삭제를 위해)
-        final String objectKey = asset.getObjectKey();
-        final String thumbnailObjectKey = asset.getThumbnailObjectKey();
-        final String stagingObjectKey = asset.getStagingObjectKey();
-        final String pendingConfirmedObjectKey = asset.getPendingConfirmedObjectKey();
+        List<StorageCleanupOutboxService.CleanupTarget> cleanupTargets =
+                storageCleanupOutboxService.collectTargets(List.of(asset));
 
         // 3. DB Asset 레코드 삭제 (먼저 수행)
         assetRepository.delete(asset);
 
-        // 4. 트랜잭션 커밋 후 GCS 파일 삭제 (afterCommit 콜백)
-        TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
-            @Override
-            public void afterCommit() {
-                // GCS 원본 파일 삭제
-                try {
-                    s3Service.deleteFile(objectKey);
-                    log.info("[Asset] GCS 원본 파일 삭제 완료 - objectKey: {}", objectKey);
-                } catch (Exception e) {
-                    log.error("[Asset] GCS 원본 파일 삭제 실패 - objectKey: {}, error: {}", objectKey, e.getMessage());
-                }
-
-                // GCS 썸네일 삭제 (원본과 다른 경우에만)
-                if (thumbnailObjectKey != null && !thumbnailObjectKey.equals(objectKey)) {
-                    try {
-                        s3Service.deleteFile(thumbnailObjectKey);
-                        log.info("[Asset] GCS 썸네일 삭제 완료 - thumbnailObjectKey: {}", thumbnailObjectKey);
-                    } catch (Exception e) {
-                        log.error("[Asset] GCS 썸네일 삭제 실패 - thumbnailObjectKey: {}, error: {}", thumbnailObjectKey, e.getMessage());
-                    }
-                }
-
-                if (stagingObjectKey != null && !stagingObjectKey.equals(objectKey)) {
-                    try {
-                        s3Service.deleteFile(stagingObjectKey);
-                    } catch (Exception e) {
-                        log.warn("[Asset] GCS staging 파일 삭제 실패 - stagingObjectKey: {}, error: {}",
-                                stagingObjectKey, e.getMessage());
-                    }
-                }
-
-                if (pendingConfirmedObjectKey != null && !pendingConfirmedObjectKey.equals(objectKey)) {
-                    try {
-                        s3Service.deleteFile(pendingConfirmedObjectKey);
-                    } catch (Exception e) {
-                        log.warn("[Asset] GCS pending confirmed 파일 삭제 실패 - key: {}, error: {}",
-                                pendingConfirmedObjectKey, e.getMessage());
-                    }
-                }
-            }
-        });
+        // 4. 영속 cleanup outbox 등록 및 커밋 후 즉시 삭제 시도 (staging/pendingConfirmed 포함, 미만료 write window 보호)
+        storageCleanupOutboxService.enqueueAndScheduleAfterCommit(cleanupTargets);
 
         log.info("[Asset] 자산 삭제 완료 (DB) - assetId: {}, userId: {}", assetId, userId);
     }
@@ -532,7 +486,8 @@ public class AssetsServiceImpl implements AssetsService {
     }
 
     private boolean claimPendingPromotionIntent(
-            Long assetId, String confirmedKey, String stagingKey, Long stagingGeneration) {
+            Long assetId, String confirmedKey, String stagingKey, Long stagingGeneration,
+            LocalDateTime claimedUntil, String pendingThumbnailKey) {
         try {
             Asset pending = assetRepository.findById(assetId)
                     .orElseThrow(() -> new BusinessException(ErrorCode.ASSET4091));
@@ -543,7 +498,7 @@ public class AssetsServiceImpl implements AssetsService {
                     && !pending.getPendingConfirmedObjectKey().equals(confirmedKey)) {
                 throw new BusinessException(ErrorCode.ASSET4091);
             }
-            pending.claimPromotionIntent(confirmedKey, stagingKey, stagingGeneration);
+            pending.claimPromotionIntent(confirmedKey, stagingKey, stagingGeneration, claimedUntil, pendingThumbnailKey);
             assetRepository.saveAndFlush(pending);
             return true;
         } catch (OptimisticLockingFailureException e) {
@@ -561,12 +516,29 @@ public class AssetsServiceImpl implements AssetsService {
                 executeRequiresNew(() -> clearPendingConfirmedKey(assetId, trackedKey));
                 return;
             }
+            String trackedThumbKey = asset.getPendingThumbnailObjectKey();
+            boolean deletedAll = true;
             try {
                 s3Service.deleteFile(trackedKey);
-                executeRequiresNew(() -> clearPendingConfirmedKey(assetId, trackedKey));
             } catch (Exception e) {
-                log.warn("[Asset] 롤백된 confirmed GCS 객체 정리 실패 (스케줄러로 이월) - assetId: {}, key: {}, error: {}",
+                deletedAll = false;
+                log.warn("[Asset] 롤백된 confirmed GCS 객체 정리 실패 (outbox 이월) - assetId: {}, key: {}, error: {}",
                         assetId, trackedKey, e.getMessage());
+                storageCleanupOutboxService.enqueueRequiresNew(trackedKey, null, LocalDateTime.now());
+            }
+            if (trackedThumbKey != null && !trackedThumbKey.equals(trackedKey)
+                    && !trackedThumbKey.equals(asset.getThumbnailObjectKey())) {
+                try {
+                    s3Service.deleteFile(trackedThumbKey);
+                } catch (Exception e) {
+                    deletedAll = false;
+                    log.warn("[Asset] 롤백된 고아 썸네일 GCS 객체 정리 실패 (outbox 이월) - assetId: {}, key: {}, error: {}",
+                            assetId, trackedThumbKey, e.getMessage());
+                    storageCleanupOutboxService.enqueueRequiresNew(trackedThumbKey, null, LocalDateTime.now());
+                }
+            }
+            if (deletedAll) {
+                executeRequiresNew(() -> clearPendingConfirmedKey(assetId, trackedKey));
             }
         });
     }
@@ -656,13 +628,19 @@ public class AssetsServiceImpl implements AssetsService {
         reconcilePendingPromotions();
         reconcileFailedAssets();
         reconcileActiveStagingCleanups();
+        storageCleanupOutboxService.processDueOutboxItems();
     }
 
     private void reconcilePendingPromotions() {
+        LocalDateTime now = LocalDateTime.now();
         List<Asset> pendingPromotions = assetRepository.findByPendingConfirmedObjectKeyIsNotNull();
         for (Asset asset : pendingPromotions) {
             String pendingKey = asset.getPendingConfirmedObjectKey();
-            if (pendingKey == null || inFlightPromotions.containsKey(asset.getId())) {
+            if (pendingKey == null) {
+                continue;
+            }
+            // DB 기반 선점 lease가 유효한 동안은 다른 인스턴스/요청이 승격 중이므로 건드리지 않는다.
+            if (asset.getPromotionClaimedUntil() != null && asset.getPromotionClaimedUntil().isAfter(now)) {
                 continue;
             }
             if (asset.getStatus() == AssetStatus.ACTIVE && pendingKey.equals(asset.getObjectKey())) {
@@ -676,6 +654,11 @@ public class AssetsServiceImpl implements AssetsService {
             }
             try {
                 s3Service.deleteFile(pendingKey);
+                String pendingThumb = asset.getPendingThumbnailObjectKey();
+                if (pendingThumb != null && !pendingThumb.equals(pendingKey)
+                        && !pendingThumb.equals(asset.getThumbnailObjectKey())) {
+                    s3Service.deleteFile(pendingThumb);
+                }
                 executeRequiresNew(() -> clearPendingConfirmedKey(asset.getId(), pendingKey));
             } catch (Exception e) {
                 log.warn("[Asset] 고아 confirmed 객체 정리 실패 - assetId: {}, key: {}, error: {}",

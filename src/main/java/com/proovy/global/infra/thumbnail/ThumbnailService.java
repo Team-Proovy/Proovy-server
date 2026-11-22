@@ -9,6 +9,8 @@ import com.proovy.global.response.ErrorCode;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.pdfbox.Loader;
+import org.apache.pdfbox.io.MemoryUsageSetting;
+import org.apache.pdfbox.io.RandomAccessReadBuffer;
 import org.apache.pdfbox.pdmodel.PDDocument;
 import org.apache.pdfbox.pdmodel.PDPage;
 import org.apache.pdfbox.pdmodel.common.PDRectangle;
@@ -54,6 +56,7 @@ public class ThumbnailService {
     private static final int MAX_PDF_RENDER_EDGE_PX = 2048;
     private static final long MAX_PDF_RENDER_PIXELS = 4_194_304L; // 2048 * 2048
     private static final int MAX_CONCURRENT_THUMBNAIL_RENDERS = 2;
+    private static final long MAX_PDF_MEMORY_BYTES = 32L * 1024 * 1024;
     private static final long MAX_FILE_SIZE_BYTES = 50 * 1024 * 1024; // 50MB 제한
     private final Semaphore renderPermits = new Semaphore(MAX_CONCURRENT_THUMBNAIL_RENDERS);
 
@@ -190,7 +193,12 @@ public class ThumbnailService {
      */
     byte[] createPdfThumbnail(byte[] pdfBytes) throws Exception {
         renderPermits.acquire();
-        try (PDDocument document = Loader.loadPDF(pdfBytes)) {
+        try (PDDocument document = Loader.loadPDF(
+                new RandomAccessReadBuffer(pdfBytes),
+                null,
+                null,
+                null,
+                MemoryUsageSetting.setupMainMemoryOnly(MAX_PDF_MEMORY_BYTES).streamCache)) {
             if (document.getNumberOfPages() == 0) {
                 throw new IllegalArgumentException("PDF에 페이지가 없습니다.");
             }
@@ -336,7 +344,7 @@ public class ThumbnailService {
      * users/{userId}/notes/{noteId}/assets/{uuid}_{filename}
      * → users/{userId}/notes/{noteId}/thumbnails/{uuid}_thumb.jpg
      */
-    private String generateThumbnailS3Key(String originalS3Key) {
+    public static String generateThumbnailS3Key(String originalS3Key) {
         String[] parts = originalS3Key.split("/");
         if (parts.length < 5) {
             throw new IllegalArgumentException("잘못된 S3 키 형식: " + originalS3Key);

@@ -70,21 +70,28 @@ public interface AssetRepository extends JpaRepository<Asset, Long> {
     @Query("SELECT a.noteId AS noteId, COUNT(a) AS count " +
            "FROM Asset a " +
            "WHERE a.noteId IN :noteIds " +
+           "AND a.purpose = com.proovy.domain.asset.entity.AssetPurpose.NOTE_ASSET " +
            "AND a.status <> com.proovy.domain.asset.entity.AssetStatus.FAILED " +
            "GROUP BY a.noteId")
     List<Map<String, Object>> countByNoteIdIn(@Param("noteIds") List<Long> noteIds);
 
     /**
-     * 특정 노트의 특정 상태 자산 파일 크기 합계 조회
+     * 특정 노트의 특정 상태 NOTE_ASSET 파일 크기 합계 조회 (TURN_ATTACHMENT 제외)
      */
-    @Query("SELECT COALESCE(SUM(a.fileSize), 0) FROM Asset a WHERE a.noteId = :noteId AND a.status = :status")
+    @Query("SELECT COALESCE(SUM(a.fileSize), 0) FROM Asset a " +
+           "WHERE a.noteId = :noteId " +
+           "AND a.purpose = com.proovy.domain.asset.entity.AssetPurpose.NOTE_ASSET " +
+           "AND a.status = :status")
     Long sumFileSizeByNoteIdAndStatus(@Param("noteId") Long noteId, @Param("status") AssetStatus status);
 
     /**
-     * 특정 사용자의 ACTIVE 상태 자산 파일 크기 합계 조회
+     * 특정 사용자의 ACTIVE 상태 NOTE_ASSET 파일 크기 합계 조회 (TURN_ATTACHMENT 제외)
      * (PENDING, FAILED 상태는 실제 S3에 저장되지 않으므로 제외)
      */
-    @Query("SELECT COALESCE(SUM(a.fileSize), 0) FROM Asset a WHERE a.userId = :userId AND a.status = com.proovy.domain.asset.entity.AssetStatus.ACTIVE")
+    @Query("SELECT COALESCE(SUM(a.fileSize), 0) FROM Asset a " +
+           "WHERE a.userId = :userId " +
+           "AND a.purpose = com.proovy.domain.asset.entity.AssetPurpose.NOTE_ASSET " +
+           "AND a.status = com.proovy.domain.asset.entity.AssetStatus.ACTIVE")
     Long sumFileSizeByUserId(@Param("userId") Long userId);
 
     /**

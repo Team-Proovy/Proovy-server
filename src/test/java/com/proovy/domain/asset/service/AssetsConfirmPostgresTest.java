@@ -16,9 +16,15 @@ import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import com.proovy.domain.asset.dto.request.UploadUrlRequest;
 import com.proovy.domain.asset.entity.Asset;
+import com.proovy.domain.asset.entity.AssetPurpose;
 import com.proovy.domain.asset.entity.AssetStatus;
 import com.proovy.domain.asset.repository.AssetRepository;
+import com.proovy.domain.asset.repository.StorageCleanupOutboxRepository;
+import com.proovy.domain.note.service.NoteService;
+import com.proovy.domain.storage.dto.request.BulkDeleteRequest;
+import com.proovy.domain.storage.service.StorageService;
 import com.proovy.global.exception.BusinessException;
 import com.proovy.global.infra.gcs.GcsService;
 import com.proovy.global.response.ErrorCode;
@@ -36,14 +42,20 @@ import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.mockito.InOrder;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
+import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.support.TransactionTemplate;
+
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 /**
  * 실제 Spring proxy + PlatformTransactionManager(REQUIRES_NEW) + Postgres에서
@@ -51,6 +63,7 @@ import org.springframework.transaction.support.TransactionTemplate;
  */
 @Tag("postgres")
 @ActiveProfiles("test")
+@AutoConfigureMockMvc
 @SpringBootTest(properties = {
         "gcs.project-id=proovy-test",
         "gcs.bucket=proovy-local-assets",
@@ -90,6 +103,10 @@ class AssetsConfirmPostgresTest {
 
     @Autowired AssetsService assetsService;
     @Autowired AssetRepository assetRepository;
+    @Autowired StorageCleanupOutboxRepository outboxRepository;
+    @Autowired StorageService storageService;
+    @Autowired NoteService noteService;
+    @Autowired MockMvc mockMvc;
     @Autowired PlatformTransactionManager transactionManager;
     @Autowired org.springframework.jdbc.core.JdbcTemplate jdbcTemplate;
     @MockitoBean GcsService gcsService;
@@ -317,6 +334,7 @@ class AssetsConfirmPostgresTest {
         byte[] png = encodeTestPng(24, 24, Color.GREEN);
         String stagingKey = "users/1001/notes/2001/assets/uuid-rb_ok.png";
         String expectedConfirmed = AssetsServiceImpl.buildConfirmedS3Key(stagingKey, HashUtils.sha256(png));
+        String expectedThumb = com.proovy.global.infra.thumbnail.ThumbnailService.generateThumbnailS3Key(expectedConfirmed);
 
         Asset pending = assetRepository.saveAndFlush(Asset.builder()
                 .userId(ALICE)
@@ -338,12 +356,16 @@ class AssetsConfirmPostgresTest {
         });
 
         verify(gcsService).uploadFile(eq(expectedConfirmed), any(), eq((long) png.length), eq("image/png"));
+        verify(gcsService).uploadFile(eq(expectedThumb), any(), anyLong(), eq("image/jpeg"));
         verify(gcsService).deleteFile(expectedConfirmed);
+        verify(gcsService).deleteFile(expectedThumb);
 
         Asset afterRollback = assetRepository.findById(pending.getId()).orElseThrow();
         assertThat(afterRollback.getStatus()).isEqualTo(AssetStatus.PENDING);
         assertThat(afterRollback.getObjectKey()).isEqualTo(stagingKey);
         assertThat(afterRollback.getPendingConfirmedObjectKey()).isNull();
+        assertThat(afterRollback.getPendingThumbnailObjectKey()).isNull();
+        assertThat(afterRollback.getPromotionClaimedUntil()).isNull();
     }
 
     @Test
@@ -441,6 +463,167 @@ class AssetsConfirmPostgresTest {
         Asset afterExpirySweep = assetRepository.findById(pending.getId()).orElseThrow();
         assertThat(afterExpirySweep.getStagingObjectKey()).isNull();
         assertThat(afterExpirySweep.getStagingGeneration()).isNull();
+    }
+
+    @Test
+    void uploadPolicyEndpointIsPublicAndMatchesServerValidationConstants() throws Exception {
+        mockMvc.perform(get("/api/assets/upload-policy"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.isSuccess").value(true))
+                .andExpect(jsonPath("$.result.pdf.maxFileSizeBytes").value(AssetContentValidator.PDF_MAX_BYTES))
+                .andExpect(jsonPath("$.result.pdf.maxPages").value(AssetContentValidator.PDF_MAX_PAGES))
+                .andExpect(jsonPath("$.result.image.maxFileSizeBytes").value(AssetContentValidator.IMAGE_MAX_BYTES))
+                .andExpect(jsonPath("$.result.turnAttachment.maxAttachmentsPerTurn").value(10))
+                .andExpect(jsonPath("$.result.noteStorageLimitBytes").value(AssetsServiceImpl.NOTE_STORAGE_LIMIT));
+    }
+
+    @Test
+    void turnAttachmentsBypassNoteStorageLimitAndAreExcludedFromStorageAndNoteLists() throws Exception {
+        // ALICE_NOTE(2001)에 기존 NOTE_ASSET 외 512MB에 가까운 NOTE_ASSET이 있어도 TURN_ATTACHMENT(PDF+이미지 다중)는 허용·미노출
+        Asset bigNoteAsset = assetRepository.saveAndFlush(Asset.builder()
+                .userId(ALICE)
+                .noteId(ALICE_NOTE)
+                .fileName("big-note.pdf")
+                .fileSize(AssetsServiceImpl.NOTE_STORAGE_LIMIT - 2_000_000L)
+                .mimeType("application/pdf")
+                .objectKey("users/1001/notes/2001/confirmed/big-note.pdf")
+                .source(Asset.AssetSource.upload)
+                .status(AssetStatus.ACTIVE)
+                .purpose(AssetPurpose.NOTE_ASSET)
+                .build());
+
+        try {
+            when(gcsService.generatePresignedUploadUrl(anyString(), anyString(), any(Integer.class)))
+                    .thenReturn("https://example.test/upload");
+            // NOTE_ASSET 추가 시 512MB 초과로 거절
+            assertThatThrownBy(() -> assetsService.generateUploadUrl(ALICE, new UploadUrlRequest(
+                    ALICE_NOTE, "overflow.pdf", "application/pdf", 5_000_000L, AssetPurpose.NOTE_ASSET)))
+                    .isInstanceOf(BusinessException.class)
+                    .extracting(e -> ((BusinessException) e).getErrorCode())
+                    .isEqualTo(ErrorCode.STORAGE4005);
+
+            // TURN_ATTACHMENT 다중 첨부(PDF + 이미지)는 512MB 한도와 무관하게 발급·확정 성공
+            var turnPdfResp = assetsService.generateUploadUrl(ALICE, new UploadUrlRequest(
+                    ALICE_NOTE, "turn-sheet.pdf", "application/pdf", 5_000_000L, AssetPurpose.TURN_ATTACHMENT));
+            var turnImgResp = assetsService.generateUploadUrl(ALICE, new UploadUrlRequest(
+                    ALICE_NOTE, "turn-photo.png", "image/png", 1024L, AssetPurpose.TURN_ATTACHMENT));
+
+            byte[] png = encodeTestPng(16, 16, Color.RED);
+            Asset turnImg = assetRepository.findById(turnImgResp.getAssetId()).orElseThrow();
+            when(gcsService.readFileBytesBoundedPinned(eq(turnImg.getObjectKey()), anyLong(), eq(ErrorCode.ASSET4002)))
+                    .thenReturn(new GcsService.PinnedBlobBytes(png, 201L));
+            var confirmedImg = assetsService.confirmUpload(ALICE, turnImg.getId());
+            assertThat(confirmedImg.getPurpose()).isEqualTo("TURN_ATTACHMENT");
+
+            // 보관함·노트 자산 목록·사용량에 TURN_ATTACHMENT가 노출되거나 합산되지 않는다
+            var storageUsage = storageService.getStorageUsage(ALICE, null);
+            var note2001Storage = storageUsage.notes().stream()
+                    .filter(n -> n.noteId().equals(ALICE_NOTE))
+                    .findFirst()
+                    .orElseThrow();
+            assertThat(note2001Storage.assets())
+                    .extracting("fileName")
+                    .doesNotContain("turn-sheet.pdf", "turn-photo.png");
+
+            var noteAssetList = noteService.getAssetList(ALICE, ALICE_NOTE, null);
+            assertThat(noteAssetList.getAssets())
+                    .extracting("fileName")
+                    .doesNotContain("turn-sheet.pdf", "turn-photo.png");
+
+            var noteDetail = noteService.getNoteDetail(ALICE, ALICE_NOTE, 0, 10);
+            assertThat(noteDetail.getAssets())
+                    .extracting("fileName")
+                    .doesNotContain("turn-sheet.pdf", "turn-photo.png");
+
+            // 정리
+            assetsService.deleteAsset(ALICE, turnPdfResp.getAssetId());
+            assetsService.deleteAsset(ALICE, turnImgResp.getAssetId());
+        } finally {
+            assetRepository.deleteById(bigNoteAsset.getId());
+        }
+    }
+
+    @Test
+    void dbPromotionClaimProtectsInFlightConfirmedObjectAndSweepsAfterExpiry() {
+        String stagingKey = "users/1001/notes/2001/assets/uuid-claim_ok.png";
+        String pendingConfirmed = "users/1001/notes/2001/confirmed/uuid-claim-abc.png";
+        String pendingThumb = "users/1001/notes/2001/thumbnails/uuid-claim-abc_thumb.jpg";
+
+        Asset claimed = Asset.builder()
+                .userId(ALICE)
+                .noteId(ALICE_NOTE)
+                .fileName("claim.png")
+                .fileSize(128L)
+                .mimeType("image/png")
+                .objectKey(stagingKey)
+                .source(Asset.AssetSource.upload)
+                .status(AssetStatus.PENDING)
+                .build();
+        claimed.claimPromotionIntent(pendingConfirmed, stagingKey, 301L,
+                LocalDateTime.now().plusMinutes(5), pendingThumb);
+        claimed = assetRepository.saveAndFlush(claimed);
+
+        // lease가 유효한 동안은 다른 인스턴스의 reconciler가 삭제하지 않는다
+        assetsService.cleanupFailedUploadAssets();
+        verify(gcsService, never()).deleteFile(pendingConfirmed);
+        verify(gcsService, never()).deleteFile(pendingThumb);
+
+        // lease 만료 후에는 confirmed와 orphan thumbnail을 모두 정리하고 intent를 비운다
+        jdbcTemplate.update(
+                "UPDATE assets SET promotion_claimed_until = ? WHERE id = ?",
+                java.sql.Timestamp.valueOf(LocalDateTime.now().minusMinutes(1)),
+                claimed.getId());
+        assetsService.cleanupFailedUploadAssets();
+
+        verify(gcsService).deleteFile(pendingConfirmed);
+        verify(gcsService).deleteFile(pendingThumb);
+        Asset cleaned = assetRepository.findById(claimed.getId()).orElseThrow();
+        assertThat(cleaned.getPendingConfirmedObjectKey()).isNull();
+        assertThat(cleaned.getPendingThumbnailObjectKey()).isNull();
+        assertThat(cleaned.getPromotionClaimedUntil()).isNull();
+
+        assetRepository.deleteById(claimed.getId());
+    }
+
+    @Test
+    void bulkDeleteEnqueuesUnexpiredStagingKeyInOutboxAndSweepsAfterExpiry() {
+        String confirmedKey = "users/1001/notes/2001/confirmed/uuid-bulk-123.png";
+        String stagingKey = "users/1001/notes/2001/assets/uuid-bulk_ok.png";
+
+        Asset asset = Asset.builder()
+                .userId(ALICE)
+                .noteId(ALICE_NOTE)
+                .fileName("bulk-staging.png")
+                .fileSize(256L)
+                .mimeType("image/png")
+                .objectKey(confirmedKey)
+                .source(Asset.AssetSource.upload)
+                .status(AssetStatus.ACTIVE)
+                .uploadExpiresAt(LocalDateTime.now().plusMinutes(10))
+                .build();
+        asset.claimPromotionIntent(null, stagingKey, null, null, null);
+        asset = assetRepository.saveAndFlush(asset);
+
+        storageService.bulkDeleteAssets(ALICE, new BulkDeleteRequest(java.util.List.of(asset.getId())));
+
+        // confirmedKey는 즉시 삭제되고, 미만료 stagingKey는 outbox에 남아 만료 전까지 보존된다
+        verify(gcsService).deleteFile(confirmedKey);
+        verify(gcsService, never()).deleteFile(stagingKey);
+        assertThat(outboxRepository.findAll())
+                .extracting("objectKey")
+                .contains(stagingKey);
+
+        // 만료 시각 이후 reconciler 실행 시 stagingKey 삭제 및 outbox 정리
+        jdbcTemplate.update(
+                "UPDATE storage_cleanup_outbox SET not_before = ? WHERE object_key = ?",
+                java.sql.Timestamp.valueOf(LocalDateTime.now().minusMinutes(1)),
+                stagingKey);
+        assetsService.cleanupFailedUploadAssets();
+
+        verify(gcsService).deleteFile(stagingKey);
+        assertThat(outboxRepository.findAll())
+                .extracting("objectKey")
+                .doesNotContain(stagingKey);
     }
 
     private static byte[] encodeTestPng(int w, int h, Color color) throws Exception {
