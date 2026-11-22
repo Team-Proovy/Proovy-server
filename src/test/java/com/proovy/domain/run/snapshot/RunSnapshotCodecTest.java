@@ -139,6 +139,36 @@ class RunSnapshotCodecTest {
                 .hasMessageNotContaining("jwt");
     }
 
+    @Test
+    void activeNotePdfsStripReadUrlAndRestoreFreshUrlsWithoutChangingFingerprint() {
+        InternalRunRequest base = InternalRunFixtures.fullRequest();
+        InternalRunRequest withPdfs = new InternalRunRequest(
+                base.contractVersion(), base.requestId(), base.runId(), base.userId(), base.noteId(),
+                base.conversationId(), base.attempt(), base.fenceToken(), base.input(), base.history(),
+                base.verifiedSolutionRefs(), base.turnAttachmentRefs(), base.viewerContext(), base.retrievalScope(),
+                base.turnAttachments(), base.assetAccessGrant(), base.executionOptions(),
+                List.of(new com.proovy.domain.run.brain.ActiveNotePdf(
+                        "3001", "calculus.pdf", "a".repeat(64), 12,
+                        com.proovy.domain.run.brain.NoteAssetIndexStatus.READY,
+                        "https://storage.example/old.pdf?sig=old")));
+
+        ObjectNode stored = RunSnapshotCodec.strip(withPdfs);
+        assertThat(stored.toString()).doesNotContain("sig=old", "read_url");
+
+        RunAssetAccess access = new RunAssetAccess(NEW_GRANT, NEW_VIEWER_URL,
+                Map.of("att-201", NEW_ATTACHMENT_URL),
+                Map.of("3001", "https://storage.example/new.pdf?sig=new"));
+        InternalRunRequest restored = RunSnapshotCodec.restore(stored, 2, "fence-2", LATER_USAGE, access);
+        assertThat(restored.fingerprint()).isEqualTo(withPdfs.fingerprint());
+        assertThat(restored.activeNotePdfs().getFirst().readUrl())
+                .isEqualTo("https://storage.example/new.pdf?sig=new");
+
+        ObjectNode leaked = stored.deepCopy();
+        ((ObjectNode) leaked.at("/active_note_pdfs/0")).put("read_url", "leaked");
+        assertThatThrownBy(() -> RunSnapshotCodec.restore(leaked, 2, "fence-2", LATER_USAGE, access))
+                .isInstanceOf(RunSnapshotIntegrityException.class);
+    }
+
     static RunAssetAccess access(InternalRunRequest request) {
         return new RunAssetAccess(NEW_GRANT, request.viewerContext() == null ? null : NEW_VIEWER_URL,
                 request.turnAttachments().stream()

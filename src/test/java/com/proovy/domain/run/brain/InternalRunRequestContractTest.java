@@ -210,6 +210,43 @@ class InternalRunRequestContractTest {
                 .put("answer_text", "1" + "0".repeat(InternalRunContract.MAX_ANSWER_TEXT_CHARS)));
     }
 
+    @Test
+    @DisplayName("active_note_pdfs는 round-trip·read_url fingerprint 제외·상한·중복 검사를 지킨다")
+    void activeNotePdfsContractAndFingerprintIsolation() throws Exception {
+        ObjectNode raw = (ObjectNode) load("requests/minimal.json").deepCopy();
+        raw.putArray("active_note_pdfs").addObject()
+                .put("asset_id", "3001")
+                .put("file_name", "calculus.pdf")
+                .put("sha256", "a".repeat(64))
+                .put("page_count", 12)
+                .put("index_status", "READY")
+                .put("read_url", "https://storage.googleapis.com/bucket/calculus.pdf?sig=one");
+
+        InternalRunRequest parsed = InternalRunWire.read(raw, InternalRunRequest.class);
+        assertThat(parsed.activeNotePdfs()).hasSize(1);
+        assertThat(RAW.readTree(InternalRunWire.write(parsed))).isEqualTo(raw);
+
+        InternalRunRequest rotated = parsed.withAssetAccess(
+                null, null, null, Map.of("3001", "https://storage.googleapis.com/bucket/calculus.pdf?sig=two"));
+        assertThat(rotated.fingerprint()).isEqualTo(parsed.fingerprint());
+        assertThat(rotated.activeNotePdfs().getFirst().readUrl())
+                .isEqualTo("https://storage.googleapis.com/bucket/calculus.pdf?sig=two");
+        assertThat(rotated.activeNotePdfs().getFirst().toString())
+                .doesNotContain("sig=two", "calculus.pdf");
+
+        assertRejected(request -> {
+            var arr = request.putArray("active_note_pdfs");
+            for (int i = 0; i <= InternalRunContract.MAX_ACTIVE_NOTE_PDFS; i++) {
+                arr.addObject()
+                        .put("asset_id", String.valueOf(3000 + i))
+                        .put("file_name", "f.pdf")
+                        .put("sha256", "a".repeat(64))
+                        .put("page_count", 1)
+                        .put("index_status", "NOT_INDEXED");
+            }
+        });
+    }
+
     private static void assertRejected(java.util.function.Consumer<ObjectNode> mutation) {
         ObjectNode request = (ObjectNode) load("requests/full.json").deepCopy();
         mutation.accept(request);

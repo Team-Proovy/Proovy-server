@@ -23,6 +23,7 @@ import com.proovy.domain.run.contract.ViewerFocus;
 import com.proovy.domain.run.entity.RunAssetDependencyKind;
 import com.proovy.domain.run.snapshot.RunAssetFacts.CurrentAttachment;
 import com.proovy.domain.run.snapshot.RunAssetFacts.ViewerAsset;
+import com.proovy.domain.run.snapshot.RunSnapshotSources.ActiveNotePdfRow;
 import com.proovy.domain.run.snapshot.RunSnapshotSources.AttachmentRow;
 import com.proovy.domain.run.snapshot.RunSnapshotSources.CompletedTurn;
 import com.proovy.domain.run.snapshot.RunSnapshotSources.CorpusAsset;
@@ -567,6 +568,7 @@ class RunSnapshotFactoryTest {
         final List<SolutionRow> solutions = new ArrayList<>();
         final List<AttachmentRow> attachments = new ArrayList<>();
         final List<CorpusAsset> assets = new ArrayList<>();
+        final List<ActiveNotePdfRow> activePdfs = new ArrayList<>();
         final List<Collection<UUID>> solutionQueries = new ArrayList<>();
 
         CompletedTurn turn(String user, String assistant) {
@@ -622,6 +624,31 @@ class RunSnapshotFactoryTest {
         public List<CorpusAsset> activeAssets(long noteId) {
             return List.copyOf(assets);
         }
+
+        @Override
+        public List<ActiveNotePdfRow> activeNotePdfs(long noteId, int limit) {
+            return activePdfs.stream().limit(limit).toList();
+        }
+    }
+
+    @Test
+    void activeNotePdfsAreIncludedWhenViewerIsClosedAndExcludedFromStoredSnapshotUrls() {
+        sources.activePdfs.add(new ActiveNotePdfRow(3001L, "calculus.pdf", "a".repeat(64), 12, "completed"));
+        sources.activePdfs.add(new ActiveNotePdfRow(3002L, "workbook.pdf", "b".repeat(64), 20, "processing"));
+
+        RunSnapshot snapshot = factory(defaults()).create(UUID.randomUUID(), USER, NOTE,
+                request("34번 풀어줘", null), NOW);
+
+        assertThat(snapshot.requestSnapshot().toString()).doesNotContain("read_url");
+        RunAssetAccess access = new RunAssetAccess(null, null, Map.of(),
+                Map.of("3001", "https://storage.example/3001.pdf?sig=1",
+                        "3002", "https://storage.example/3002.pdf?sig=2"));
+        InternalRunRequest delivered = firstDelivery(snapshot, access);
+
+        assertThat(delivered.viewerContext()).isNull();
+        assertThat(delivered.activeNotePdfs()).hasSize(2);
+        assertThat(delivered.activeNotePdfs().get(0).readUrl()).isEqualTo("https://storage.example/3001.pdf?sig=1");
+        assertThat(delivered.activeNotePdfs().get(1).indexStatus().wireValue()).isEqualTo("INDEXING");
     }
 
     static final class FakeAssetFacts implements RunAssetFacts {

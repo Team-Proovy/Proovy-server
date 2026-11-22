@@ -217,6 +217,99 @@ class StorageBackedRunAssetAccessPostgresTest {
         assertThat(accessProvider.accessFor(textRun, null)).isEqualTo(RunAssetAccess.NONE);
     }
 
+    @Test
+    void enforcesPurposeBoundaryTurnBindingAndActiveNotePdfUrlsInPostgres() {
+        // 1. TURN_ATTACHMENT purpose asset은 VIEWER_FOCUS dependency가 있어도 viewerReadUrl 발급 거부
+        jdbc.update("""
+                INSERT INTO assets (
+                    id, user_id, note_id, file_name, file_size, mime_type, object_key, source, status,
+                    purpose, content_version, sha256, page_count, created_at, updated_at
+                ) VALUES (3101, ?, ?, 'turn-only.pdf', 2048, 'application/pdf',
+                          'users/1001/notes/2001/turn-only.pdf', 'upload', 'ACTIVE',
+                          'TURN_ATTACHMENT', 1, ?, 3, now(), now())
+                """, ALICE, ALICE_NOTE, "d".repeat(64));
+
+        // 2. 같은 노트의 활성 NOTE_ASSET PDF는 뷰어가 닫혀 있어도 서명 URL 발급
+        jdbc.update("""
+                INSERT INTO assets (
+                    id, user_id, note_id, file_name, file_size, mime_type, object_key, source, status,
+                    purpose, content_version, sha256, page_count, created_at, updated_at
+                ) VALUES (3102, ?, ?, 'workbook.pdf', 4096, 'application/pdf',
+                          'users/1001/notes/2001/workbook.pdf', 'upload', 'ACTIVE',
+                          'NOTE_ASSET', 1, ?, 15, now(), now())
+                """, ALICE, ALICE_NOTE, "b".repeat(64));
+        jdbc.update("""
+                INSERT INTO assets (
+                    id, user_id, note_id, file_name, file_size, mime_type, object_key, source, status,
+                    purpose, content_version, sha256, page_count,
+                    deletion_operation_id, deletion_requested_at, created_at, updated_at
+                ) VALUES (3103, ?, ?, 'deleting.pdf', 4096, 'application/pdf',
+                          'users/1001/notes/2001/deleting.pdf', 'upload', 'DELETING',
+                          'NOTE_ASSET', 1, ?, 10, ?, now(), now(), now())
+                """, ALICE, ALICE_NOTE, "c".repeat(64), UUID.randomUUID());
+
+        // 3. 다른 턴(이전 userMessageId)의 turn_attachment는 같은 노트여도 서명 URL 거부
+        UUID prevUserMsg = UUID.randomUUID();
+        UUID prevAssistantMsg = UUID.randomUUID();
+        UUID prevAttachmentId = UUID.randomUUID();
+        insertTurnMessages(ALICE_NOTE, prevUserMsg, prevAssistantMsg);
+        jdbc.update("""
+                INSERT INTO turn_attachments (
+                    attachment_id, note_id, source_message_id, source_message_role, attachment_index,
+                    object_key, sha256, mime_type, byte_size, pixel_width, pixel_height, pixel_count,
+                    upload_policy_version, page_understanding_version, image_normalization_version
+                ) VALUES (?, ?, ?, 'USER', 0, ?, ?, 'image/png', 1024, 800, 600, 480000, 'v1', 'v1', 'v1')
+                """,
+                prevAttachmentId, ALICE_NOTE, prevUserMsg,
+                "users/1001/notes/2001/attachments/prev.png", "e".repeat(64));
+
+        UUID curUserMsg = UUID.randomUUID();
+        UUID curAssistantMsg = UUID.randomUUID();
+        UUID curRunId = UUID.randomUUID();
+        insertTurnMessages(ALICE_NOTE, curUserMsg, curAssistantMsg);
+        String snapshot = """
+                {
+                  "input": {"text": "34번 풀어줘"},
+                  "viewer_context": {"asset_id": "3101", "page": 1},
+                  "turn_attachments": [{"attachment_id": "%s"}],
+                  "active_note_pdfs": [
+                    {"asset_id": "3102", "file_name": "workbook.pdf", "sha256": "%s", "page_count": 15, "index_status": "READY"},
+                    {"asset_id": "3101", "file_name": "turn-only.pdf", "sha256": "%s", "page_count": 3, "index_status": "NOT_INDEXED"},
+                    {"asset_id": "3103", "file_name": "deleting.pdf", "sha256": "%s", "page_count": 10, "index_status": "READY"}
+                  ]
+                }
+                """.formatted(prevAttachmentId, "b".repeat(64), "d".repeat(64), "c".repeat(64));
+        insertPendingRun(curRunId, "req-220-boundary", ALICE, ALICE_NOTE, curUserMsg, curAssistantMsg, snapshot);
+        jdbc.update("""
+                INSERT INTO run_asset_dependencies (run_id, note_id, asset_id, dependency_kind, content_version)
+                VALUES (?, ?, 3101, 'VIEWER_FOCUS', 1)
+                """, curRunId, ALICE_NOTE);
+
+        AiRun curRun = aiRunRepository.findById(curRunId).orElseThrow();
+        RunAssetAccess access = accessProvider.accessFor(curRun, null);
+
+        assertThat(access.viewerReadUrl()).isNull();
+        assertThat(access.turnAttachmentReadUrls()).isEmpty();
+        assertThat(access.activeNotePdfReadUrls())
+                .containsOnlyKeys("3102")
+                .doesNotContainKeys("3101", "3103");
+        assertThat(access.activeNotePdfReadUrls().get("3102"))
+                .startsWith("https://macmini.tailnet.ts.net/proovy-local-assets/users/1001/notes/2001/workbook.pdf?")
+                .contains("X-Goog-Signature=");
+
+        // DB 스냅샷과 toString()에는 서명 URL이 남지 않는다
+        String storedSnapshot = jdbc.queryForObject(
+                "SELECT request_snapshot::text FROM ai_runs WHERE run_id = ?", String.class, curRunId);
+        assertThat(storedSnapshot).doesNotContain("read_url", "X-Goog-Signature");
+        assertThat(access.toString()).doesNotContain("X-Goog-Signature", "https://");
+
+        // 후속 테스트(ux_ai_runs_note_active)와 충돌하지 않도록 종료 상태로 정리
+        jdbc.update(
+                "UPDATE ai_runs SET status = 'FAILED', completed_at = now(), "
+                        + "failure_code = 'internal_error', failure_class = 'infrastructure' WHERE run_id = ?",
+                curRunId);
+    }
+
     private void insertTurnMessages(long noteId, UUID userMsg, UUID assistantMsg) {
         jdbc.update("""
                 INSERT INTO chat_messages (message_id, note_id, role, status, user_input, plain_text)

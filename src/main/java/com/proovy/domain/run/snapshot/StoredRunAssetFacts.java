@@ -46,7 +46,8 @@ public class StoredRunAssetFacts implements RunAssetFacts {
                         SELECT id, mime_type, file_size, sha256, page_count,
                                pixel_width, pixel_height, pixel_count, content_version
                         FROM assets
-                        WHERE id = :assetId AND note_id = :noteId AND user_id = :userId AND status = 'ACTIVE'
+                        WHERE id = :assetId AND note_id = :noteId AND user_id = :userId
+                          AND status = 'ACTIVE' AND purpose = 'NOTE_ASSET'
                         """, Map.of("assetId", assetId, "noteId", noteId, "userId", userId),
                 (rs, i) -> new AssetRow(
                         rs.getLong("id"),

@@ -238,7 +238,7 @@ final class RunExecution implements Runnable {
     private InternalRunRequest withFreshAccess(InternalRunRequest request) {
         RunAssetAccess access = deps.access().accessFor(run, claim);
         return request.withAssetAccess(access.assetAccessGrant(), access.viewerReadUrl(),
-                access.turnAttachmentReadUrls());
+                access.turnAttachmentReadUrls(), access.activeNotePdfReadUrls());
     }
 
     private Result afterLocalFailure(RuntimeException failure, Instant deadline) {

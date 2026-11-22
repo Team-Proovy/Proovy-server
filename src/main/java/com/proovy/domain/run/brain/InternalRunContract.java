@@ -34,6 +34,8 @@ public final class InternalRunContract {
     public static final int MAX_VERIFIED_SOLUTION_REFS = 50;
     public static final int MAX_TURN_ATTACHMENT_REFS = 50;
     public static final int MAX_TURN_ATTACHMENTS = 10;
+    public static final int MAX_ACTIVE_NOTE_PDFS = 50;
+    public static final int MAX_FILE_NAME_CHARS = 255;
     public static final int MAX_PROBLEM_SUMMARY_CHARS = 4_000;
     public static final int MAX_CLAIM_STATEMENT_CHARS = 2_000;
     public static final int MAX_ANSWER_TEXT_CHARS = 20_000;

@@ -113,6 +113,28 @@ public class JdbcRunSnapshotSources implements RunSnapshotSources {
                 (rs, i) -> new CorpusAsset(rs.getLong("id"), rs.getInt("content_version")));
     }
 
+    @Override
+    public List<ActiveNotePdfRow> activeNotePdfs(long noteId, int limit) {
+        if (limit <= 0) {
+            return List.of();
+        }
+        return jdbc.query("""
+                SELECT id, file_name, sha256, page_count, ocr_status
+                FROM assets
+                WHERE note_id = :noteId
+                  AND status = 'ACTIVE'
+                  AND purpose = 'NOTE_ASSET'
+                  AND mime_type = 'application/pdf'
+                ORDER BY id
+                LIMIT :limit
+                """, Map.of("noteId", noteId, "limit", limit), (rs, i) -> new ActiveNotePdfRow(
+                rs.getLong("id"),
+                rs.getString("file_name"),
+                rs.getString("sha256"),
+                (Integer) rs.getObject("page_count"),
+                rs.getString("ocr_status")));
+    }
+
     /** claims JSONB. 읽을 수 없으면 빈 값으로 두고 원인(solution ID만)을 남긴다 — 그 solution은 참조에서 빠진다. */
     private static JsonNode claims(ResultSet rs) throws SQLException {
         String text = rs.getString("claims");

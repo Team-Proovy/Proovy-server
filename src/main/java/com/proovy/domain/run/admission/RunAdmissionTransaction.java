@@ -84,7 +84,8 @@ public class RunAdmissionTransaction {
             ORDER BY created_at DESC OFFSET ? LIMIT 1
             """;
     private static final String LOCK_ACTIVE_ASSETS = """
-            SELECT id, content_version FROM assets WHERE note_id = ? AND status = 'ACTIVE' AND id IN (%s) FOR SHARE
+            SELECT id, content_version FROM assets
+            WHERE note_id = ? AND status = 'ACTIVE' AND purpose = 'NOTE_ASSET' AND id IN (%s) FOR SHARE
             """;
 
     private final RunRequestBindingRepository bindingRepository;
