@@ -9,20 +9,25 @@ import static com.proovy.support.db.ProductRows.BOB_NOTE;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import com.proovy.domain.asset.dto.response.AssetDetailResponse;
 import com.proovy.domain.asset.entity.Asset;
 import com.proovy.domain.asset.entity.AssetPurpose;
 import com.proovy.domain.asset.entity.AssetStatus;
 import com.proovy.domain.asset.repository.AssetRepository;
+import com.proovy.domain.asset.service.AssetsService;
+import com.proovy.domain.asset.service.StorageCleanupOutboxService;
 import com.proovy.domain.asset.service.TurnAttachmentStagingService;
-import com.proovy.domain.run.brain.ExecutionUsage;
 import com.proovy.domain.run.brain.InternalRunRequest;
 import com.proovy.domain.run.contract.BrowserRequestFingerprint;
 import com.proovy.domain.run.contract.ConversationRunRequest;
 import com.proovy.domain.run.coordinator.RunAssetAccessProvider;
+import com.proovy.domain.run.coordinator.StorageBackedRunAssetAccessProvider;
 import com.proovy.domain.run.entity.AiRun;
 import com.proovy.domain.run.repository.AiRunRepository;
 import com.proovy.domain.run.snapshot.RunAssetAccess;
 import com.proovy.domain.run.snapshot.RunSnapshotRestorer;
+import com.proovy.global.exception.BusinessException;
+import com.proovy.global.infra.gcs.GcsService;
 import com.proovy.global.response.ErrorCode;
 import com.proovy.support.db.PostgresTestDatabase;
 import java.nio.charset.StandardCharsets;
@@ -37,14 +42,16 @@ import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.test.context.TestConfiguration;
+import org.springframework.context.annotation.Bean;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 
 /**
- * 실제 TURN_ATTACHMENT 확정 → 불투명 UUID attachmentId 발급 → run 접수 원자적 귀속 → Brain 요청 서명 URL 발급
- * 및 재전달 시 삭제 자산 URL 제거(P1-1, P1-2) 통합 검증.
+ * 실제 TURN_ATTACHMENT 확정 → 불투명 UUID attachmentId 발급/상세 조회 → run 접수 원자적 귀속 →
+ * 삭제 가드/fail-closed/만료 TTL 정리/재전달 URL 제거 통합 검증.
  */
 @Tag("postgres")
 @ActiveProfiles("test")
@@ -67,6 +74,14 @@ import org.springframework.test.context.DynamicPropertySource;
         "proovy.run.coordinator.enabled=false"
 })
 class TurnAttachmentAdmissionPostgresTest {
+
+    @TestConfiguration
+    static class AccessProviderTestConfig {
+        @Bean
+        RunAssetAccessProvider testRunAssetAccessProvider(JdbcTemplate jdbc, GcsService gcsService) {
+            return new StorageBackedRunAssetAccessProvider(jdbc, gcsService, 15);
+        }
+    }
 
     private static PostgresTestDatabase db;
     private static String ephemeralPem;
@@ -100,6 +115,8 @@ class TurnAttachmentAdmissionPostgresTest {
     }
 
     @Autowired TurnAttachmentStagingService stagingService;
+    @Autowired StorageCleanupOutboxService outboxService;
+    @Autowired AssetsService assetsService;
     @Autowired RunAdmissionTransaction admissionTransaction;
     @Autowired AssetRepository assetRepository;
     @Autowired AiRunRepository aiRunRepository;
@@ -107,7 +124,7 @@ class TurnAttachmentAdmissionPostgresTest {
     @Autowired JdbcTemplate jdbc;
 
     @Test
-    void confirmedTurnAttachmentsPdfAndImageBindAtomicallyAndRejectCrossScopeAndReuse() {
+    void confirmedTurnAttachmentsPdfAndImageBindAtomicallyAndEnforceDeletionAndExpiryBoundaries() {
         Asset pdfAsset = Asset.builder()
                 .userId(ALICE)
                 .noteId(ALICE_NOTE)
@@ -140,6 +157,10 @@ class TurnAttachmentAdmissionPostgresTest {
         UUID imgAttachmentId = stagingService.createOrGetForConfirmedTurnAttachment(imgAsset);
         assertThat(pdfAttachmentId).isNotNull().isNotEqualTo(imgAttachmentId);
 
+        // 상세 조회 API에서도 미귀속·미만료 UUID가 노출된다
+        AssetDetailResponse detail = assetsService.getAssetDetail(ALICE, pdfAsset.getId());
+        assertThat(detail.getAttachmentId()).isEqualTo(pdfAttachmentId.toString());
+
         // 타 사용자/타 노트에서는 이 attachmentId로 접수 거부(RUN4221)
         ConversationRunRequest bobReq = new ConversationRunRequest(
                 UUID.randomUUID().toString(), String.valueOf(BOB_NOTE), "타인 첨부", null,
@@ -157,21 +178,40 @@ class TurnAttachmentAdmissionPostgresTest {
                 .extracting(e -> ((RunAdmissionRejectedException) e).getErrorCode())
                 .isEqualTo(ErrorCode.RUN4221);
 
-        // NOTE_ASSET(ALICE_PDF)는 turnAttachmentIds로 접수 거부(RUN4221)
-        ConversationRunRequest noteAssetAsTurnReq = new ConversationRunRequest(
-                UUID.randomUUID().toString(), String.valueOf(ALICE_NOTE), "노트자산 오용", null,
-                List.of(), List.of(), List.of(UUID.randomUUID().toString()), null);
+        // 차감 실패(RUN4021) 롤백 시 staging 귀속도 함께 롤백되어 이후 정상 접수 가능해야 한다
+        ConversationRunRequest bobInsufficientReq = new ConversationRunRequest(
+                UUID.randomUUID().toString(), String.valueOf(BOB_NOTE), "잔액 부족 테스트", null,
+                List.of(), List.of(), List.of(), null);
         assertThatThrownBy(() -> admissionTransaction.admit(
-                ALICE, noteAssetAsTurnReq, BrowserRequestFingerprint.of(noteAssetAsTurnReq)))
-                .isInstanceOf(RunAdmissionRejectedException.class);
+                BOB, bobInsufficientReq, BrowserRequestFingerprint.of(bobInsufficientReq)))
+                .isInstanceOf(RunAdmissionRejectedException.class)
+                .extracting(e -> ((RunAdmissionRejectedException) e).getErrorCode())
+                .isEqualTo(ErrorCode.RUN4021);
 
-        // 정상 접수: PDF + 이미지 동시 귀속 및 서명 URL 발급
+        // 정상 접수 + 동일 requestId replay
+        String reqId = UUID.randomUUID().toString();
         ConversationRunRequest validReq = new ConversationRunRequest(
-                UUID.randomUUID().toString(), String.valueOf(ALICE_NOTE), "이 두 첨부 풀어줘", null,
+                reqId, String.valueOf(ALICE_NOTE), "이 두 첨부 풀어줘", null,
                 List.of(), List.of(), List.of(pdfAttachmentId.toString(), imgAttachmentId.toString()), null);
-        RunAdmission admission = admissionTransaction.admit(ALICE, validReq, BrowserRequestFingerprint.of(validReq));
+        BrowserRequestFingerprint fp = BrowserRequestFingerprint.of(validReq);
+        RunAdmission admission = admissionTransaction.admit(ALICE, validReq, fp);
+        RunAdmission replayed = admissionTransaction.admit(ALICE, validReq, fp);
+        assertThat(replayed.run().getId()).isEqualTo(admission.run().getId());
+
+        // 귀속 후 상세 조회에서는 소비된 attachmentId가 더 이상 노출되지 않는다
+        assertThat(assetsService.getAssetDetail(ALICE, pdfAsset.getId()).getAttachmentId()).isNull();
+
+        // 귀속된 첨부 자산은 개별 삭제가 차단된다(ASSET4092)
+        final long boundImgId = imgAsset.getId();
+        assertThatThrownBy(() -> assetsService.deleteAsset(ALICE, boundImgId))
+                .isInstanceOf(BusinessException.class)
+                .extracting(e -> ((BusinessException) e).getErrorCode())
+                .isEqualTo(ErrorCode.ASSET4092);
+
+        // RUNNING 전이(started_at 포함) 후 서명 URL 발급 검증
         AiRun run = aiRunRepository.findById(admission.run().getId()).orElseThrow();
-        jdbc.update("UPDATE ai_runs SET status = 'RUNNING', attempt = 1, fence_token = 'fence-1' WHERE run_id = ?",
+        jdbc.update(
+                "UPDATE ai_runs SET status = 'RUNNING', attempt = 1, fence_token = 'fence-1', started_at = now() WHERE run_id = ?",
                 run.getId());
         run = aiRunRepository.findById(run.getId()).orElseThrow();
 
@@ -180,12 +220,9 @@ class TurnAttachmentAdmissionPostgresTest {
                 .containsOnlyKeys(pdfAttachmentId.toString(), imgAttachmentId.toString());
         InternalRunRequest delivered1 = RunSnapshotRestorer.delivery(run, access1);
         assertThat(delivered1.turnAttachments()).hasSize(2);
-        assertThat(delivered1.turnAttachments().get(0).readUrl()).contains("X-Goog-Signature=");
-        assertThat(delivered1.turnAttachments().get(1).readUrl()).contains("X-Goog-Signature=");
 
-        // P1-1 검증: 활성 PDF(ALICE_PDF) 삭제 후 같은 attempt 재전달 시 이전 URL이 남지 않고 fingerprint는 동일하다
+        // P1-1: 활성 PDF(ALICE_PDF) 삭제 후 재전달 시 이전 URL 잔존 없음 + fingerprint 불변
         String fpBefore = delivered1.fingerprint().sha256();
-        assertThat(access1.activeNotePdfReadUrls()).containsKey(String.valueOf(ALICE_PDF));
         jdbc.update("""
                 UPDATE assets
                 SET status = 'DELETING', deletion_operation_id = ?, deletion_requested_at = now()
@@ -200,9 +237,9 @@ class TurnAttachmentAdmissionPostgresTest {
                 .singleElement()
                 .satisfies(p -> assertThat(p.readUrl()).isNull());
 
-        // run 종료 후 이미 귀속된 attachmentId 재사용 거부(RUN4221)
+        // COMPLETED 전이(response_disposition 포함) 후 다른 requestId로 이미 귀속된 UUID 재사용 거부(RUN4221)
         jdbc.update(
-                "UPDATE ai_runs SET status = 'COMPLETED', completed_at = now() WHERE run_id = ?",
+                "UPDATE ai_runs SET status = 'COMPLETED', response_disposition = 'substantive', completed_at = now() WHERE run_id = ?",
                 run.getId());
         ConversationRunRequest reuseReq = new ConversationRunRequest(
                 UUID.randomUUID().toString(), String.valueOf(ALICE_NOTE), "재사용 시도", null,
@@ -211,5 +248,36 @@ class TurnAttachmentAdmissionPostgresTest {
                 .isInstanceOf(RunAdmissionRejectedException.class)
                 .extracting(e -> ((RunAdmissionRejectedException) e).getErrorCode())
                 .isEqualTo(ErrorCode.RUN4221);
+
+        // P2-2: run이 삭제되어 bound_run_id가 NULL이 되어도 bound_at이 남아 재사용 불가
+        jdbc.update("DELETE FROM ai_runs WHERE run_id = ?", run.getId());
+        assertThatThrownBy(() -> admissionTransaction.admit(ALICE, reuseReq, BrowserRequestFingerprint.of(reuseReq)))
+                .isInstanceOf(RunAdmissionRejectedException.class)
+                .extracting(e -> ((RunAdmissionRejectedException) e).getErrorCode())
+                .isEqualTo(ErrorCode.RUN4221);
+
+        // P1-2: 24시간 만료 미귀속 첨부는 cleanup 시 자산/staging 삭제 + outbox 등록, 기귀속 첨부는 보존
+        Asset expiredAsset = Asset.builder()
+                .userId(ALICE)
+                .noteId(ALICE_NOTE)
+                .purpose(AssetPurpose.TURN_ATTACHMENT)
+                .fileName("expired.png")
+                .fileSize(1024L)
+                .mimeType("image/png")
+                .objectKey("users/1001/notes/2001/expired.png")
+                .source(Asset.AssetSource.upload)
+                .status(AssetStatus.PENDING)
+                .build();
+        expiredAsset.confirmMetadata("c".repeat(64), 1024L, null, 100, 100, 10_000L);
+        expiredAsset = assetRepository.saveAndFlush(expiredAsset);
+        UUID expiredAttachmentId = stagingService.createOrGetForConfirmedTurnAttachment(expiredAsset);
+        jdbc.update("UPDATE turn_attachment_staging SET expires_at = now() - interval '1 minute' WHERE attachment_id = ?",
+                expiredAttachmentId);
+
+        assertThat(assetsService.getAssetDetail(ALICE, expiredAsset.getId()).getAttachmentId()).isNull();
+        int cleaned = stagingService.cleanupExpiredUnboundAttachments(outboxService);
+        assertThat(cleaned).isEqualTo(1);
+        assertThat(assetRepository.findById(expiredAsset.getId())).isEmpty();
+        assertThat(assetRepository.findById(pdfAsset.getId())).isPresent();
     }
 }

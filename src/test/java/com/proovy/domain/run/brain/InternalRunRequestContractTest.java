@@ -234,6 +234,15 @@ class InternalRunRequestContractTest {
         assertThat(rotated.activeNotePdfs().getFirst().toString())
                 .doesNotContain("sig=two", "calculus.pdf");
 
+        assertRejected(request -> request.putNull("active_note_pdfs"));
+        ObjectNode emptyArray = (ObjectNode) load("requests/minimal.json").deepCopy();
+        emptyArray.putArray("active_note_pdfs");
+        InternalRunRequest parsedEmpty = InternalRunWire.read(emptyArray, InternalRunRequest.class);
+        assertThat(parsedEmpty.activeNotePdfs()).isEmpty();
+        assertThat(RAW.readTree(InternalRunWire.write(parsedEmpty)).has("active_note_pdfs")).isFalse();
+        assertThat(parsedEmpty.fingerprint()).isEqualTo(
+                InternalRunWire.read(load("requests/minimal.json"), InternalRunRequest.class).fingerprint());
+
         assertRejected(request -> {
             var arr = request.putArray("active_note_pdfs");
             for (int i = 0; i <= InternalRunContract.MAX_ACTIVE_NOTE_PDFS; i++) {

@@ -3,6 +3,7 @@ package com.proovy.domain.asset.service;
 import com.proovy.domain.asset.entity.Asset;
 import com.proovy.domain.asset.entity.AssetPurpose;
 import com.proovy.domain.asset.entity.AssetStatus;
+import com.proovy.domain.asset.repository.AssetRepository;
 import com.proovy.domain.run.admission.RunAdmissionRejectedException;
 import com.proovy.domain.run.snapshot.RunSnapshotProperties;
 import com.proovy.global.response.ErrorCode;
@@ -13,45 +14,70 @@ import java.time.Instant;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionDefinition;
+import org.springframework.transaction.support.TransactionTemplate;
 
 /**
  * {@code TURN_ATTACHMENT} 확정 업로드에 불투명 UUID {@code attachment_id}를 발급하고,
- * run 접수 시 해당 사용자·노트·턴(USER 메시지)에 원자적으로 귀속시킨다.
+ * run 접수 시 해당 사용자·노트·턴(USER 메시지)에 원자적으로 귀속시키며 만료 미귀속 건을 정리한다.
  */
+@Slf4j
 @Service
 public class TurnAttachmentStagingService {
 
     private static final Duration DEFAULT_STAGING_TTL = Duration.ofHours(24);
     private static final int MAX_DISPLAY_LABEL_CODE_POINTS = 200;
+    private static final int CLEANUP_BATCH_SIZE = 100;
 
     private final JdbcTemplate jdbc;
     private final RunSnapshotProperties snapshotProperties;
+    private final AssetRepository assetRepository;
+    private final PlatformTransactionManager transactionManager;
     private final Clock clock;
 
     @Autowired
-    public TurnAttachmentStagingService(JdbcTemplate jdbc, RunSnapshotProperties snapshotProperties) {
-        this(jdbc, snapshotProperties, Clock.systemUTC());
+    public TurnAttachmentStagingService(
+            JdbcTemplate jdbc,
+            RunSnapshotProperties snapshotProperties,
+            AssetRepository assetRepository,
+            PlatformTransactionManager transactionManager) {
+        this(jdbc, snapshotProperties, assetRepository, transactionManager, Clock.systemUTC());
     }
 
-    TurnAttachmentStagingService(JdbcTemplate jdbc, RunSnapshotProperties snapshotProperties, Clock clock) {
+    TurnAttachmentStagingService(
+            JdbcTemplate jdbc,
+            RunSnapshotProperties snapshotProperties,
+            AssetRepository assetRepository,
+            PlatformTransactionManager transactionManager,
+            Clock clock) {
         this.jdbc = jdbc;
         this.snapshotProperties = snapshotProperties;
+        this.assetRepository = assetRepository;
+        this.transactionManager = transactionManager;
         this.clock = clock;
     }
 
     /**
-     * 확정된 {@code TURN_ATTACHMENT} 자산에 대한 불투명 UUID {@code attachment_id}를 생성하거나 기존 값을 반환한다.
+     * 확정된 {@code TURN_ATTACHMENT} 자산에 대한 불투명 UUID {@code attachment_id}를 생성하거나 기존 미사용 값을 반환한다.
      */
     public UUID createOrGetForConfirmedTurnAttachment(Asset asset) {
         if (asset.getPurpose() != AssetPurpose.TURN_ATTACHMENT || asset.getStatus() != AssetStatus.ACTIVE) {
             return null;
         }
-        Optional<UUID> existing = findAttachmentId(asset.getId());
+        Optional<UUID> existing = findUsableAttachmentId(asset.getId());
         if (existing.isPresent()) {
             return existing.get();
+        }
+        boolean alreadyExists = Boolean.TRUE.equals(jdbc.queryForObject(
+                "SELECT EXISTS (SELECT 1 FROM turn_attachment_staging WHERE asset_id = ?)",
+                Boolean.class, asset.getId()));
+        if (alreadyExists) {
+            return null;
         }
         UUID attachmentId = UUID.randomUUID();
         Instant now = clock.instant();
@@ -87,11 +113,20 @@ public class TurnAttachmentStagingService {
         return attachmentId;
     }
 
-    public Optional<UUID> findAttachmentId(long assetId) {
-        List<UUID> ids = jdbc.query(
-                "SELECT attachment_id FROM turn_attachment_staging WHERE asset_id = ?",
+    /**
+     * 현재 귀속 가능(미귀속·미만료)한 {@code attachment_id}만 반환한다.
+     */
+    public Optional<UUID> findUsableAttachmentId(long assetId) {
+        Timestamp now = Timestamp.from(clock.instant());
+        List<UUID> ids = jdbc.query("""
+                SELECT attachment_id FROM turn_attachment_staging
+                WHERE asset_id = ?
+                  AND bound_run_id IS NULL
+                  AND bound_at IS NULL
+                  AND expires_at > ?
+                """,
                 (rs, rowNum) -> rs.getObject("attachment_id", UUID.class),
-                assetId);
+                assetId, now);
         return ids.isEmpty() ? Optional.empty() : Optional.ofNullable(ids.getFirst());
     }
 
@@ -115,12 +150,13 @@ public class TurnAttachmentStagingService {
                       AND s.user_id = ?
                       AND s.note_id = ?
                       AND s.bound_run_id IS NULL
+                      AND s.bound_at IS NULL
                       AND s.expires_at > ?
                       AND a.user_id = ?
                       AND a.note_id = ?
                       AND a.status = 'ACTIVE'
                       AND a.purpose = 'TURN_ATTACHMENT'
-                    RETURNING s.object_key, s.thumbnail_object_key, s.sha256, s.mime_type, s.byte_size,
+                    RETURNING s.asset_id, s.object_key, s.thumbnail_object_key, s.sha256, s.mime_type, s.byte_size,
                               s.page_count, s.pixel_width, s.pixel_height, s.pixel_count,
                               s.upload_policy_version, s.page_understanding_version,
                               s.image_normalization_version, s.display_label
@@ -129,6 +165,7 @@ public class TurnAttachmentStagingService {
                         long rawPixelCount = rs.getLong("pixel_count");
                         Long pixelCount = rs.wasNull() ? null : rawPixelCount;
                         return new BoundStagingRow(
+                                rs.getLong("asset_id"),
                                 rs.getString("object_key"),
                                 rs.getString("thumbnail_object_key"),
                                 rs.getString("sha256"),
@@ -152,18 +189,100 @@ public class TurnAttachmentStagingService {
             jdbc.update("""
                     INSERT INTO turn_attachments (
                         attachment_id, note_id, source_message_id, source_message_role, attachment_index,
-                        object_key, thumbnail_object_key, sha256, mime_type, byte_size,
+                        source_asset_id, object_key, thumbnail_object_key, sha256, mime_type, byte_size,
                         page_count, pixel_width, pixel_height, pixel_count,
                         upload_policy_version, page_understanding_version, image_normalization_version,
                         display_label, created_at
-                    ) VALUES (?, ?, ?, 'USER', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, 'USER', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
-                    attachmentId, noteId, userMessageId, index,
+                    attachmentId, noteId, userMessageId, index, row.assetId(),
                     row.objectKey(), row.thumbnailObjectKey(), row.sha256(), row.mimeType(), row.byteSize(),
                     row.pageCount(), row.pixelWidth(), row.pixelHeight(), row.pixelCount(),
                     row.uploadPolicyVersion(), row.pageUnderstandingVersion(), row.imageNormalizationVersion(),
                     row.displayLabel(), nowTs);
         }
+    }
+
+    /**
+     * 24시간 TTL이 지난 미귀속 {@code turn_attachment_staging}을 Note 잠금으로 직렬화해 정리하고
+     * 자산 삭제와 영속 cleanup outbox 등록을 한 트랜잭션에서 수행한다. 이미 귀속된 건은 제외한다.
+     */
+    public int cleanupExpiredUnboundAttachments(StorageCleanupOutboxService outboxService) {
+        Timestamp cutoff = Timestamp.from(clock.instant());
+        List<ExpiredCandidate> candidates = jdbc.query("""
+                SELECT attachment_id, asset_id, note_id
+                FROM turn_attachment_staging
+                WHERE bound_run_id IS NULL
+                  AND bound_at IS NULL
+                  AND expires_at <= ?
+                ORDER BY expires_at
+                LIMIT ?
+                """,
+                (rs, rowNum) -> new ExpiredCandidate(
+                        rs.getObject("attachment_id", UUID.class),
+                        rs.getLong("asset_id"),
+                        rs.getLong("note_id")),
+                cutoff, CLEANUP_BATCH_SIZE);
+        if (candidates.isEmpty()) {
+            return 0;
+        }
+        int cleaned = 0;
+        for (ExpiredCandidate candidate : candidates) {
+            try {
+                if (cleanupOneExpiredCandidate(candidate, cutoff, outboxService)) {
+                    cleaned++;
+                }
+            } catch (Exception e) {
+                log.warn("[Asset] 만료 미귀속 TURN_ATTACHMENT 정리 실패 - assetId: {}, error: {}",
+                        candidate.assetId(), e.getMessage());
+            }
+        }
+        return cleaned;
+    }
+
+    private boolean cleanupOneExpiredCandidate(
+            ExpiredCandidate candidate, Timestamp cutoff, StorageCleanupOutboxService outboxService) {
+        TransactionTemplate template = new TransactionTemplate(transactionManager);
+        template.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+        Boolean deleted = template.execute(status -> {
+            // 접수·삭제와 같은 Note 잠금 순서로 직렬화한다.
+            List<Long> locked = jdbc.query(
+                    "SELECT note_id FROM notes WHERE note_id = ? FOR NO KEY UPDATE",
+                    (rs, rowNum) -> rs.getLong(1),
+                    candidate.noteId());
+            if (locked.isEmpty()) {
+                return false;
+            }
+            Boolean hasDep = jdbc.queryForObject(
+                    "SELECT EXISTS (SELECT 1 FROM run_asset_dependencies WHERE asset_id = ?)",
+                    Boolean.class, candidate.assetId());
+            if (Boolean.TRUE.equals(hasDep)) {
+                return false;
+            }
+            List<Long> removedAssetIds = jdbc.query("""
+                    DELETE FROM turn_attachment_staging
+                    WHERE attachment_id = ?
+                      AND bound_run_id IS NULL
+                      AND bound_at IS NULL
+                      AND expires_at <= ?
+                    RETURNING asset_id
+                    """,
+                    (rs, rowNum) -> rs.getLong("asset_id"),
+                    candidate.attachmentId(), cutoff);
+            if (removedAssetIds.isEmpty()) {
+                return false;
+            }
+            Optional<Asset> assetOpt = assetRepository.findById(candidate.assetId());
+            if (assetOpt.isEmpty()) {
+                return true;
+            }
+            Asset asset = assetOpt.get();
+            List<StorageCleanupOutboxService.CleanupTarget> targets = outboxService.collectTargets(List.of(asset));
+            assetRepository.delete(asset);
+            outboxService.enqueueAndScheduleAfterCommit(targets);
+            return true;
+        });
+        return Boolean.TRUE.equals(deleted);
     }
 
     private static String clipDisplayLabel(String fileName) {
@@ -177,7 +296,11 @@ public class TurnAttachmentStagingService {
         return trimmed.substring(0, trimmed.offsetByCodePoints(0, MAX_DISPLAY_LABEL_CODE_POINTS));
     }
 
+    private record ExpiredCandidate(UUID attachmentId, long assetId, long noteId) {
+    }
+
     private record BoundStagingRow(
+            long assetId,
             String objectKey,
             String thumbnailObjectKey,
             String sha256,

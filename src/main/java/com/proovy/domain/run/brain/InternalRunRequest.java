@@ -20,6 +20,7 @@ import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.annotation.JsonProperty;
 import com.fasterxml.jackson.annotation.JsonSetter;
 import com.fasterxml.jackson.annotation.Nulls;
+import com.fasterxml.jackson.databind.annotation.JsonDeserialize;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -56,7 +57,9 @@ public record InternalRunRequest(
         @JsonSetter(nulls = Nulls.FAIL) @JsonProperty(required = true) List<TurnAttachment> turnAttachments,
         String assetAccessGrant,
         ExecutionOptions executionOptions,
-        @JsonInclude(JsonInclude.Include.NON_EMPTY) List<ActiveNotePdf> activeNotePdfs) {
+        @JsonInclude(JsonInclude.Include.NON_EMPTY)
+        @JsonDeserialize(using = ActiveNotePdfsDeserializer.class)
+        List<ActiveNotePdf> activeNotePdfs) {
 
     public InternalRunRequest {
         if (!CONTRACT_VERSION.equals(contractVersion)) {

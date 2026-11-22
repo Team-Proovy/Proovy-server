@@ -167,16 +167,23 @@ public class StorageBackedRunAssetAccessProvider implements RunAssetAccessProvid
                 SELECT ta.attachment_id, ta.object_key, ta.sha256, ta.byte_size
                 FROM turn_attachments ta
                 JOIN notes n ON n.note_id = ta.note_id
+                LEFT JOIN assets a ON a.id = ta.source_asset_id
                 WHERE ta.note_id = ?
                   AND ta.source_message_id = ?
                   AND n.user_id = ?
                   AND n.status = 'ACTIVE'
+                  AND (
+                      ta.source_asset_id IS NULL
+                      OR (a.id IS NOT NULL AND a.status = 'ACTIVE' AND a.purpose = 'TURN_ATTACHMENT'
+                          AND a.note_id = ta.note_id AND a.user_id = ?)
+                  )
                   AND ta.attachment_id IN (%s)
                 """.formatted(placeholders);
 
-        List<Object> params = new ArrayList<>(3 + byId.size());
+        List<Object> params = new ArrayList<>(4 + byId.size());
         params.add(run.getNoteId());
         params.add(userMessageId);
+        params.add(run.getUserId());
         params.add(run.getUserId());
         params.addAll(byId.keySet());
 

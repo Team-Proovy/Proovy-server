@@ -572,7 +572,7 @@ public class AssetsServiceImpl implements AssetsService {
                     ? applicationContext.getBeanProvider(TurnAttachmentStagingService.class).getIfAvailable()
                     : null;
             if (staging != null) {
-                attachmentId = staging.findAttachmentId(asset.getId()).map(UUID::toString).orElse(null);
+                attachmentId = staging.findUsableAttachmentId(asset.getId()).map(UUID::toString).orElse(null);
             }
         }
 
@@ -879,6 +879,12 @@ public class AssetsServiceImpl implements AssetsService {
         reconcileExpiredPendingAssets();
         reconcileFailedAssets();
         reconcileActiveStagingCleanups();
+        TurnAttachmentStagingService staging = applicationContext != null
+                ? applicationContext.getBeanProvider(TurnAttachmentStagingService.class).getIfAvailable()
+                : null;
+        if (staging != null) {
+            staging.cleanupExpiredUnboundAttachments(storageCleanupOutboxService);
+        }
         storageCleanupOutboxService.processDueOutboxItems();
         storageCleanupOutboxService.reconcileOrphanStorageObjects();
     }

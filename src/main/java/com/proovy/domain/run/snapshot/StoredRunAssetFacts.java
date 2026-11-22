@@ -124,6 +124,7 @@ public class StoredRunAssetFacts implements RunAssetFacts {
                   AND s.user_id = :userId
                   AND s.note_id = :noteId
                   AND s.bound_run_id IS NULL
+                  AND s.bound_at IS NULL
                   AND s.expires_at > :now
                   AND a.user_id = :userId
                   AND a.note_id = :noteId

@@ -27,6 +27,12 @@ public class RunAssetDeletionGuard {
             SELECT note_id FROM notes WHERE note_id IN (%s) ORDER BY note_id FOR NO KEY UPDATE
             """;
     private static final String HAS_DEPENDENCY = "SELECT EXISTS (SELECT 1 FROM run_asset_dependencies WHERE asset_id IN (%s))";
+    private static final String HAS_BOUND_ATTACHMENT = """
+            SELECT EXISTS (
+                SELECT 1 FROM turn_attachment_staging
+                WHERE asset_id IN (%s) AND (bound_run_id IS NOT NULL OR bound_at IS NOT NULL)
+            )
+            """;
 
     private final JdbcTemplate jdbc;
 
@@ -37,7 +43,7 @@ public class RunAssetDeletionGuard {
     /**
      * @param noteIds  삭제할 asset들이 속한 Note
      * @param assetIds 삭제할 asset
-     * @throws BusinessException ASSET4092 — 어떤 run이 의존한 asset이 있다
+     * @throws BusinessException ASSET4092 — 어떤 run이 의존하거나 턴 첨부로 귀속된 asset이 있다
      */
     @Transactional(propagation = Propagation.MANDATORY)
     public void requireNoRunDependency(Collection<Long> noteIds, Collection<Long> assetIds) {
@@ -47,9 +53,11 @@ public class RunAssetDeletionGuard {
         List<Long> notes = new ArrayList<>(new TreeSet<>(noteIds));
         jdbc.queryForList(LOCK_NOTES.formatted(placeholders(notes.size())), Long.class, notes.toArray());
         List<Long> assets = List.copyOf(new TreeSet<>(assetIds));
-        Boolean used = jdbc.queryForObject(HAS_DEPENDENCY.formatted(placeholders(assets.size())), Boolean.class,
-                assets.toArray());
-        if (Boolean.TRUE.equals(used)) {
+        String inPlaceholders = placeholders(assets.size());
+        Boolean used = jdbc.queryForObject(HAS_DEPENDENCY.formatted(inPlaceholders), Boolean.class, assets.toArray());
+        Boolean boundAttachment = jdbc.queryForObject(
+                HAS_BOUND_ATTACHMENT.formatted(inPlaceholders), Boolean.class, assets.toArray());
+        if (Boolean.TRUE.equals(used) || Boolean.TRUE.equals(boundAttachment)) {
             throw new BusinessException(ErrorCode.ASSET4092);
         }
     }

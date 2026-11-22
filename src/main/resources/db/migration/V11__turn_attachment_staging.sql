@@ -24,8 +24,16 @@ CREATE TABLE turn_attachment_staging (
     bound_run_id                UUID         REFERENCES ai_runs (run_id) ON DELETE SET NULL,
     bound_message_id            UUID,
     bound_at                    TIMESTAMPTZ,
-    created_at                  TIMESTAMPTZ  NOT NULL DEFAULT now()
+    created_at                  TIMESTAMPTZ  NOT NULL DEFAULT now(),
+    CONSTRAINT ck_turn_attachment_staging_bound CHECK (bound_run_id IS NULL OR bound_at IS NOT NULL)
 );
 
 CREATE INDEX idx_turn_attachment_staging_user_note
     ON turn_attachment_staging (user_id, note_id, expires_at);
+
+CREATE INDEX idx_turn_attachment_staging_unbound_expires
+    ON turn_attachment_staging (expires_at)
+    WHERE bound_run_id IS NULL AND bound_at IS NULL;
+
+ALTER TABLE turn_attachments
+    ADD COLUMN source_asset_id BIGINT;
