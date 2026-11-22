@@ -1,21 +1,35 @@
 name: Deploy to Cloud Run
 
-# 자동 배포 중지: 새 baseline(빈 DB 전제)과 Brain 설정은 S14에서 운영에 맞춘다.
-# 그 전까지 dev push는 CI만 실행하고, 배포는 Actions에서 dev를 골라 수동으로만 실행한다.
 on:
   workflow_dispatch:
+    inputs:
+      environment:
+        description: "Target deployment environment"
+        required: true
+        type: choice
+        default: "staging"
+        options:
+          - staging
+          - production
 
 permissions:
   contents: read
+  id-token: write
 
 concurrency:
-  group: backend-deploy-${{ github.ref }}
+  group: backend-deploy-${{ inputs.environment }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   deploy:
-    if: ${{ github.ref == 'refs/heads/dev' }}
+    if: ${{ inputs.environment == 'staging' || github.ref == 'refs/heads/dev' }}
     runs-on: ubuntu-latest
+    environment: ${{ inputs.environment }}
+    env:
+      GCP_REGION: asia-northeast3
+      AR_REPO: proovy
+      SERVICE_NAME: proovy-server-api
+      BRAIN_SERVICE_NAME: proovy-brain-api
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -33,35 +47,129 @@ jobs:
       - name: Build (bootJar, skip tests)
         run: ./gradlew clean bootJar -x test
 
-      - name: Authenticate to GCP
+      - name: Resolve environment configuration
+        id: config
+        run: |
+          PROJECT_ID="${{ vars.GCP_PROJECT_ID || secrets.GCP_PROJECT_ID }}"
+          PROJECT_NUMBER="${{ vars.GCP_PROJECT_NUMBER || secrets.GCP_PROJECT_NUMBER }}"
+          GCS_BUCKET="${{ vars.GCS_BUCKET || secrets.GCS_BUCKET }}"
+          CORS_ORIGIN="${{ vars.CORS_ALLOWED_ORIGIN || secrets.CORS_ALLOWED_ORIGIN }}"
+
+          if [[ -z "$PROJECT_ID" || -z "$PROJECT_NUMBER" || -z "$GCS_BUCKET" ]]; then
+            echo "::error::GCP_PROJECT_ID, GCP_PROJECT_NUMBER, and GCS_BUCKET must be configured in the '${{ inputs.environment }}' GitHub environment."
+            exit 1
+          fi
+
+          # Plan 09 single-coordinator invariant: Server must always run at most 1 instance
+          # (no multi-instance split or traffic splitting across revisions).
+          MAX_INSTANCES="1"
+          if [[ "${{ inputs.environment }}" == "production" ]]; then
+            CORS_ORIGIN="${CORS_ORIGIN:-https://proovy.ai.kr}"
+            MIN_INSTANCES="1"
+            MEMORY="2Gi"
+            OAUTH_NAVER_ENABLED="true"
+          else
+            if [[ -z "$CORS_ORIGIN" ]]; then
+              echo "::error::CORS_ALLOWED_ORIGIN must be configured for staging."
+              exit 1
+            fi
+            MIN_INSTANCES="0"
+            MEMORY="1Gi"
+            OAUTH_NAVER_ENABLED="false"
+          fi
+
+          if [[ "$CORS_ORIGIN" == *"*"* ]]; then
+            echo "::error::Wildcard CORS_ALLOWED_ORIGIN is forbidden."
+            exit 1
+          fi
+
+          {
+            echo "project_id=${PROJECT_ID}"
+            echo "project_number=${PROJECT_NUMBER}"
+            echo "gcs_bucket=${GCS_BUCKET}"
+            echo "cors_origin=${CORS_ORIGIN}"
+            echo "min_instances=${MIN_INSTANCES}"
+            echo "max_instances=${MAX_INSTANCES}"
+            echo "memory=${MEMORY}"
+            echo "oauth_naver_enabled=${OAUTH_NAVER_ENABLED}"
+            echo "server_sa_email=proovy-server-sa@${PROJECT_ID}.iam.gserviceaccount.com"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Authenticate to GCP (Workload Identity Federation)
         uses: google-github-actions/auth@v2
         with:
-          credentials_json: ${{ secrets.GCP_SA_KEY }}
+          workload_identity_provider: ${{ vars.WIF_PROVIDER || secrets.WIF_PROVIDER || format('projects/{0}/locations/global/workloadIdentityPools/github-actions-pool/providers/github-oidc-provider', steps.config.outputs.project_number) }}
+          service_account: ${{ vars.DEPLOY_SA_EMAIL || secrets.DEPLOY_SA_EMAIL || format('proovy-deploy-sa@{0}.iam.gserviceaccount.com', steps.config.outputs.project_id) }}
 
       - name: Set up Cloud SDK
         uses: google-github-actions/setup-gcloud@v2
 
+      - name: Resolve Cloud Run service URLs
+        id: urls
+        run: |
+          BRAIN_URL="${{ vars.BRAIN_URL || '' }}"
+          if [[ -z "$BRAIN_URL" ]]; then
+            BRAIN_URL="$(gcloud run services describe "${{ env.BRAIN_SERVICE_NAME }}" \
+              --region="${{ env.GCP_REGION }}" \
+              --project="${{ steps.config.outputs.project_id }}" \
+              --format='value(status.url)')"
+          fi
+          SERVER_URL="${{ vars.SERVER_URL || '' }}"
+          if [[ -z "$SERVER_URL" ]]; then
+            SERVER_URL="$(gcloud run services describe "${{ env.SERVICE_NAME }}" \
+              --region="${{ env.GCP_REGION }}" \
+              --project="${{ steps.config.outputs.project_id }}" \
+              --format='value(status.url)')"
+          fi
+          if [[ -z "$BRAIN_URL" || -z "$SERVER_URL" ]]; then
+            echo "::error::BRAIN_URL and SERVER_URL could not be resolved from Cloud Run status.url."
+            exit 1
+          fi
+          {
+            echo "brain_url=${BRAIN_URL}"
+            echo "server_url=${SERVER_URL}"
+          } >> "$GITHUB_OUTPUT"
+
       - name: Configure Docker for Artifact Registry
-        run: gcloud auth configure-docker ${{ secrets.GCP_REGION }}-docker.pkg.dev --quiet
+        run: gcloud auth configure-docker ${{ env.GCP_REGION }}-docker.pkg.dev --quiet
 
       - name: Build and push Docker image
         run: |
           SHA="${{ github.sha }}"
-          IMAGE="${{ secrets.GCP_REGION }}-docker.pkg.dev/${{ secrets.GCP_PROJECT_ID }}/${{ secrets.AR_REPO_BACKEND }}/${{ secrets.SERVICE_NAME_BACKEND }}:${SHA}"
-          echo "IMAGE=$IMAGE" >> $GITHUB_ENV
+          IMAGE="${{ env.GCP_REGION }}-docker.pkg.dev/${{ steps.config.outputs.project_id }}/${{ env.AR_REPO }}/${{ env.SERVICE_NAME }}:${SHA}"
+          echo "IMAGE=$IMAGE" >> "$GITHUB_ENV"
           docker build -t "$IMAGE" .
           docker push "$IMAGE"
 
       - name: Deploy to Cloud Run
         run: |
-          gcloud run deploy ${{ secrets.SERVICE_NAME_BACKEND }} \
+          SECRETS="DB_HOST=db-host:latest,DB_PORT=db-port:latest,DB_NAME=db-name:latest,DB_USERNAME=db-username:latest,DB_PASSWORD=db-password:latest,REDIS_HOST=redis-host:latest,REDIS_PORT=redis-port:latest,REDIS_PASSWORD=redis-password:latest,JWT_SECRET=jwt-secret:latest,KAKAO_CLIENT_ID=kakao-client-id:latest,KAKAO_CLIENT_SECRET=kakao-client-secret:latest,KAKAO_REDIRECT_URI=kakao-redirect-uri:latest,OPENROUTER_API_KEY=openrouter-api-key:latest"
+          if [[ "${{ inputs.environment }}" == "production" ]]; then
+            SECRETS="${SECRETS},NAVER_CLIENT_ID=naver-client-id:latest,NAVER_CLIENT_SECRET=naver-client-secret:latest,NAVER_REDIRECT_URI=naver-redirect-uri:latest"
+          fi
+
+          # IAM (public access) is managed by 04-cloud-run-and-hosting.sh;
+          # proovyCloudRunDeployer omits run.services.setIamPolicy, so omit IAM flags here.
+          # Enforce service-level --max=1 (plus revision-level --max-instances=1) and
+          # route 100% traffic to the latest single revision to preserve single-coordinator invariant.
+          gcloud run deploy "${{ env.SERVICE_NAME }}" \
             --image "${{ env.IMAGE }}" \
-            --region ${{ secrets.GCP_REGION }} \
+            --region "${{ env.GCP_REGION }}" \
             --platform managed \
-            --allow-unauthenticated \
-            --service-account proovy-backend-sa@proovy.iam.gserviceaccount.com \
-            --min-instances 1 \
-            --set-env-vars "SPRING_PROFILES_ACTIVE=prod" \
-            --set-secrets "DB_HOST=db-host:latest,DB_PORT=db-port:latest,DB_NAME=db-name:latest,DB_USERNAME=db-username:latest,DB_PASSWORD=db-password:latest,REDIS_HOST=redis-host:latest,REDIS_PORT=redis-port:latest,JWT_SECRET=jwt-secret:latest,KAKAO_CLIENT_ID=kakao-client-id:latest,KAKAO_CLIENT_SECRET=kakao-client-secret:latest,KAKAO_REDIRECT_URI=kakao-redirect-uri:latest,NAVER_CLIENT_ID=naver-client-id:latest,NAVER_CLIENT_SECRET=naver-client-secret:latest,NAVER_REDIRECT_URI=naver-redirect-uri:latest,GCS_PROJECT_ID=gcs-project-id:latest,GCS_BUCKET=gcs-bucket:latest,GCS_CREDENTIALS_JSON=gcs-credentials-json:latest,INTERNAL_API_TOKEN=internal-api-token:latest,OPENROUTER_API_KEY=openrouter-api-key:latest,PROOVY_AI_HOST=proovy-agent-url:latest,REDIS_PASSWORD=redis-password:latest" \
-            --project ${{ secrets.GCP_PROJECT_ID }}
-  
+            --service-account "${{ steps.config.outputs.server_sa_email }}" \
+            --cpu 1 \
+            --memory "${{ steps.config.outputs.memory }}" \
+            --min "${{ steps.config.outputs.min_instances }}" \
+            --max "${{ steps.config.outputs.max_instances }}" \
+            --min-instances "${{ steps.config.outputs.min_instances }}" \
+            --max-instances "${{ steps.config.outputs.max_instances }}" \
+            --concurrency 80 \
+            --timeout 960 \
+            --set-env-vars "SPRING_PROFILES_ACTIVE=prod,RUN_COORDINATOR_ENABLED=true,BRAIN_BASE_URL=${{ steps.urls.outputs.brain_url }},BRAIN_AUTH_MODE=id-token,BRAIN_ID_TOKEN_AUDIENCE=${{ steps.urls.outputs.brain_url }},GCS_PROJECT_ID=${{ steps.config.outputs.project_id }},GCS_BUCKET=${{ steps.config.outputs.gcs_bucket }},PROOVY_API_BASE_URL=${{ steps.urls.outputs.server_url }},CORS_ALLOWED_ORIGIN=${{ steps.config.outputs.cors_origin }},REDIS_SSL_ENABLED=true,OAUTH_KAKAO_ENABLED=true,OAUTH_NAVER_ENABLED=${{ steps.config.outputs.oauth_naver_enabled }}" \
+            --set-secrets "${SECRETS}" \
+            --project "${{ steps.config.outputs.project_id }}"
+
+          gcloud run services update-traffic "${{ env.SERVICE_NAME }}" \
+            --region "${{ env.GCP_REGION }}" \
+            --project "${{ steps.config.outputs.project_id }}" \
+            --to-latest

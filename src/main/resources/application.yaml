@@ -84,6 +84,7 @@ gcs:
 # ===============================
 oauth:
   kakao:
+    enabled: ${OAUTH_KAKAO_ENABLED:true}
     client-id: ${KAKAO_CLIENT_ID}
     client-secret: ${KAKAO_CLIENT_SECRET}
     redirect-uri: ${KAKAO_REDIRECT_URI:http://localhost:5173/oauth/kakao/callback}
@@ -96,8 +97,9 @@ oauth:
     token-info-uri: https://kapi.kakao.com/v1/user/access_token_info
 
   naver:
-    client-id: ${NAVER_CLIENT_ID}
-    client-secret: ${NAVER_CLIENT_SECRET}
+    enabled: ${OAUTH_NAVER_ENABLED:true}
+    client-id: ${NAVER_CLIENT_ID:}
+    client-secret: ${NAVER_CLIENT_SECRET:}
     # redirectUri는 서버에서 고정 (보안상 Request Body에서 받지 않음)
     redirect-uri: ${NAVER_REDIRECT_URI:http://localhost:5173/oauth/naver/callback}
     # 네이버 API 엔드포인트
@@ -120,9 +122,9 @@ jwt:
 proovy:
   api:
     public-base-url: ${PROOVY_API_BASE_URL:}
-  # 브라우저 CORS 허용 origin. 기본·운영은 서비스 도메인만 허용한다(local profile만 개발 Front origin 추가).
+  # 브라우저 CORS 허용 origin. 기본·운영은 CORS_ALLOWED_ORIGIN 환경 값(미설정 시 https://proovy.ai.kr)만 허용한다(local profile만 개발 Front origin 추가).
   cors:
-    allowed-origin-patterns: https://proovy.ai.kr
+    allowed-origin-patterns: ${CORS_ALLOWED_ORIGIN:https://proovy.ai.kr}
   # Brain 내부 실행 API client (task 1.76). base-url이 비어 있으면 client bean을 만들지 않는다.
   # 인증은 한 모드만: production은 id-token(고정 audience), local/test는 shared-token.
   brain:
@@ -191,11 +193,14 @@ spring:
   data:
     redis:
       ssl:
-        enabled: true
+        enabled: ${REDIS_SSL_ENABLED:true}
 
 proovy:
   api:
-    public-base-url: ${PROOVY_API_BASE_URL:https://api.proovy.ai.kr}
+    public-base-url: ${PROOVY_API_BASE_URL:}
   brain:
     auth:
       mode: id-token
+  run:
+    coordinator:
+      enabled: ${RUN_COORDINATOR_ENABLED:true}
