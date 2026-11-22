@@ -1,8 +1,12 @@
 package com.proovy.global.infra.thumbnail;
 
 import com.proovy.domain.asset.entity.Asset;
+import com.proovy.domain.asset.entity.AssetStatus;
 import com.proovy.domain.asset.repository.AssetRepository;
 import com.proovy.domain.asset.service.AssetContentValidator;
+import com.proovy.domain.asset.service.PdfIsolationRunner;
+import com.proovy.domain.asset.service.StorageCleanupOutboxService;
+import com.proovy.domain.note.repository.NoteRepository;
 import com.proovy.global.exception.BusinessException;
 import com.proovy.global.infra.gcs.GcsService;
 import com.proovy.global.response.ErrorCode;
@@ -15,6 +19,7 @@ import org.apache.pdfbox.pdmodel.PDDocument;
 import org.apache.pdfbox.pdmodel.PDPage;
 import org.apache.pdfbox.pdmodel.common.PDRectangle;
 import org.apache.pdfbox.rendering.PDFRenderer;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.ApplicationContext;
 import org.springframework.scheduling.annotation.Async;
@@ -39,12 +44,32 @@ import java.util.concurrent.Semaphore;
 
 @Slf4j
 @Service
-@RequiredArgsConstructor
 public class ThumbnailService {
 
     private final GcsService s3Service;
     private final AssetRepository assetRepository;
+    private final NoteRepository noteRepository;
+    private final StorageCleanupOutboxService storageCleanupOutboxService;
     private final ApplicationContext applicationContext;
+
+    @Autowired
+    public ThumbnailService(GcsService s3Service,
+                            AssetRepository assetRepository,
+                            NoteRepository noteRepository,
+                            StorageCleanupOutboxService storageCleanupOutboxService,
+                            ApplicationContext applicationContext) {
+        this.s3Service = s3Service;
+        this.assetRepository = assetRepository;
+        this.noteRepository = noteRepository;
+        this.storageCleanupOutboxService = storageCleanupOutboxService;
+        this.applicationContext = applicationContext;
+    }
+
+    public ThumbnailService(GcsService s3Service,
+                            AssetRepository assetRepository,
+                            ApplicationContext applicationContext) {
+        this(s3Service, assetRepository, null, null, applicationContext);
+    }
 
     @Value("${gcs.bucket}")
     private String bucketName;
@@ -153,10 +178,12 @@ public class ThumbnailService {
                 return;
             }
 
-            // 4. 썸네일 S3 키 생성
-            // 원본: users/{userId}/notes/{noteId}/assets/{uuid}_{filename}
-            // 썸네일: users/{userId}/notes/{noteId}/thumbnails/{uuid}_thumb.jpg
+            // 4. 썸네일 S3 키 생성 및 Note 잠금 하에 업로드 intent 등록 (삭제와 경합 시 업로드 차단)
             thumbnailS3Key = generateThumbnailS3Key(s3Key);
+            if (!getSelf().claimAsyncThumbnailIntent(assetId, thumbnailS3Key)) {
+                log.info("[Thumbnail] 자산이 이미 삭제/비활성 상태라 썸네일 업로드를 중단 - assetId: {}", assetId);
+                return;
+            }
 
             // 5. 썸네일 S3 업로드
             try (InputStream thumbnailStream = new ByteArrayInputStream(thumbnailBytes)) {
@@ -173,26 +200,58 @@ public class ThumbnailService {
 
         } catch (Exception e) {
             if (thumbnailUploaded && thumbnailS3Key != null) {
+                if (storageCleanupOutboxService != null) {
+                    storageCleanupOutboxService.enqueueRequiresNew(
+                            thumbnailS3Key, null, java.time.LocalDateTime.now());
+                }
                 try {
                     s3Service.deleteFile(thumbnailS3Key);
                     log.warn("[Thumbnail] Asset 업데이트 실패로 고아 썸네일 삭제 - assetId: {}, thumbnailS3Key: {}",
                             assetId, thumbnailS3Key);
                 } catch (Exception deleteException) {
-                    log.error("[Thumbnail] 고아 썸네일 삭제 실패 - assetId: {}, thumbnailS3Key: {}, error: {}",
-                            assetId, thumbnailS3Key, deleteException.getMessage(), deleteException);
+                    log.error("[Thumbnail] 고아 썸네일 즉시 삭제 실패 (outbox 이월) - assetId: {}, thumbnailS3Key: {}, error: {}",
+                            assetId, thumbnailS3Key, deleteException.getMessage());
                 }
             }
             log.error("[Thumbnail] 썸네일 생성 실패 - assetId: {}, error: {}",
                     assetId, e.getMessage(), e);
-            // 썸네일 생성 실패해도 에러를 throw하지 않음 (비동기이므로)
+        }
+    }
+
+    @Transactional(propagation = Propagation.REQUIRES_NEW)
+    public boolean claimAsyncThumbnailIntent(Long assetId, String thumbnailS3Key) {
+        Asset asset = assetRepository.findById(assetId).orElse(null);
+        if (asset == null || asset.getStatus() != AssetStatus.ACTIVE) {
+            return false;
+        }
+        if (noteRepository != null) {
+            noteRepository.lockByIdForNoKeyUpdate(asset.getNoteId());
+        }
+        Asset locked = assetRepository.findById(assetId).orElse(null);
+        if (locked == null || locked.getStatus() != AssetStatus.ACTIVE) {
+            return false;
+        }
+        locked.claimPendingThumbnail(thumbnailS3Key);
+        assetRepository.saveAndFlush(locked);
+        return true;
+    }
+
+    /**
+     * PDF 첫 페이지를 격리된 워커 프로세스(-Xmx128m, 타임아웃)에서 썸네일로 변환한다.
+     */
+    byte[] createPdfThumbnail(byte[] pdfBytes) throws Exception {
+        renderPermits.acquire();
+        try {
+            return PdfIsolationRunner.renderPdfThumbnail(pdfBytes);
+        } finally {
+            renderPermits.release();
         }
     }
 
     /**
-     * PDF 첫 페이지를 썸네일로 변환 (고해상도 대형 페이지 OOM 방지를 위해 스케일·동시성 제한 적용)
+     * 격리 워커 내부에서 실행되는 PDF 첫 페이지 렌더링 구현.
      */
-    byte[] createPdfThumbnail(byte[] pdfBytes) throws Exception {
-        renderPermits.acquire();
+    public static byte[] createPdfThumbnailDirect(byte[] pdfBytes) throws Exception {
         try (PDDocument document = Loader.loadPDF(
                 new RandomAccessReadBuffer(pdfBytes),
                 null,
@@ -227,18 +286,13 @@ public class ThumbnailService {
                 throw new IllegalArgumentException("PDF 페이지 스케일이 올바르지 않습니다.");
             }
 
-            // 첫 페이지 내장 이미지·SMask·Mask 픽셀 상한 preflight (전면 디코딩 OOM 방지)
             AssetContentValidator.validatePdfPageEmbeddedImages(firstPage);
 
-            // 첫 페이지를 subsampling 활성 + 제한된 스케일로 렌더링
             PDFRenderer pdfRenderer = new PDFRenderer(document);
             pdfRenderer.setSubsamplingAllowed(true);
             BufferedImage image = pdfRenderer.renderImage(0, scale);
 
-            // 리사이즈 및 JPEG 변환
             return resizeAndConvertToJpeg(image);
-        } finally {
-            renderPermits.release();
         }
     }
 
@@ -281,7 +335,7 @@ public class ThumbnailService {
     /**
      * 이미지 리사이즈 및 JPEG 변환 (투명 배경 처리 포함)
      */
-    private byte[] resizeAndConvertToJpeg(BufferedImage originalImage) throws Exception {
+    private static byte[] resizeAndConvertToJpeg(BufferedImage originalImage) throws Exception {
         // 원본 비율 유지하면서 리사이즈
         int originalWidth = originalImage.getWidth();
         int originalHeight = originalImage.getHeight();
@@ -371,7 +425,11 @@ public class ThumbnailService {
                     return new BusinessException(ErrorCode.ASSET4041);
                 });
 
+        if (noteRepository != null) {
+            noteRepository.lockByIdForNoKeyUpdate(asset.getNoteId());
+        }
         asset.updateThumbnail(thumbnailS3Key);
+        asset.clearPendingThumbnailObjectKey();
         assetRepository.save(asset);
         log.info("[Thumbnail] Asset 업데이트 완료 - assetId: {}, thumbnailS3Key: {}",
                 assetId, thumbnailS3Key);

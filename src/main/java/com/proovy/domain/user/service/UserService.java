@@ -203,6 +203,12 @@ public class UserService {
     }
 
     private void deleteUserData(Long userId) {
+        // Note 행 잠금(noteId 오름차순)으로 진행 중인 confirm/썸네일 업로드와 직렬화한 뒤 최신 Asset 키를 수집한다.
+        noteRepository.findByUserIdOrderByCreatedAtDesc(userId).stream()
+                .map(com.proovy.domain.note.entity.Note::getId)
+                .sorted()
+                .forEach(noteRepository::lockByIdForNoKeyUpdate);
+
         // GCS 키를 먼저 수집 (원본 + 썸네일 + 미정리 staging/pendingConfirmed, 중복 제거)
         // TODO(S09/S13): turn_attachments object_key·thumbnail_object_key도 수집한다 (업로드 경로 도입 시).
         List<Asset> userAssets = assetRepository.findAllByUserId(userId);

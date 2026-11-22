@@ -272,7 +272,29 @@ class AssetContentValidatorTest {
         assertThat(policy.getPdf().getMaxFileSizeBytes()).isEqualTo(AssetContentValidator.PDF_MAX_BYTES);
         assertThat(policy.getPdf().getMaxPages()).isEqualTo(AssetContentValidator.PDF_MAX_PAGES);
         assertThat(policy.getImage().getMaxFileSizeBytes()).isEqualTo(AssetContentValidator.IMAGE_MAX_BYTES);
-        assertThat(policy.getTurnAttachment().getMaxAttachmentsPerTurn()).isEqualTo(10);
+        assertThat(policy.getTurnAttachment().getMaxAttachmentsPerTurn()).isEqualTo(3);
+        assertThat(policy.getTurnAttachment().getMaxTotalSizeBytes()).isEqualTo(30L * 1024 * 1024);
+        assertThat(policy.getTurnAttachment().getMaxPdfPages()).isEqualTo(50);
+    }
+
+    @Test
+    void rejectsPageWithMultipleContentStreamsWhoseCumulativeBytesExceedBudget() throws Exception {
+        byte[] halfPlus = new byte[(int) (AssetContentValidator.MAX_PDF_CONTENT_STREAM_BYTES / 2 + 4096)];
+        java.util.Arrays.fill(halfPlus, (byte) ' ');
+        try (PDDocument doc = new PDDocument()) {
+            PDPage page = new PDPage();
+            doc.addPage(page);
+            var s1 = new org.apache.pdfbox.pdmodel.common.PDStream(doc, new java.io.ByteArrayInputStream(halfPlus));
+            var s2 = new org.apache.pdfbox.pdmodel.common.PDStream(doc, new java.io.ByteArrayInputStream(halfPlus));
+            org.apache.pdfbox.cos.COSArray arr = new org.apache.pdfbox.cos.COSArray();
+            arr.add(s1.getCOSObject());
+            arr.add(s2.getCOSObject());
+            page.getCOSObject().setItem(COSName.CONTENTS, arr);
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            doc.save(out);
+            byte[] pdf = out.toByteArray();
+            assertRejected(() -> validator.validate(pdf, "application/pdf"), ErrorCode.ASSET4002);
+        }
     }
 
     @Test
@@ -414,8 +436,7 @@ class AssetContentValidatorTest {
         byte[] png = encodeImage("png", 320, 240);
         String stagingKey = "users/1/notes/10/assets/uuid_ok.png";
         String expectedSha = HashUtils.sha256(png);
-        String confirmedKey = AssetsServiceImpl.buildConfirmedS3Key(stagingKey, expectedSha);
-        String thumbKey = "users/1/notes/10/thumbnails/uuid-" + expectedSha.substring(0, 16) + "_thumb.jpg";
+        String basePrefix = "users/1/notes/10/confirmed/uuid-" + expectedSha.substring(0, 16) + "-";
 
         Asset pending = Asset.builder()
                 .userId(1L)
@@ -430,27 +451,36 @@ class AssetContentValidatorTest {
         ReflectionTestUtils.setField(pending, "id", 88L);
 
         when(assetRepo.findById(88L)).thenReturn(Optional.of(pending));
+        when(assetRepo.claimPromotionIntentIfAvailable(
+                eq(88L), any(), any(), eq(stagingKey), eq(77L), any(), any(), any()))
+                .thenAnswer(inv -> {
+                    String cKey = inv.getArgument(1);
+                    String pThumb = inv.getArgument(2);
+                    String token = inv.getArgument(5);
+                    ReflectionTestUtils.setField(pending, "promotionToken", token);
+                    pending.claimPromotionIntent(cKey, stagingKey, 77L, java.time.LocalDateTime.now().plusMinutes(5), pThumb);
+                    return 1;
+                });
         when(gcsService.readFileBytesBoundedPinned(eq(stagingKey), anyLong(), eq(ErrorCode.ASSET4002)))
                 .thenReturn(new GcsService.PinnedBlobBytes(png, 77L));
-        when(thumbnailService.generateThumbnailSync(png, confirmedKey, "image/png"))
-                .thenReturn(thumbKey);
-        when(gcsService.getThumbnailUrl(thumbKey))
+        when(thumbnailService.generateThumbnailSync(eq(png), any(), eq("image/png")))
+                .thenAnswer(inv -> ThumbnailService.generateThumbnailS3Key(inv.getArgument(1)));
+        when(gcsService.getThumbnailUrl(any()))
                 .thenReturn("https://example.test/thumb.jpg");
 
         var response = service.confirmUpload(1L, 88L);
 
         assertThat(response.getAssetId()).isEqualTo(88L);
         assertThat(pending.getStatus()).isEqualTo(AssetStatus.ACTIVE);
-        assertThat(pending.getObjectKey()).isEqualTo(confirmedKey);
-        assertThat(confirmedKey).contains("/confirmed/uuid-" + expectedSha.substring(0, 16) + "_ok.png");
+        assertThat(pending.getObjectKey()).startsWith(basePrefix).endsWith("_ok.png");
         assertThat(pending.getSha256()).isEqualTo(expectedSha);
         assertThat(pending.getPixelWidth()).isEqualTo(320);
         assertThat(pending.getPixelHeight()).isEqualTo(240);
         assertThat(pending.getPixelCount()).isEqualTo(76_800L);
         assertThat(pending.getPageCount()).isNull();
         assertThat(pending.getOcrProcessedAt()).isNull();
-        verify(gcsService).uploadFile(eq(confirmedKey), any(), eq((long) png.length), eq("image/png"));
-        verify(thumbnailService).generateThumbnailSync(png, confirmedKey, "image/png");
+        verify(gcsService).uploadFile(eq(pending.getObjectKey()), any(), eq((long) png.length), eq("image/png"));
+        verify(thumbnailService).generateThumbnailSync(png, pending.getObjectKey(), "image/png");
         verify(thumbnailService, never()).generateThumbnailSync(any(), any());
         verify(gcsService).deleteFile(stagingKey, 77L);
 

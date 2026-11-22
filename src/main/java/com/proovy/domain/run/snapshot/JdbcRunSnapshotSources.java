@@ -103,7 +103,12 @@ public class JdbcRunSnapshotSources implements RunSnapshotSources {
     @Override
     public List<CorpusAsset> activeAssets(long noteId) {
         return jdbc.query("""
-                SELECT id, content_version FROM assets WHERE note_id = :noteId AND status = 'ACTIVE' ORDER BY id
+                SELECT id, content_version
+                FROM assets
+                WHERE note_id = :noteId
+                  AND status = 'ACTIVE'
+                  AND purpose = 'NOTE_ASSET'
+                ORDER BY id
                 """, Map.of("noteId", noteId),
                 (rs, i) -> new CorpusAsset(rs.getLong("id"), rs.getInt("content_version")));
     }

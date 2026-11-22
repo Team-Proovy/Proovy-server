@@ -1,7 +1,8 @@
--- 2.19: Asset 용도 분리(NOTE_ASSET / TURN_ATTACHMENT), DB 기반 promotion claim, 영속 GCS 정리 outbox
+-- 2.19: Asset 용도 분리(NOTE_ASSET / TURN_ATTACHMENT), DB 기반 promotion claim/token, 영속 GCS 정리 outbox
 ALTER TABLE assets
     ADD COLUMN purpose                      VARCHAR(32)  NOT NULL DEFAULT 'NOTE_ASSET'
         CONSTRAINT ck_assets_purpose CHECK (purpose IN ('NOTE_ASSET', 'TURN_ATTACHMENT')),
+    ADD COLUMN promotion_token              VARCHAR(64),
     ADD COLUMN promotion_claimed_until      TIMESTAMP,
     ADD COLUMN pending_thumbnail_object_key VARCHAR(500);
 
@@ -11,6 +12,7 @@ CREATE TABLE storage_cleanup_outbox (
     generation    BIGINT,
     not_before    TIMESTAMP    NOT NULL DEFAULT CURRENT_TIMESTAMP,
     claimed_until TIMESTAMP,
+    claim_token   VARCHAR(64),
     attempts      INTEGER      NOT NULL DEFAULT 0,
     last_error    VARCHAR(500),
     created_at    TIMESTAMP    NOT NULL DEFAULT CURRENT_TIMESTAMP,

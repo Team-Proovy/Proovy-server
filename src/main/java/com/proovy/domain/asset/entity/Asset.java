@@ -51,6 +51,9 @@ public class Asset {
     @Column(name = "pending_confirmed_object_key", length = 500)
     private String pendingConfirmedObjectKey; // 승격 copy 전 기록하는 확정 경로 intent (롤백·경쟁 정리)
 
+    @Column(name = "promotion_token", length = 64)
+    private String promotionToken; // 승격/정리 시도 소유권 토큰
+
     @Column(name = "promotion_claimed_until")
     private LocalDateTime promotionClaimedUntil; // DB 기반 승격 선점 만료 시각 (reconciler 경합 방지)
 
@@ -176,6 +179,7 @@ public class Asset {
         this.pixelCount = pixelCount;
         this.ocrStatus = OcrStatus.processing;
         this.pendingConfirmedObjectKey = null;
+        this.promotionToken = null;
         this.promotionClaimedUntil = null;
         this.pendingThumbnailObjectKey = null;
     }
@@ -194,7 +198,16 @@ public class Asset {
 
     public void clearPendingConfirmedObjectKey() {
         this.pendingConfirmedObjectKey = null;
+        this.promotionToken = null;
         this.promotionClaimedUntil = null;
+        this.pendingThumbnailObjectKey = null;
+    }
+
+    public void claimPendingThumbnail(String thumbnailObjectKey) {
+        this.pendingThumbnailObjectKey = thumbnailObjectKey;
+    }
+
+    public void clearPendingThumbnailObjectKey() {
         this.pendingThumbnailObjectKey = null;
     }
 

@@ -34,6 +34,9 @@ public class StorageCleanupOutbox {
     @Column(name = "claimed_until")
     private LocalDateTime claimedUntil;
 
+    @Column(name = "claim_token", length = 64)
+    private String claimToken;
+
     @Column(name = "attempts", nullable = false)
     private int attempts;
 

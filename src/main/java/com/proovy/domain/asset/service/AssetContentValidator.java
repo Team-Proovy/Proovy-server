@@ -103,6 +103,17 @@ public class AssetContentValidator {
         if (!hasPdfSignature(bytes)) {
             throw new BusinessException(ErrorCode.ASSET4001);
         }
+        return PdfIsolationRunner.validatePdf(bytes);
+    }
+
+    public static ValidatedAssetMetadata validatePdfDirect(byte[] bytes) {
+        if (bytes == null || bytes.length == 0 || !hasPdfSignature(bytes)) {
+            throw new BusinessException(ErrorCode.ASSET4001);
+        }
+        if (bytes.length > PDF_MAX_BYTES) {
+            throw new BusinessException(ErrorCode.ASSET4002);
+        }
+        String sha256 = HashUtils.sha256(bytes);
         try (PDDocument document = Loader.loadPDF(
                 new RandomAccessReadBuffer(bytes),
                 null,
@@ -145,7 +156,8 @@ public class AssetContentValidator {
         }
         Set<COSBase> visited = Collections.newSetFromMap(new IdentityHashMap<>());
         // [0]: cumulative pixels, [1]: inspected objects/inline images, [2]: cumulative decoded inline bytes
-        long[] stats = new long[3];
+        // [3]: cumulative content stream bytes on page, [4]: cumulative content stream tokens on page
+        long[] stats = new long[5];
         try {
             inspectPdfContentStream(page, visited, stats);
             inspectPdfResources(page.getResources(), visited, stats);
@@ -272,62 +284,90 @@ public class AssetContentValidator {
                 if (pdStream == null) {
                     continue;
                 }
-                COSStream cosStream = pdStream.getCOSObject();
-                checkRawStreamLengthBound(cosStream);
-                byte[] contentBytes;
-                try (InputStream decoded = pdStream.createInputStream()) {
-                    if (decoded == null) {
-                        continue;
-                    }
-                    contentBytes = readBounded(decoded, MAX_PDF_CONTENT_STREAM_BYTES);
+                long remainingBytes = MAX_PDF_CONTENT_STREAM_BYTES - stats[3];
+                if (remainingBytes < 0) {
+                    throw new BusinessException(ErrorCode.ASSET4002);
+                }
+                byte[] contentBytes = decodeCosStreamBounded(pdStream.getCOSObject(), remainingBytes);
+                stats[3] += contentBytes.length;
+                if (stats[3] > MAX_PDF_CONTENT_STREAM_BYTES) {
+                    throw new BusinessException(ErrorCode.ASSET4002);
                 }
                 parseContentStreamTokens(contentBytes, stats);
             }
             return;
         }
 
-        if (contentStream instanceof COSObjectable cosObj
-                && cosObj.getCOSObject() instanceof COSStream cosStream) {
-            checkRawStreamLengthBound(cosStream);
+        long remainingBytes = MAX_PDF_CONTENT_STREAM_BYTES - stats[3];
+        if (remainingBytes < 0) {
+            throw new BusinessException(ErrorCode.ASSET4002);
         }
         byte[] contentBytes;
-        try (InputStream raw = contentStream.getContents()) {
-            if (raw == null) {
-                return;
+        if (contentStream instanceof COSObjectable cosObj
+                && cosObj.getCOSObject() instanceof COSStream cosStream) {
+            contentBytes = decodeCosStreamBounded(cosStream, remainingBytes);
+        } else {
+            try (InputStream raw = contentStream.getContents()) {
+                if (raw == null) {
+                    return;
+                }
+                contentBytes = readBounded(raw, remainingBytes);
             }
-            contentBytes = readBounded(raw, MAX_PDF_CONTENT_STREAM_BYTES);
+        }
+        stats[3] += contentBytes.length;
+        if (stats[3] > MAX_PDF_CONTENT_STREAM_BYTES) {
+            throw new BusinessException(ErrorCode.ASSET4002);
         }
         parseContentStreamTokens(contentBytes, stats);
     }
 
     /**
-     * 압축 해제 전에 raw COSStream 길이와 raw 스트림 바이트 상한을 검사한다.
+     * 압축 해제 전 raw 길이 검사 및 필터별 BoundedByteArrayOutputStream을 통한 디코딩 중 힙 할당 상한 강제.
      */
-    private static void checkRawStreamLengthBound(COSStream cosStream) throws IOException {
+    private static byte[] decodeCosStreamBounded(COSStream cosStream, long maxDecodedBytes) throws IOException {
         if (cosStream == null) {
-            return;
+            return new byte[0];
         }
         long declaredLength = cosStream.getLength();
         if (declaredLength > MAX_PDF_CONTENT_STREAM_BYTES) {
             throw new BusinessException(ErrorCode.ASSET4002);
         }
+        byte[] current;
         try (InputStream rawEncoded = cosStream.createRawInputStream()) {
-            if (rawEncoded != null) {
-                readBoundedCountOnly(rawEncoded, MAX_PDF_CONTENT_STREAM_BYTES);
+            if (rawEncoded == null) {
+                return new byte[0];
             }
+            current = readBounded(rawEncoded, MAX_PDF_CONTENT_STREAM_BYTES);
         }
+        List<String> filters = extractStreamFilterNames(cosStream);
+        for (int i = 0; i < filters.size(); i++) {
+            Filter filter = FilterFactory.INSTANCE.getFilter(filters.get(i));
+            BoundedByteArrayOutputStream boundedOut = new BoundedByteArrayOutputStream(maxDecodedBytes);
+            filter.decode(new ByteArrayInputStream(current), boundedOut, cosStream, i);
+            current = boundedOut.toByteArray();
+        }
+        if (current.length > maxDecodedBytes) {
+            throw new BusinessException(ErrorCode.ASSET4002);
+        }
+        return current;
     }
 
-    private static void readBoundedCountOnly(InputStream in, long maxBytes) throws IOException {
-        byte[] buf = new byte[8192];
-        long total = 0L;
-        int read;
-        while ((read = in.read(buf)) != -1) {
-            total += read;
-            if (total > maxBytes) {
-                throw new BusinessException(ErrorCode.ASSET4002);
-            }
+    private static List<String> extractStreamFilterNames(COSStream cosStream) {
+        COSBase filterObj = cosStream.getFilters();
+        if (filterObj instanceof COSName name) {
+            return List.of(name.getName());
         }
+        if (filterObj instanceof COSArray array) {
+            List<String> names = new ArrayList<>(array.size());
+            for (int i = 0; i < array.size(); i++) {
+                COSBase item = array.getObject(i);
+                if (item instanceof COSName n) {
+                    names.add(n.getName());
+                }
+            }
+            return names;
+        }
+        return List.of();
     }
 
     private static void parseContentStreamTokens(byte[] contentBytes, long[] stats) throws IOException {
@@ -335,11 +375,10 @@ public class AssetContentValidator {
             return;
         }
         PDFStreamParser parser = new PDFStreamParser(contentBytes);
-        int tokens = 0;
         Object token;
         while ((token = parser.parseNextToken()) != null) {
-            tokens++;
-            if (tokens > MAX_PDF_CONTENT_STREAM_TOKENS) {
+            stats[4]++;
+            if (stats[4] > MAX_PDF_CONTENT_STREAM_TOKENS) {
                 throw new BusinessException(ErrorCode.ASSET4002);
             }
             if (token instanceof Operator op && "BI".equals(op.getName())) {

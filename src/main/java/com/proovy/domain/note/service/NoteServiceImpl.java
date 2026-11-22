@@ -352,6 +352,9 @@ public class NoteServiceImpl implements NoteService {
             throw new BusinessException(ErrorCode.NOTE4031);
         }
 
+        // Note 행 잠금으로 진행 중인 confirmUpload / 썸네일 업로드와 직렬화한 뒤 최신 Asset 키를 수집한다.
+        noteRepository.lockByIdForNoKeyUpdate(noteId);
+
         // 2. 통계용 정보 수집 - ChatMessage 개수 (메시지 쌍을 대화로 계산)
         long messageCount = chatMessageRepository.countByNoteId(noteId);
         long conversationCount = messageCount / 2;

@@ -92,6 +92,9 @@ public class AssetsServiceImpl implements AssetsService {
             throw new BusinessException(ErrorCode.NOTE4031);
         }
 
+        // Note 행 잠금(FOR NO KEY UPDATE)으로 동일 Note의 동시 발급·확정 간 512MiB 용량 계산/예약을 직렬화한다.
+        noteRepository.lockByIdForNoKeyUpdate(request.getNoteId());
+
         // 5. 스토리지 용량 검증 (NOTE_ASSET만 512MB 노트 저장 용량에 포함; TURN_ATTACHMENT 제외)
         if (purpose == AssetPurpose.NOTE_ASSET) {
             validateStorageCapacity(request.getNoteId(), request.getFileSize());
@@ -224,6 +227,17 @@ public class AssetsServiceImpl implements AssetsService {
             throw new BusinessException(ErrorCode.ASSET4006);
         }
 
+        // Note 행 잠금(FOR NO KEY UPDATE)으로 동일 Note의 동시 발급·확정·삭제·썸네일 쓰기를 직렬화한다.
+        noteRepository.lockByIdForNoKeyUpdate(asset.getNoteId());
+        asset = assetRepository.findById(assetId)
+                .orElseThrow(() -> new BusinessException(ErrorCode.ASSET4041));
+        if (asset.getStatus() == AssetStatus.ACTIVE) {
+            throw new BusinessException(ErrorCode.ASSET4091);
+        }
+        if (asset.getStatus() != AssetStatus.PENDING) {
+            throw new BusinessException(ErrorCode.ASSET4006);
+        }
+
         // 4. S3/GCS 메타데이터·바이트 스트림 상한(형식별 단일 한도)·시그니처·SHA-256 검증
         //    검증/정책 거부 시에만 PENDING→FAILED 전환 후 객체를 정리하고, 일시적 GCS 오류는 재시도 가능 상태로 보존한다.
         final String stagingS3Key = asset.getObjectKey();
@@ -248,9 +262,11 @@ public class AssetsServiceImpl implements AssetsService {
             throw e;
         }
 
-        // 4.5. 검증 완료된 바이트를 불변 확정 경로로 승격하기 전에 REQUIRES_NEW로 DB 기반 durable intent를 선점한다.
-        //      롤백·단절 또는 서로 다른 generation/인스턴스 경쟁 시 고아 confirmed·thumbnail 객체가 남지 않도록 한다.
-        final String confirmedS3Key = buildConfirmedS3Key(stagingS3Key, validated.sha256());
+        // 4.5. 검증 완료된 바이트를 시도별 고유 불변 확정 경로로 승격하기 전에 REQUIRES_NEW로 DB 기반 토큰·lease를 원자 선점한다.
+        //      시도별 고유 키와 토큰 소유권으로 롤백 재시도/reconciler 경합 시 다른 성공 시도의 객체 오삭제를 원천 차단한다.
+        final String promotionToken = UUID.randomUUID().toString();
+        final String attemptSuffix = promotionToken.substring(0, 8);
+        final String confirmedS3Key = buildConfirmedS3Key(stagingS3Key, validated.sha256(), attemptSuffix);
         final String expectedPendingThumbnailKey = mimeType.startsWith("image/")
                 ? ThumbnailService.generateThumbnailS3Key(confirmedS3Key)
                 : null;
@@ -260,9 +276,12 @@ public class AssetsServiceImpl implements AssetsService {
         final LocalDateTime claimUntil = LocalDateTime.now().plusMinutes(PROMOTION_CLAIM_MINUTES);
 
         executeRequiresNew(() -> claimPendingPromotionIntent(
-                assetIdRef, confirmedS3Key, stagingS3Key, stagingGeneration, claimUntil, expectedPendingThumbnailKey));
+                assetIdRef, confirmedS3Key, stagingS3Key, stagingGeneration,
+                promotionToken, claimUntil, expectedPendingThumbnailKey));
         if (entityManager != null && entityManager.contains(asset)) {
             entityManager.refresh(asset);
+        } else {
+            asset = assetRepository.findById(assetIdRef).orElse(asset);
         }
 
         if (txSyncActive) {
@@ -270,7 +289,8 @@ public class AssetsServiceImpl implements AssetsService {
                 @Override
                 public void afterCompletion(int status) {
                     if (status != TransactionSynchronization.STATUS_COMMITTED) {
-                        reconcileRolledBackPromotion(assetIdRef, confirmedS3Key);
+                        reconcileRolledBackPromotion(
+                                assetIdRef, confirmedS3Key, expectedPendingThumbnailKey, promotionToken);
                     }
                 }
             });
@@ -286,8 +306,15 @@ public class AssetsServiceImpl implements AssetsService {
             }
         }
 
-        // 5. Asset 상태 업데이트 (PENDING → ACTIVE, 불변 key·SHA-256·메타데이터 확정)
-        // Optimistic Locking으로 동시 요청 처리
+        // 5. 쓰기 완료 시점에도 우리 시도 토큰이 유효한지 재확인 후 PENDING → ACTIVE 전이
+        Asset latestBeforeActivate = assetRepository.findById(assetIdRef).orElse(asset);
+        if (latestBeforeActivate.getStatus() != AssetStatus.PENDING
+                || !promotionToken.equals(latestBeforeActivate.getPromotionToken())) {
+            log.warn("[Asset] 승격 토큰 소유권 상실로 확정 중단 - assetId: {}", assetId);
+            throw new BusinessException(ErrorCode.ASSET4091);
+        }
+        asset = latestBeforeActivate;
+
         try {
             asset.relocateObjectKey(confirmedS3Key);
             asset.confirmMetadata(
@@ -300,7 +327,6 @@ public class AssetsServiceImpl implements AssetsService {
             );
             assetRepository.saveAndFlush(asset);
         } catch (OptimisticLockingFailureException e) {
-            // 동시 요청으로 인한 충돌 - 이미 다른 요청이 처리됨
             log.warn("[Asset] 업로드 확인 동시 요청 충돌 - assetId: {}", assetId);
             throw new BusinessException(ErrorCode.ASSET4091);
         }
@@ -465,7 +491,14 @@ public class AssetsServiceImpl implements AssetsService {
     }
 
     static String buildConfirmedS3Key(String stagingS3Key, String sha256) {
-        String prefix = (sha256 != null && sha256.length() >= 16) ? sha256.substring(0, 16) : "verified";
+        return buildConfirmedS3Key(stagingS3Key, sha256, null);
+    }
+
+    static String buildConfirmedS3Key(String stagingS3Key, String sha256, String attemptSuffix) {
+        String shaPrefix = (sha256 != null && sha256.length() >= 16) ? sha256.substring(0, 16) : "verified";
+        String prefix = (attemptSuffix != null && !attemptSuffix.isBlank())
+                ? shaPrefix + "-" + attemptSuffix
+                : shaPrefix;
         int lastSlash = stagingS3Key.lastIndexOf('/');
         String dir = lastSlash >= 0 ? stagingS3Key.substring(0, lastSlash) : "";
         String leaf = lastSlash >= 0 ? stagingS3Key.substring(lastSlash + 1) : stagingS3Key;
@@ -487,60 +520,41 @@ public class AssetsServiceImpl implements AssetsService {
 
     private boolean claimPendingPromotionIntent(
             Long assetId, String confirmedKey, String stagingKey, Long stagingGeneration,
-            LocalDateTime claimedUntil, String pendingThumbnailKey) {
-        try {
-            Asset pending = assetRepository.findById(assetId)
-                    .orElseThrow(() -> new BusinessException(ErrorCode.ASSET4091));
-            if (pending.getStatus() != AssetStatus.PENDING) {
-                throw new BusinessException(ErrorCode.ASSET4091);
-            }
-            if (pending.getPendingConfirmedObjectKey() != null
-                    && !pending.getPendingConfirmedObjectKey().equals(confirmedKey)) {
-                throw new BusinessException(ErrorCode.ASSET4091);
-            }
-            pending.claimPromotionIntent(confirmedKey, stagingKey, stagingGeneration, claimedUntil, pendingThumbnailKey);
-            assetRepository.saveAndFlush(pending);
-            return true;
-        } catch (OptimisticLockingFailureException e) {
+            String promotionToken, LocalDateTime claimedUntil, String pendingThumbnailKey) {
+        LocalDateTime now = LocalDateTime.now();
+        int updated = assetRepository.claimPromotionIntentIfAvailable(
+                assetId, confirmedKey, pendingThumbnailKey, stagingKey, stagingGeneration,
+                promotionToken, now, claimedUntil);
+        if (updated == 0) {
             throw new BusinessException(ErrorCode.ASSET4091);
         }
+        return true;
     }
 
-    private void reconcileRolledBackPromotion(Long assetId, String confirmedKey) {
-        assetRepository.findById(assetId).ifPresent(asset -> {
-            String trackedKey = asset.getPendingConfirmedObjectKey();
-            if (trackedKey == null || !trackedKey.equals(confirmedKey)) {
-                return;
-            }
-            if (asset.getStatus() == AssetStatus.ACTIVE && trackedKey.equals(asset.getObjectKey())) {
-                executeRequiresNew(() -> clearPendingConfirmedKey(assetId, trackedKey));
-                return;
-            }
-            String trackedThumbKey = asset.getPendingThumbnailObjectKey();
-            boolean deletedAll = true;
+    private void reconcileRolledBackPromotion(
+            Long assetId, String confirmedKey, String pendingThumbKey, String promotionToken) {
+        boolean deletedAll = true;
+        try {
+            s3Service.deleteFile(confirmedKey);
+        } catch (Exception e) {
+            deletedAll = false;
+            log.warn("[Asset] 롤백된 confirmed GCS 객체 정리 실패 (outbox 이월) - assetId: {}, key: {}, error: {}",
+                    assetId, confirmedKey, e.getMessage());
+            storageCleanupOutboxService.enqueueRequiresNew(confirmedKey, null, LocalDateTime.now());
+        }
+        if (pendingThumbKey != null && !pendingThumbKey.equals(confirmedKey)) {
             try {
-                s3Service.deleteFile(trackedKey);
+                s3Service.deleteFile(pendingThumbKey);
             } catch (Exception e) {
                 deletedAll = false;
-                log.warn("[Asset] 롤백된 confirmed GCS 객체 정리 실패 (outbox 이월) - assetId: {}, key: {}, error: {}",
-                        assetId, trackedKey, e.getMessage());
-                storageCleanupOutboxService.enqueueRequiresNew(trackedKey, null, LocalDateTime.now());
+                log.warn("[Asset] 롤백된 고아 썸네일 GCS 객체 정리 실패 (outbox 이월) - assetId: {}, key: {}, error: {}",
+                        assetId, pendingThumbKey, e.getMessage());
+                storageCleanupOutboxService.enqueueRequiresNew(pendingThumbKey, null, LocalDateTime.now());
             }
-            if (trackedThumbKey != null && !trackedThumbKey.equals(trackedKey)
-                    && !trackedThumbKey.equals(asset.getThumbnailObjectKey())) {
-                try {
-                    s3Service.deleteFile(trackedThumbKey);
-                } catch (Exception e) {
-                    deletedAll = false;
-                    log.warn("[Asset] 롤백된 고아 썸네일 GCS 객체 정리 실패 (outbox 이월) - assetId: {}, key: {}, error: {}",
-                            assetId, trackedThumbKey, e.getMessage());
-                    storageCleanupOutboxService.enqueueRequiresNew(trackedThumbKey, null, LocalDateTime.now());
-                }
-            }
-            if (deletedAll) {
-                executeRequiresNew(() -> clearPendingConfirmedKey(assetId, trackedKey));
-            }
-        });
+        }
+        if (deletedAll) {
+            executeRequiresNew(() -> assetRepository.clearPendingPromotionIfTokenMatches(assetId, promotionToken) > 0);
+        }
     }
 
     private void attemptActiveStagingCleanup(Long assetId, String stagingKey, Long generation) {
@@ -632,15 +646,10 @@ public class AssetsServiceImpl implements AssetsService {
     }
 
     private void reconcilePendingPromotions() {
-        LocalDateTime now = LocalDateTime.now();
         List<Asset> pendingPromotions = assetRepository.findByPendingConfirmedObjectKeyIsNotNull();
         for (Asset asset : pendingPromotions) {
             String pendingKey = asset.getPendingConfirmedObjectKey();
             if (pendingKey == null) {
-                continue;
-            }
-            // DB 기반 선점 lease가 유효한 동안은 다른 인스턴스/요청이 승격 중이므로 건드리지 않는다.
-            if (asset.getPromotionClaimedUntil() != null && asset.getPromotionClaimedUntil().isAfter(now)) {
                 continue;
             }
             if (asset.getStatus() == AssetStatus.ACTIVE && pendingKey.equals(asset.getObjectKey())) {
@@ -652,6 +661,17 @@ public class AssetsServiceImpl implements AssetsService {
                 }
                 continue;
             }
+            LocalDateTime now = LocalDateTime.now();
+            if (asset.getPromotionClaimedUntil() != null && asset.getPromotionClaimedUntil().isAfter(now)) {
+                continue;
+            }
+            String reconcileToken = "reconcile-" + UUID.randomUUID();
+            LocalDateTime reconcileUntil = now.plusMinutes(PROMOTION_CLAIM_MINUTES);
+            Boolean claimed = executeRequiresNew(() -> assetRepository.claimExpiredPromotionForCleanup(
+                    asset.getId(), pendingKey, reconcileToken, now, reconcileUntil) > 0);
+            if (!Boolean.TRUE.equals(claimed)) {
+                continue;
+            }
             try {
                 s3Service.deleteFile(pendingKey);
                 String pendingThumb = asset.getPendingThumbnailObjectKey();
@@ -659,7 +679,8 @@ public class AssetsServiceImpl implements AssetsService {
                         && !pendingThumb.equals(asset.getThumbnailObjectKey())) {
                     s3Service.deleteFile(pendingThumb);
                 }
-                executeRequiresNew(() -> clearPendingConfirmedKey(asset.getId(), pendingKey));
+                executeRequiresNew(() -> assetRepository.clearPendingPromotionIfTokenMatches(
+                        asset.getId(), reconcileToken) > 0);
             } catch (Exception e) {
                 log.warn("[Asset] 고아 confirmed 객체 정리 실패 - assetId: {}, key: {}, error: {}",
                         asset.getId(), pendingKey, e.getMessage());

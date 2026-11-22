@@ -2,6 +2,7 @@ package com.proovy.domain.asset.service;
 
 import static com.proovy.support.db.ProductRows.ALICE;
 import static com.proovy.support.db.ProductRows.ALICE_NOTE;
+import static com.proovy.support.db.ProductRows.BOB;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
@@ -106,6 +107,7 @@ class AssetsConfirmPostgresTest {
     @Autowired StorageCleanupOutboxRepository outboxRepository;
     @Autowired StorageService storageService;
     @Autowired NoteService noteService;
+    @Autowired com.proovy.domain.run.snapshot.JdbcRunSnapshotSources snapshotSources;
     @Autowired MockMvc mockMvc;
     @Autowired PlatformTransactionManager transactionManager;
     @Autowired org.springframework.jdbc.core.JdbcTemplate jdbcTemplate;
@@ -333,8 +335,7 @@ class AssetsConfirmPostgresTest {
     void rollbackAfterConfirmedCopyDeletesUnreferencedConfirmedObjectAndClearsIntent() throws Exception {
         byte[] png = encodeTestPng(24, 24, Color.GREEN);
         String stagingKey = "users/1001/notes/2001/assets/uuid-rb_ok.png";
-        String expectedConfirmed = AssetsServiceImpl.buildConfirmedS3Key(stagingKey, HashUtils.sha256(png));
-        String expectedThumb = com.proovy.global.infra.thumbnail.ThumbnailService.generateThumbnailS3Key(expectedConfirmed);
+        String shaPrefix = "users/1001/notes/2001/confirmed/uuid-rb-" + HashUtils.sha256(png).substring(0, 16) + "-";
 
         Asset pending = assetRepository.saveAndFlush(Asset.builder()
                 .userId(ALICE)
@@ -355,10 +356,12 @@ class AssetsConfirmPostgresTest {
             status.setRollbackOnly();
         });
 
-        verify(gcsService).uploadFile(eq(expectedConfirmed), any(), eq((long) png.length), eq("image/png"));
-        verify(gcsService).uploadFile(eq(expectedThumb), any(), anyLong(), eq("image/jpeg"));
-        verify(gcsService).deleteFile(expectedConfirmed);
-        verify(gcsService).deleteFile(expectedThumb);
+        verify(gcsService).uploadFile(org.mockito.ArgumentMatchers.argThat(k -> k.startsWith(shaPrefix)),
+                any(), eq((long) png.length), eq("image/png"));
+        verify(gcsService).uploadFile(org.mockito.ArgumentMatchers.argThat(k -> k.contains("/thumbnails/uuid-rb-")),
+                any(), anyLong(), eq("image/jpeg"));
+        verify(gcsService).deleteFile(org.mockito.ArgumentMatchers.argThat(k -> k.startsWith(shaPrefix)));
+        verify(gcsService).deleteFile(org.mockito.ArgumentMatchers.argThat(k -> k.contains("/thumbnails/uuid-rb-")));
 
         Asset afterRollback = assetRepository.findById(pending.getId()).orElseThrow();
         assertThat(afterRollback.getStatus()).isEqualTo(AssetStatus.PENDING);
@@ -373,8 +376,8 @@ class AssetsConfirmPostgresTest {
         byte[] png1 = encodeTestPng(30, 20, Color.WHITE);
         byte[] png2 = encodeTestPng(30, 20, Color.BLACK);
         String stagingKey = "users/1001/notes/2001/assets/uuid-race_ok.png";
-        String confirmed1 = AssetsServiceImpl.buildConfirmedS3Key(stagingKey, HashUtils.sha256(png1));
-        String confirmed2 = AssetsServiceImpl.buildConfirmedS3Key(stagingKey, HashUtils.sha256(png2));
+        String sha1Prefix = "users/1001/notes/2001/confirmed/uuid-race-" + HashUtils.sha256(png1).substring(0, 16) + "-";
+        String sha2Prefix = "users/1001/notes/2001/confirmed/uuid-race-" + HashUtils.sha256(png2).substring(0, 16) + "-";
 
         Asset pending = assetRepository.saveAndFlush(Asset.builder()
                 .userId(ALICE)
@@ -401,15 +404,17 @@ class AssetsConfirmPostgresTest {
                     .isInstanceOf(BusinessException.class)
                     .extracting(e -> ((BusinessException) e).getErrorCode())
                     .isEqualTo(ErrorCode.ASSET4091);
-            return "https://example.test/" + confirmed1;
-        }).when(gcsService).uploadFile(eq(confirmed1), any(), eq((long) png1.length), eq("image/png"));
+            return "https://example.test/confirmed1";
+        }).when(gcsService).uploadFile(org.mockito.ArgumentMatchers.argThat(k -> k.startsWith(sha1Prefix)),
+                any(), eq((long) png1.length), eq("image/png"));
 
         assetsService.confirmUpload(ALICE, pending.getId());
 
-        verify(gcsService, never()).uploadFile(eq(confirmed2), any(), anyLong(), anyString());
+        verify(gcsService, never()).uploadFile(org.mockito.ArgumentMatchers.argThat(k -> k.startsWith(sha2Prefix)),
+                any(), anyLong(), anyString());
         Asset finalized = assetRepository.findById(pending.getId()).orElseThrow();
         assertThat(finalized.getStatus()).isEqualTo(AssetStatus.ACTIVE);
-        assertThat(finalized.getObjectKey()).isEqualTo(confirmed1);
+        assertThat(finalized.getObjectKey()).startsWith(sha1Prefix);
         assertThat(finalized.getPendingConfirmedObjectKey()).isNull();
     }
 
@@ -473,13 +478,21 @@ class AssetsConfirmPostgresTest {
                 .andExpect(jsonPath("$.result.pdf.maxFileSizeBytes").value(AssetContentValidator.PDF_MAX_BYTES))
                 .andExpect(jsonPath("$.result.pdf.maxPages").value(AssetContentValidator.PDF_MAX_PAGES))
                 .andExpect(jsonPath("$.result.image.maxFileSizeBytes").value(AssetContentValidator.IMAGE_MAX_BYTES))
-                .andExpect(jsonPath("$.result.turnAttachment.maxAttachmentsPerTurn").value(10))
+                .andExpect(jsonPath("$.result.turnAttachment.maxAttachmentsPerTurn").value(3))
+                .andExpect(jsonPath("$.result.turnAttachment.maxTotalSizeBytes").value(30L * 1024 * 1024))
+                .andExpect(jsonPath("$.result.turnAttachment.maxPdfPages").value(50))
                 .andExpect(jsonPath("$.result.noteStorageLimitBytes").value(AssetsServiceImpl.NOTE_STORAGE_LIMIT));
+
+        // 30MB 초과 요청도 DTO @Max가 아니라 서비스 형식별 단일 한도(ASSET4002)로 일관 거절된다
+        assertThatThrownBy(() -> assetsService.generateUploadUrl(ALICE, new UploadUrlRequest(
+                ALICE_NOTE, "huge.pdf", "application/pdf", 35L * 1024 * 1024, AssetPurpose.NOTE_ASSET)))
+                .isInstanceOf(BusinessException.class)
+                .extracting(e -> ((BusinessException) e).getErrorCode())
+                .isEqualTo(ErrorCode.ASSET4002);
     }
 
     @Test
-    void turnAttachmentsBypassNoteStorageLimitAndAreExcludedFromStorageAndNoteLists() throws Exception {
-        // ALICE_NOTE(2001)에 기존 NOTE_ASSET 외 512MB에 가까운 NOTE_ASSET이 있어도 TURN_ATTACHMENT(PDF+이미지 다중)는 허용·미노출
+    void turnAttachmentsBypassNoteStorageLimitAndAreExcludedFromStorageSearchAndCorpus() throws Exception {
         Asset bigNoteAsset = assetRepository.saveAndFlush(Asset.builder()
                 .userId(ALICE)
                 .noteId(ALICE_NOTE)
@@ -502,20 +515,28 @@ class AssetsConfirmPostgresTest {
                     .extracting(e -> ((BusinessException) e).getErrorCode())
                     .isEqualTo(ErrorCode.STORAGE4005);
 
-            // TURN_ATTACHMENT 다중 첨부(PDF + 이미지)는 512MB 한도와 무관하게 발급·확정 성공
-            var turnPdfResp = assetsService.generateUploadUrl(ALICE, new UploadUrlRequest(
-                    ALICE_NOTE, "turn-sheet.pdf", "application/pdf", 5_000_000L, AssetPurpose.TURN_ATTACHMENT));
-            var turnImgResp = assetsService.generateUploadUrl(ALICE, new UploadUrlRequest(
-                    ALICE_NOTE, "turn-photo.png", "image/png", 1024L, AssetPurpose.TURN_ATTACHMENT));
-
+            // TURN_ATTACHMENT 다중 첨부(PDF + 이미지) 모두 발급·확정 성공
+            byte[] pdfBytes = createSimplePdf(2);
             byte[] png = encodeTestPng(16, 16, Color.RED);
+            var turnPdfResp = assetsService.generateUploadUrl(ALICE, new UploadUrlRequest(
+                    ALICE_NOTE, "turn-sheet-secret.pdf", "application/pdf", (long) pdfBytes.length, AssetPurpose.TURN_ATTACHMENT));
+            var turnImgResp = assetsService.generateUploadUrl(ALICE, new UploadUrlRequest(
+                    ALICE_NOTE, "turn-photo-secret.png", "image/png", (long) png.length, AssetPurpose.TURN_ATTACHMENT));
+
+            Asset turnPdf = assetRepository.findById(turnPdfResp.getAssetId()).orElseThrow();
+            when(gcsService.readFileBytesBoundedPinned(eq(turnPdf.getObjectKey()), anyLong(), eq(ErrorCode.ASSET4002)))
+                    .thenReturn(new GcsService.PinnedBlobBytes(pdfBytes, 200L));
+            var confirmedPdf = assetsService.confirmUpload(ALICE, turnPdf.getId());
+            assertThat(confirmedPdf.getPurpose()).isEqualTo("TURN_ATTACHMENT");
+            assertThat(confirmedPdf.getTotalPages()).isEqualTo(2);
+
             Asset turnImg = assetRepository.findById(turnImgResp.getAssetId()).orElseThrow();
             when(gcsService.readFileBytesBoundedPinned(eq(turnImg.getObjectKey()), anyLong(), eq(ErrorCode.ASSET4002)))
                     .thenReturn(new GcsService.PinnedBlobBytes(png, 201L));
             var confirmedImg = assetsService.confirmUpload(ALICE, turnImg.getId());
             assertThat(confirmedImg.getPurpose()).isEqualTo("TURN_ATTACHMENT");
 
-            // 보관함·노트 자산 목록·사용량에 TURN_ATTACHMENT가 노출되거나 합산되지 않는다
+            // 보관함 목록·검색·노트 상세·corpus 버전에 TURN_ATTACHMENT가 노출되거나 포함되지 않는다
             var storageUsage = storageService.getStorageUsage(ALICE, null);
             var note2001Storage = storageUsage.notes().stream()
                     .filter(n -> n.noteId().equals(ALICE_NOTE))
@@ -523,23 +544,188 @@ class AssetsConfirmPostgresTest {
                     .orElseThrow();
             assertThat(note2001Storage.assets())
                     .extracting("fileName")
-                    .doesNotContain("turn-sheet.pdf", "turn-photo.png");
+                    .doesNotContain("turn-sheet-secret.pdf", "turn-photo-secret.png");
+
+            var searchByTurnName = storageService.getStorageUsage(ALICE, "turn-sheet-secret");
+            assertThat(searchByTurnName.notes()).isEmpty();
 
             var noteAssetList = noteService.getAssetList(ALICE, ALICE_NOTE, null);
             assertThat(noteAssetList.getAssets())
                     .extracting("fileName")
-                    .doesNotContain("turn-sheet.pdf", "turn-photo.png");
+                    .doesNotContain("turn-sheet-secret.pdf", "turn-photo-secret.png");
 
             var noteDetail = noteService.getNoteDetail(ALICE, ALICE_NOTE, 0, 10);
             assertThat(noteDetail.getAssets())
                     .extracting("fileName")
-                    .doesNotContain("turn-sheet.pdf", "turn-photo.png");
+                    .doesNotContain("turn-sheet-secret.pdf", "turn-photo-secret.png");
 
-            // 정리
-            assetsService.deleteAsset(ALICE, turnPdfResp.getAssetId());
-            assetsService.deleteAsset(ALICE, turnImgResp.getAssetId());
+            assertThat(snapshotSources.activeAssets(ALICE_NOTE))
+                    .extracting("assetId")
+                    .doesNotContain(turnPdf.getId(), turnImg.getId());
+
+            // 타 사용자(BOB)는 ALICE의 TURN_ATTACHMENT에 접근/삭제 불가
+            assertThatThrownBy(() -> assetsService.getAssetDetail(BOB, turnPdf.getId()))
+                    .isInstanceOf(BusinessException.class)
+                    .extracting(e -> ((BusinessException) e).getErrorCode())
+                    .isEqualTo(ErrorCode.ASSET4031);
+
+            assetsService.deleteAsset(ALICE, turnPdf.getId());
+            assetsService.deleteAsset(ALICE, turnImg.getId());
         } finally {
             assetRepository.deleteById(bigNoteAsset.getId());
+        }
+    }
+
+    @Test
+    void unconfirmedPendingDeleteEnqueuesStagingKeyUntilUploadWindowExpiry() {
+        String stagingKey = "users/1001/notes/2001/assets/uuid-pending-del.png";
+        Asset pending = assetRepository.saveAndFlush(Asset.builder()
+                .userId(ALICE)
+                .noteId(ALICE_NOTE)
+                .fileName("pending-del.png")
+                .fileSize(128L)
+                .mimeType("image/png")
+                .objectKey(stagingKey)
+                .source(Asset.AssetSource.upload)
+                .status(AssetStatus.PENDING)
+                .uploadExpiresAt(LocalDateTime.now().plusMinutes(10))
+                .build());
+
+        assetsService.deleteAsset(ALICE, pending.getId());
+
+        // objectKey == stagingKey이고 stagingObjectKey가 null이어도 만료 전까지는 outbox에 대기하고 즉시 삭제하지 않는다
+        verify(gcsService, never()).deleteFile(stagingKey);
+        assertThat(outboxRepository.findAll())
+                .extracting("objectKey")
+                .contains(stagingKey);
+
+        jdbcTemplate.update(
+                "UPDATE storage_cleanup_outbox SET not_before = ? WHERE object_key = ?",
+                java.sql.Timestamp.valueOf(LocalDateTime.now().minusMinutes(1)),
+                stagingKey);
+        assetsService.cleanupFailedUploadAssets();
+
+        verify(gcsService).deleteFile(stagingKey);
+        assertThat(outboxRepository.findAll())
+                .extracting("objectKey")
+                .doesNotContain(stagingKey);
+    }
+
+    @Test
+    void rollbackCleanupOutboxRetryDoesNotDeleteSubsequentSuccessfulConfirmation() throws Exception {
+        byte[] png = encodeTestPng(20, 20, Color.CYAN);
+        String stagingKey = "users/1001/notes/2001/assets/uuid-rb-retry.png";
+        Asset pending = assetRepository.saveAndFlush(Asset.builder()
+                .userId(ALICE)
+                .noteId(ALICE_NOTE)
+                .fileName("rb-retry.png")
+                .fileSize((long) png.length)
+                .mimeType("image/png")
+                .objectKey(stagingKey)
+                .source(Asset.AssetSource.upload)
+                .status(AssetStatus.PENDING)
+                .build());
+
+        when(gcsService.readFileBytesBoundedPinned(eq(stagingKey), anyLong(), eq(ErrorCode.ASSET4002)))
+                .thenReturn(new GcsService.PinnedBlobBytes(png, 401L));
+
+        // 1차 시도: 롤백 + 즉시 삭제 실패 -> outbox에 1차 시도 고유 키가 남는다
+        doThrow(new BusinessException(ErrorCode.COMMON500))
+                .doNothing()
+                .when(gcsService).deleteFile(anyString());
+
+        new TransactionTemplate(transactionManager).executeWithoutResult(status -> {
+            assetsService.confirmUpload(ALICE, pending.getId());
+            status.setRollbackOnly();
+        });
+
+        assertThat(outboxRepository.findAll()).isNotEmpty();
+
+        // 2차 시도: 동일 바이트로 확정 성공 -> 다른 시도 suffix를 가진 고유 키로 ACTIVE
+        var confirmed = assetsService.confirmUpload(ALICE, pending.getId());
+        Asset active = assetRepository.findById(confirmed.getAssetId()).orElseThrow();
+        assertThat(active.getStatus()).isEqualTo(AssetStatus.ACTIVE);
+        String secondConfirmedKey = active.getObjectKey();
+
+        // 1차 시도 outbox 재시도 실행: 1차 시도 키만 삭제되고 2차 시도 ACTIVE 키는 절대 삭제되지 않는다
+        jdbcTemplate.update("UPDATE storage_cleanup_outbox SET not_before = ?",
+                java.sql.Timestamp.valueOf(LocalDateTime.now().minusMinutes(1)));
+        assetsService.cleanupFailedUploadAssets();
+
+        verify(gcsService, never()).deleteFile(secondConfirmedKey);
+        assertThat(assetRepository.findById(active.getId())).isPresent();
+        assetsService.deleteAsset(ALICE, active.getId());
+    }
+
+    @Test
+    void concurrentGenerateUploadUrlSerializesNote512MiBCapacityReservation() throws Exception {
+        Asset baseBigAsset = assetRepository.saveAndFlush(Asset.builder()
+                .userId(ALICE)
+                .noteId(ALICE_NOTE)
+                .fileName("base-495m.pdf")
+                .fileSize(495L * 1024 * 1024)
+                .mimeType("application/pdf")
+                .objectKey("users/1001/notes/2001/confirmed/base-495m.pdf")
+                .source(Asset.AssetSource.upload)
+                .status(AssetStatus.ACTIVE)
+                .purpose(AssetPurpose.NOTE_ASSET)
+                .build());
+
+        long size15MiB = 15L * 1024 * 1024;
+        when(gcsService.generatePresignedUploadUrl(anyString(), anyString(), any(Integer.class)))
+                .thenReturn("https://example.test/upload");
+
+        var executor = java.util.concurrent.Executors.newFixedThreadPool(2);
+        var ready = new java.util.concurrent.CountDownLatch(2);
+        var start = new java.util.concurrent.CountDownLatch(1);
+        java.util.List<java.util.concurrent.Future<Boolean>> futures = new java.util.ArrayList<>();
+
+        try {
+            for (int i = 0; i < 2; i++) {
+                final int idx = i;
+                futures.add(executor.submit(() -> {
+                    ready.countDown();
+                    start.await();
+                    try {
+                        assetsService.generateUploadUrl(ALICE, new UploadUrlRequest(
+                                ALICE_NOTE, "pdf-" + idx + ".pdf", "application/pdf", size15MiB, AssetPurpose.NOTE_ASSET));
+                        return true;
+                    } catch (BusinessException e) {
+                        if (e.getErrorCode() == ErrorCode.STORAGE4005) {
+                            return false;
+                        }
+                        throw e;
+                    }
+                }));
+            }
+            ready.await();
+            start.countDown();
+
+            int successes = 0;
+            for (var f : futures) {
+                if (Boolean.TRUE.equals(f.get())) {
+                    successes++;
+                }
+            }
+
+            assertThat(successes).isEqualTo(1);
+            Long totalNoteBytes = assetRepository.sumFileSizeByNoteIdAndStatus(ALICE_NOTE, AssetStatus.PENDING)
+                    + assetRepository.sumFileSizeByNoteIdAndStatus(ALICE_NOTE, AssetStatus.ACTIVE);
+            assertThat(totalNoteBytes).isLessThanOrEqualTo(AssetsServiceImpl.NOTE_STORAGE_LIMIT);
+        } finally {
+            executor.shutdown();
+            assetRepository.deleteById(baseBigAsset.getId());
+        }
+    }
+
+    private static byte[] createSimplePdf(int pages) throws Exception {
+        try (var doc = new org.apache.pdfbox.pdmodel.PDDocument()) {
+            for (int i = 0; i < pages; i++) {
+                doc.addPage(new org.apache.pdfbox.pdmodel.PDPage());
+            }
+            var out = new ByteArrayOutputStream();
+            doc.save(out);
+            return out.toByteArray();
         }
     }
 

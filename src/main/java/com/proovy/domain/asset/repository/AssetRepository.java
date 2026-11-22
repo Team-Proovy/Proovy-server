@@ -118,4 +118,56 @@ public interface AssetRepository extends JpaRepository<Asset, Long> {
      * 특정 사용자의 모든 자산 삭제 (회원 탈퇴용)
      */
     void deleteAllByUserId(Long userId);
+
+    /**
+     * 승격 시도 원자적 선점 (PENDING 상태이고 활성 lease가 만료되었거나 없는 경우에만 선점 성공).
+     */
+    @Modifying(clearAutomatically = true, flushAutomatically = true)
+    @Query("UPDATE Asset a " +
+           "SET a.pendingConfirmedObjectKey = :confirmedKey, " +
+           "    a.pendingThumbnailObjectKey = :pendingThumbKey, " +
+           "    a.stagingObjectKey = :stagingKey, " +
+           "    a.stagingGeneration = :stagingGen, " +
+           "    a.promotionToken = :token, " +
+           "    a.promotionClaimedUntil = :claimedUntil " +
+           "WHERE a.id = :assetId " +
+           "  AND a.status = com.proovy.domain.asset.entity.AssetStatus.PENDING " +
+           "  AND (a.promotionClaimedUntil IS NULL OR a.promotionClaimedUntil < :now)")
+    int claimPromotionIntentIfAvailable(@Param("assetId") Long assetId,
+                                        @Param("confirmedKey") String confirmedKey,
+                                        @Param("pendingThumbKey") String pendingThumbKey,
+                                        @Param("stagingKey") String stagingKey,
+                                        @Param("stagingGen") Long stagingGen,
+                                        @Param("token") String token,
+                                        @Param("now") LocalDateTime now,
+                                        @Param("claimedUntil") LocalDateTime claimedUntil);
+
+    /**
+     * Reconciler가 만료된 미완료 승격 행을 원자적으로 선점한다.
+     */
+    @Modifying(clearAutomatically = true, flushAutomatically = true)
+    @Query("UPDATE Asset a " +
+           "SET a.promotionToken = :reconcileToken, " +
+           "    a.promotionClaimedUntil = :reconcileUntil " +
+           "WHERE a.id = :assetId " +
+           "  AND a.status = com.proovy.domain.asset.entity.AssetStatus.PENDING " +
+           "  AND a.pendingConfirmedObjectKey = :pendingKey " +
+           "  AND (a.promotionClaimedUntil IS NULL OR a.promotionClaimedUntil < :now)")
+    int claimExpiredPromotionForCleanup(@Param("assetId") Long assetId,
+                                        @Param("pendingKey") String pendingKey,
+                                        @Param("reconcileToken") String reconcileToken,
+                                        @Param("now") LocalDateTime now,
+                                        @Param("reconcileUntil") LocalDateTime reconcileUntil);
+
+    /**
+     * 선점 토큰을 가진 호출자(승격 또는 reconciler)만 pending intent를 비운다.
+     */
+    @Modifying(clearAutomatically = true, flushAutomatically = true)
+    @Query("UPDATE Asset a " +
+           "SET a.pendingConfirmedObjectKey = NULL, " +
+           "    a.pendingThumbnailObjectKey = NULL, " +
+           "    a.promotionToken = NULL, " +
+           "    a.promotionClaimedUntil = NULL " +
+           "WHERE a.id = :assetId AND a.promotionToken = :token")
+    int clearPendingPromotionIfTokenMatches(@Param("assetId") Long assetId, @Param("token") String token);
 }

@@ -4,7 +4,7 @@ import com.proovy.domain.asset.constant.AllowedMimeType;
 import com.proovy.domain.asset.entity.AssetPurpose;
 import com.proovy.domain.asset.service.AssetContentValidator;
 import com.proovy.domain.asset.service.AssetsServiceImpl;
-import com.proovy.domain.run.contract.BrowserRunContract;
+import com.proovy.domain.run.snapshot.RunSnapshotProperties;
 import io.swagger.v3.oas.annotations.media.Schema;
 import lombok.Builder;
 import lombok.Getter;
@@ -14,7 +14,7 @@ import java.util.List;
 
 /**
  * GET /api/assets/upload-policy 공개 업로드 정책 응답.
- * 모든 수치는 서버 실제 검증 상수와 동일한 단일 소스에서 파생한다.
+ * 모든 수치는 서버 실제 검증 상수 및 {@link RunSnapshotProperties.TurnAttachmentPolicy}와 동일한 단일 소스에서 파생한다.
  */
 @Getter
 @Builder
@@ -22,6 +22,10 @@ import java.util.List;
 public class UploadPolicyResponse {
 
     private static final long BYTES_PER_MB = 1024L * 1024L;
+
+    public static final int DEFAULT_TURN_MAX_COUNT = 3;
+    public static final long DEFAULT_TURN_MAX_TOTAL_BYTES = 30L * BYTES_PER_MB;
+    public static final int DEFAULT_TURN_MAX_PDF_PAGES = 50;
 
     @Schema(description = "허용 MIME 타입 목록", example = "[\"application/pdf\", \"image/png\", \"image/jpeg\", \"image/webp\"]")
     private List<String> allowedMimeTypes;
@@ -62,9 +66,23 @@ public class UploadPolicyResponse {
     @Builder
     public static class TurnAttachmentPolicy {
         private int maxAttachmentsPerTurn;
+        private long maxTotalSizeBytes;
+        private int maxPdfPages;
     }
 
     public static UploadPolicyResponse current() {
+        return build(DEFAULT_TURN_MAX_COUNT, DEFAULT_TURN_MAX_TOTAL_BYTES, DEFAULT_TURN_MAX_PDF_PAGES);
+    }
+
+    public static UploadPolicyResponse from(RunSnapshotProperties properties) {
+        if (properties == null || properties.turnAttachments() == null) {
+            return current();
+        }
+        RunSnapshotProperties.TurnAttachmentPolicy ta = properties.turnAttachments();
+        return build(ta.maxCount(), ta.maxTotalSize().toBytes(), ta.maxPdfPages());
+    }
+
+    private static UploadPolicyResponse build(int maxAttachmentsPerTurn, long maxTurnTotalBytes, int maxTurnPdfPages) {
         return UploadPolicyResponse.builder()
                 .allowedMimeTypes(Arrays.stream(AllowedMimeType.values())
                         .map(AllowedMimeType::getMimeType)
@@ -84,7 +102,9 @@ public class UploadPolicyResponse {
                         .maxPixels(AssetContentValidator.IMAGE_MAX_PIXELS)
                         .build())
                 .turnAttachment(TurnAttachmentPolicy.builder()
-                        .maxAttachmentsPerTurn(BrowserRunContract.TURN_ATTACHMENT_IDS_WIRE_MAX)
+                        .maxAttachmentsPerTurn(maxAttachmentsPerTurn)
+                        .maxTotalSizeBytes(maxTurnTotalBytes)
+                        .maxPdfPages(maxTurnPdfPages)
                         .build())
                 .noteStorageLimitBytes(AssetsServiceImpl.NOTE_STORAGE_LIMIT)
                 .build();
