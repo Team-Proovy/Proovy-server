@@ -267,17 +267,8 @@ public class RunSnapshotFactory {
     }
 
     private static NoteAssetIndexStatus mapIndexStatus(String ocrStatus) {
-        if (ocrStatus == null) {
-            return NoteAssetIndexStatus.NOT_INDEXED;
-        }
-        return switch (ocrStatus.trim().toUpperCase()) {
-            case "READY" -> NoteAssetIndexStatus.READY;
-            case "READY_WITH_LIMITATIONS" -> NoteAssetIndexStatus.READY_WITH_LIMITATIONS;
-            case "COMPLETED" -> NoteAssetIndexStatus.READY;
-            case "PROCESSING", "INDEXING" -> NoteAssetIndexStatus.INDEXING;
-            case "FAILED" -> NoteAssetIndexStatus.FAILED;
-            default -> NoteAssetIndexStatus.NOT_INDEXED;
-        };
+        // 2.25 문제 번호 색인 상태 소스가 연결되기 전까지 썸네일/OCR 상태를 READY로 승격하지 않는다.
+        return NoteAssetIndexStatus.NOT_INDEXED;
     }
 
     private void requireCurrentAttachments(List<UUID> requested, List<CurrentAttachment> resolved) {

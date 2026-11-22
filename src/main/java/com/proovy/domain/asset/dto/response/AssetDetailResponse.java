@@ -26,6 +26,10 @@ public class AssetDetailResponse {
     @Schema(description = "업로드 용도 (NOTE_ASSET, TURN_ATTACHMENT)", example = "NOTE_ASSET")
     private String purpose;
 
+    @Schema(description = "턴 첨부 불투명 UUID 식별자 (purpose가 TURN_ATTACHMENT이고 ACTIVE일 때만 포함)",
+            example = "550e8400-e29b-41d4-a716-446655440000")
+    private String attachmentId;
+
     @Schema(description = "파일 출처 (upload: 업로드)", example = "upload")
     private String source;
 
@@ -88,10 +92,15 @@ public class AssetDetailResponse {
     }
 
     public static AssetDetailResponse from(Asset asset, String thumbnailUrl) {
+        return from(asset, thumbnailUrl, null);
+    }
+
+    public static AssetDetailResponse from(Asset asset, String thumbnailUrl, String attachmentId) {
         AssetDetailResponseBuilder builder = AssetDetailResponse.builder()
                 .assetId(asset.getId())
                 .noteId(asset.getNoteId())
                 .purpose((asset.getPurpose() != null ? asset.getPurpose() : AssetPurpose.NOTE_ASSET).name())
+                .attachmentId(attachmentId)
                 .source(asset.getSource().name())
                 .fileName(asset.getFileName())
                 .fileSize(asset.getFileSize())

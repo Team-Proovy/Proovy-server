@@ -158,6 +158,83 @@ class StorageBackedRunAssetAccessProviderTest {
     }
 
     @Test
+    void expiredDeadlineSkipsSigningBeforeAtAndAfterDeadlineAndMidLoop() {
+        UUID runId = UUID.randomUUID();
+        String sha = "e".repeat(64);
+        ObjectNode snapshot = MAPPER.createObjectNode();
+        snapshot.putObject("viewer_context")
+                .put("asset_id", "301")
+                .put("sha256", sha)
+                .put("byte_size", 1024L);
+        AiRun runAt = mockRun(runId, UUID.randomUUID(), 10L, 20L, snapshot, NOW);
+        AiRun runPast = mockRun(runId, UUID.randomUUID(), 10L, 20L, snapshot, NOW.minusSeconds(1));
+
+        assertThat(provider.accessFor(runAt, null)).isEqualTo(RunAssetAccess.NONE);
+        assertThat(provider.accessFor(runPast, null)).isEqualTo(RunAssetAccess.NONE);
+        verifyNoInteractions(jdbc, gcsService);
+
+        // deadline 직전(1초 남음)에는 1분 TTL로 서명한다
+        AiRun runBefore = mockRun(runId, UUID.randomUUID(), 10L, 20L, snapshot, NOW.plusSeconds(1));
+        when(jdbc.query(anyString(), any(RowMapper.class), eq(runId), eq(20L), eq(301L), eq(10L), eq(10L)))
+                .thenAnswer(inv -> mapViewerAssetRow(
+                        inv.getArgument(1), "users/10/notes/20/assets/viewer.pdf", sha, 1024L));
+        when(gcsService.generatePresignedReadUrl("users/10/notes/20/assets/viewer.pdf", 1))
+                .thenReturn("https://mac.ts.net/bucket/users/10/notes/20/assets/viewer.pdf?sig=lastsec");
+        assertThat(provider.accessFor(runBefore, null).viewerReadUrl())
+                .isEqualTo("https://mac.ts.net/bucket/users/10/notes/20/assets/viewer.pdf?sig=lastsec");
+
+        // 다중 PDF 서명 루프 도중 deadline을 지나면 남은 PDF는 서명하지 않고 중단한다
+        java.util.concurrent.atomic.AtomicInteger ticks = new java.util.concurrent.atomic.AtomicInteger();
+        Clock advancingClock = new Clock() {
+            @Override
+            public java.time.ZoneId getZone() {
+                return ZoneOffset.UTC;
+            }
+
+            @Override
+            public Clock withZone(java.time.ZoneId zone) {
+                return this;
+            }
+
+            @Override
+            public Instant instant() {
+                return ticks.getAndIncrement() < 2 ? NOW : NOW.plusSeconds(2);
+            }
+        };
+        StorageBackedRunAssetAccessProvider advancingProvider =
+                new StorageBackedRunAssetAccessProvider(jdbc, gcsService, 15, advancingClock);
+        ObjectNode multiPdfSnapshot = MAPPER.createObjectNode();
+        var pdfs = multiPdfSnapshot.putArray("active_note_pdfs");
+        pdfs.addObject().put("asset_id", "401").put("file_name", "a.pdf").put("sha256", sha)
+                .put("page_count", 5).put("index_status", "NOT_INDEXED");
+        pdfs.addObject().put("asset_id", "402").put("file_name", "b.pdf").put("sha256", sha)
+                .put("page_count", 5).put("index_status", "NOT_INDEXED");
+        AiRun multiRun = mockRun(runId, UUID.randomUUID(), 10L, 20L, multiPdfSnapshot, NOW.plusSeconds(1));
+        when(jdbc.query(anyString(), any(RowMapper.class), eq(20L), eq(10L), eq(10L), eq(401L), eq(402L)))
+                .thenAnswer(inv -> {
+                    @SuppressWarnings("unchecked")
+                    RowMapper<Object> mapper = inv.getArgument(1);
+                    java.sql.ResultSet rs1 = mock(java.sql.ResultSet.class);
+                    when(rs1.getLong("id")).thenReturn(401L);
+                    when(rs1.getString("object_key")).thenReturn("users/10/notes/20/assets/a.pdf");
+                    when(rs1.getString("sha256")).thenReturn(sha);
+                    when(rs1.getObject("page_count")).thenReturn(5);
+                    java.sql.ResultSet rs2 = mock(java.sql.ResultSet.class);
+                    when(rs2.getLong("id")).thenReturn(402L);
+                    when(rs2.getString("object_key")).thenReturn("users/10/notes/20/assets/b.pdf");
+                    when(rs2.getString("sha256")).thenReturn(sha);
+                    when(rs2.getObject("page_count")).thenReturn(5);
+                    return List.of(mapper.mapRow(rs1, 0), mapper.mapRow(rs2, 0));
+                });
+        when(gcsService.generatePresignedReadUrl("users/10/notes/20/assets/a.pdf", 1))
+                .thenReturn("https://mac.ts.net/bucket/users/10/notes/20/assets/a.pdf?sig=1");
+
+        RunAssetAccess partial = advancingProvider.accessFor(multiRun, null);
+        assertThat(partial.activeNotePdfReadUrls()).containsOnlyKeys("401");
+        verify(gcsService).generatePresignedReadUrl("users/10/notes/20/assets/a.pdf", 1);
+    }
+
+    @Test
     void unapprovedOrMalformedAssetsDoNotReceiveReadUrls() {
         UUID runId = UUID.randomUUID();
         ObjectNode snapshot = MAPPER.createObjectNode();

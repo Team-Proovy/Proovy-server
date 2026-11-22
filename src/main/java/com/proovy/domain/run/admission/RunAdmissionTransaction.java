@@ -2,6 +2,7 @@ package com.proovy.domain.run.admission;
 
 import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.proovy.domain.asset.service.TurnAttachmentStagingService;
 import com.proovy.domain.conversation.entity.ChatMessage;
 import com.proovy.domain.conversation.repository.ChatMessageRepository;
 import com.proovy.domain.credit.service.CreditBalanceService;
@@ -99,6 +100,7 @@ public class RunAdmissionTransaction {
     private final RunAdmissionProperties properties;
     private final JdbcTemplate jdbc;
     private final EntityManager entityManager;
+    private final TurnAttachmentStagingService turnAttachmentStagingService;
 
     public RunAdmissionTransaction(RunRequestBindingRepository bindingRepository,
                                    AiRunRepository aiRunRepository,
@@ -110,7 +112,8 @@ public class RunAdmissionTransaction {
                                    RunEventStore eventStore,
                                    RunAdmissionProperties properties,
                                    JdbcTemplate jdbc,
-                                   EntityManager entityManager) {
+                                   EntityManager entityManager,
+                                   TurnAttachmentStagingService turnAttachmentStagingService) {
         this.bindingRepository = bindingRepository;
         this.aiRunRepository = aiRunRepository;
         this.dependencyRepository = dependencyRepository;
@@ -122,6 +125,7 @@ public class RunAdmissionTransaction {
         this.properties = properties;
         this.jdbc = jdbc;
         this.entityManager = entityManager;
+        this.turnAttachmentStagingService = turnAttachmentStagingService;
     }
 
     /**
@@ -177,6 +181,10 @@ public class RunAdmissionTransaction {
         chatMessageRepository.save(ChatMessage.assistantPlaceholder(assistantMessageId, note,
                 now.plus(1, ChronoUnit.MICROS)));
         AiRun run = aiRunRepository.saveAndFlush(snapshot.toPendingRun(userMessageId, assistantMessageId, now));
+        if (request.turnAttachmentIds() != null && !request.turnAttachmentIds().isEmpty()) {
+            List<UUID> attachmentIds = request.turnAttachmentIds().stream().map(UUID::fromString).toList();
+            turnAttachmentStagingService.bindToRun(runId, userMessageId, userId, noteId, attachmentIds, now);
+        }
 
         List<RunAssetDependency> dependencies = snapshot.assetDependencies(now);
         dependencyRepository.saveAllAndFlush(dependencies);

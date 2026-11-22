@@ -200,14 +200,17 @@ final class RunExecution implements Runnable {
                 return recovered;
             }
         }
-        InternalRunRequest request = null;
         while (true) {
             if (stopped()) {
                 return Result.STOPPED;
             }
+            if (deadline != null && !deps.clock().instant().isBefore(deadline)) {
+                return expire();
+            }
+            InternalRunRequest request;
             try {
-                // 첫 전달은 저장 snapshot에서 복원한다. grant·read URL은 전달마다 새로 받는다(재전달에 이전 값을 쓰지 않는다).
-                request = request == null ? restore() : withFreshAccess(request);
+                // 전달마다 credential 없는 저장 snapshot에서 복원하고 이번 승인 결과만 적용한다(이전 URL 잔존 차단).
+                request = restore();
             } catch (RunSnapshotIntegrityException | InternalRunContractViolation e) {
                 // 저장 snapshot을 그대로 복원할 수 없다. 다시 만들지 않고 실패·보상으로 끝낸다(run-snapshot-v1).
                 log.error("run snapshot cannot be restored: runId={}, cause={}", claim.runId(),
@@ -233,12 +236,6 @@ final class RunExecution implements Runnable {
 
     private InternalRunRequest restore() {
         return RunSnapshotRestorer.delivery(run, deps.access().accessFor(run, claim));
-    }
-
-    private InternalRunRequest withFreshAccess(InternalRunRequest request) {
-        RunAssetAccess access = deps.access().accessFor(run, claim);
-        return request.withAssetAccess(access.assetAccessGrant(), access.viewerReadUrl(),
-                access.turnAttachmentReadUrls(), access.activeNotePdfReadUrls());
     }
 
     private Result afterLocalFailure(RuntimeException failure, Instant deadline) {

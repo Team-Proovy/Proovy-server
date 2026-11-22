@@ -648,7 +648,8 @@ class RunSnapshotFactoryTest {
         assertThat(delivered.viewerContext()).isNull();
         assertThat(delivered.activeNotePdfs()).hasSize(2);
         assertThat(delivered.activeNotePdfs().get(0).readUrl()).isEqualTo("https://storage.example/3001.pdf?sig=1");
-        assertThat(delivered.activeNotePdfs().get(1).indexStatus().wireValue()).isEqualTo("INDEXING");
+        assertThat(delivered.activeNotePdfs().get(0).indexStatus().wireValue()).isEqualTo("NOT_INDEXED");
+        assertThat(delivered.activeNotePdfs().get(1).indexStatus().wireValue()).isEqualTo("NOT_INDEXED");
     }
 
     static final class FakeAssetFacts implements RunAssetFacts {

@@ -507,6 +507,18 @@ public class AssetsServiceImpl implements AssetsService {
                     savedAssetId, thumbnailS3Key);
         }
 
+        // TURN_ATTACHMENT 확정 업로드에는 불투명 UUID attachmentId를 발급한다.
+        String attachmentId = null;
+        if (asset.getPurpose() == AssetPurpose.TURN_ATTACHMENT) {
+            TurnAttachmentStagingService staging = applicationContext != null
+                    ? applicationContext.getBeanProvider(TurnAttachmentStagingService.class).getIfAvailable()
+                    : null;
+            if (staging != null) {
+                UUID issued = staging.createOrGetForConfirmedTurnAttachment(asset);
+                attachmentId = issued != null ? issued.toString() : null;
+            }
+        }
+
         final boolean hasSeparateStaging = !confirmedS3Key.equals(stagingS3Key);
         final boolean asyncPdfThumb = mimeType.equals("application/pdf");
         if (txSyncActive) {
@@ -533,7 +545,7 @@ public class AssetsServiceImpl implements AssetsService {
                 ? s3Service.getThumbnailUrl(asset.getThumbnailObjectKey())
                 : null;
 
-        return AssetDetailResponse.from(asset, thumbnailUrl);
+        return AssetDetailResponse.from(asset, thumbnailUrl, attachmentId);
     }
 
     @Override
@@ -554,7 +566,17 @@ public class AssetsServiceImpl implements AssetsService {
                 ? s3Service.getThumbnailUrl(asset.getThumbnailObjectKey())
                 : null;
 
-        return AssetDetailResponse.from(asset, thumbnailUrl);
+        String attachmentId = null;
+        if (asset.getPurpose() == AssetPurpose.TURN_ATTACHMENT && asset.getStatus() == AssetStatus.ACTIVE) {
+            TurnAttachmentStagingService staging = applicationContext != null
+                    ? applicationContext.getBeanProvider(TurnAttachmentStagingService.class).getIfAvailable()
+                    : null;
+            if (staging != null) {
+                attachmentId = staging.findAttachmentId(asset.getId()).map(UUID::toString).orElse(null);
+            }
+        }
+
+        return AssetDetailResponse.from(asset, thumbnailUrl, attachmentId);
     }
 
     @Override

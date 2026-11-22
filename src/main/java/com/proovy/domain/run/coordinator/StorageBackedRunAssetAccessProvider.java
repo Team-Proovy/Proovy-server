@@ -81,6 +81,11 @@ public class StorageBackedRunAssetAccessProvider implements RunAssetAccessProvid
             return RunAssetAccess.NONE;
         }
 
+        Instant deadline = run.getRequestDeadlineAt();
+        if (isExpired(deadline)) {
+            return RunAssetAccess.NONE;
+        }
+
         Long viewerAssetId = extractViewerAssetId(snapshot);
         List<AttachmentClaim> attachmentClaims = extractAttachmentClaims(snapshot);
         List<ActiveNotePdfClaim> activeNotePdfClaims = extractActiveNotePdfClaims(snapshot);
@@ -88,14 +93,14 @@ public class StorageBackedRunAssetAccessProvider implements RunAssetAccessProvid
             return RunAssetAccess.NONE;
         }
 
-        int ttlMinutes = computeTtlMinutes(run.getRequestDeadlineAt());
-        String viewerReadUrl = viewerAssetId != null ? resolveViewerReadUrl(run, viewerAssetId, ttlMinutes) : null;
+        int ttlMinutes = computeTtlMinutes(deadline);
+        String viewerReadUrl = viewerAssetId != null ? resolveViewerReadUrl(run, viewerAssetId, ttlMinutes, deadline) : null;
         Map<String, String> attachmentUrls = attachmentClaims.isEmpty()
                 ? Map.of()
-                : resolveAttachmentReadUrls(run, attachmentClaims, ttlMinutes);
+                : resolveAttachmentReadUrls(run, attachmentClaims, ttlMinutes, deadline);
         Map<String, String> activeNotePdfUrls = activeNotePdfClaims.isEmpty()
                 ? Map.of()
-                : resolveActiveNotePdfReadUrls(run, activeNotePdfClaims, ttlMinutes);
+                : resolveActiveNotePdfReadUrls(run, activeNotePdfClaims, ttlMinutes, deadline);
 
         if (viewerReadUrl == null && attachmentUrls.isEmpty() && activeNotePdfUrls.isEmpty()) {
             return RunAssetAccess.NONE;
@@ -103,7 +108,7 @@ public class StorageBackedRunAssetAccessProvider implements RunAssetAccessProvid
         return new RunAssetAccess(null, viewerReadUrl, attachmentUrls, activeNotePdfUrls);
     }
 
-    private String resolveViewerReadUrl(AiRun run, long viewerAssetId, int ttlMinutes) {
+    private String resolveViewerReadUrl(AiRun run, long viewerAssetId, int ttlMinutes, Instant deadline) {
         JsonNode viewerNode = run.getRequestSnapshot().path("viewer_context");
         String expectedSha256 = viewerNode.path("sha256").isTextual()
                 ? viewerNode.path("sha256").asText()
@@ -141,11 +146,14 @@ public class StorageBackedRunAssetAccessProvider implements RunAssetAccessProvid
         if (expectedByteSize != null && (row.fileSize() == null || !expectedByteSize.equals(row.fileSize()))) {
             return null;
         }
+        if (isExpired(deadline)) {
+            return null;
+        }
         return gcsService.generatePresignedReadUrl(row.objectKey(), ttlMinutes);
     }
 
     private Map<String, String> resolveAttachmentReadUrls(
-            AiRun run, List<AttachmentClaim> claims, int ttlMinutes) {
+            AiRun run, List<AttachmentClaim> claims, int ttlMinutes, Instant deadline) {
         UUID userMessageId = run.getUserMessageId();
         if (userMessageId == null) {
             return Map.of();
@@ -190,6 +198,9 @@ public class StorageBackedRunAssetAccessProvider implements RunAssetAccessProvid
 
         Map<String, String> urls = new LinkedHashMap<>();
         for (AttachmentObject row : rows) {
+            if (isExpired(deadline)) {
+                break;
+            }
             if (row.attachmentId() == null || row.objectKey() == null || row.objectKey().isBlank()) {
                 continue;
             }
@@ -212,7 +223,7 @@ public class StorageBackedRunAssetAccessProvider implements RunAssetAccessProvid
     }
 
     private Map<String, String> resolveActiveNotePdfReadUrls(
-            AiRun run, List<ActiveNotePdfClaim> claims, int ttlMinutes) {
+            AiRun run, List<ActiveNotePdfClaim> claims, int ttlMinutes, Instant deadline) {
         Map<Long, ActiveNotePdfClaim> byId = new LinkedHashMap<>();
         for (ActiveNotePdfClaim claim : claims) {
             byId.put(claim.assetId(), claim);
@@ -253,6 +264,9 @@ public class StorageBackedRunAssetAccessProvider implements RunAssetAccessProvid
 
         Map<String, String> urls = new LinkedHashMap<>();
         for (ActiveNotePdfObject row : rows) {
+            if (isExpired(deadline)) {
+                break;
+            }
             if (row.objectKey() == null || row.objectKey().isBlank()) {
                 continue;
             }
@@ -272,6 +286,10 @@ public class StorageBackedRunAssetAccessProvider implements RunAssetAccessProvid
                     gcsService.generatePresignedReadUrl(row.objectKey(), ttlMinutes));
         }
         return urls;
+    }
+
+    private boolean isExpired(Instant deadline) {
+        return deadline != null && !clock.instant().isBefore(deadline);
     }
 
     private int computeTtlMinutes(Instant deadline) {
