@@ -474,8 +474,14 @@ class RunSnapshotFactoryTest {
     }
 
     @Test
-    void defaultAssetFactsRejectAttachmentsUntilTheUploadPathExists() {
-        StoredRunAssetFacts stored = new StoredRunAssetFacts(null, defaults());
+    void storedAssetFactsRejectUnresolvedAttachments() {
+        var jdbc = org.mockito.Mockito.mock(org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate.class);
+        org.mockito.Mockito.when(jdbc.query(
+                        org.mockito.ArgumentMatchers.anyString(),
+                        org.mockito.ArgumentMatchers.anyMap(),
+                        org.mockito.ArgumentMatchers.<org.springframework.jdbc.core.RowMapper<Object>>any()))
+                .thenReturn(List.of());
+        StoredRunAssetFacts stored = new StoredRunAssetFacts(jdbc, defaults());
         assertThat(stored.currentAttachments(USER, NOTE, List.of())).isEmpty();
         assertThatThrownBy(() -> stored.currentAttachments(USER, NOTE, List.of(UUID.randomUUID())))
                 .isInstanceOf(RunSnapshotRejectedException.class)

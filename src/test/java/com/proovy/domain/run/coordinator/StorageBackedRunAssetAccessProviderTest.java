@@ -198,7 +198,7 @@ class StorageBackedRunAssetAccessProviderTest {
 
             @Override
             public Instant instant() {
-                return ticks.getAndIncrement() < 2 ? NOW : NOW.plusSeconds(2);
+                return ticks.getAndIncrement() < 3 ? NOW : NOW.plusSeconds(2);
             }
         };
         StorageBackedRunAssetAccessProvider advancingProvider =
