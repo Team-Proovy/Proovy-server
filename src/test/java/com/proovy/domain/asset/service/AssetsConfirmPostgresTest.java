@@ -845,7 +845,7 @@ class AssetsConfirmPostgresTest {
     }
 
     @Test
-    void asyncThumbnailOutboxClaimAndLinkAreMutuallyExclusive() {
+    void asyncThumbnailOutboxClaimAndLinkAreMutuallyExclusiveEvenAfterCleanupLeaseExpires() {
         Asset active = assetRepository.saveAndFlush(Asset.builder()
                 .userId(ALICE)
                 .noteId(ALICE_NOTE)
@@ -859,19 +859,33 @@ class AssetsConfirmPostgresTest {
         String thumbKey = "users/1001/notes/2001/thumbnails/uuid-at-12345678_thumb.jpg";
 
         try {
-            Long safetyOutboxId = thumbnailService.claimAsyncThumbnailIntentWithSafetyOutbox(active.getId(), thumbKey);
-            assertThat(safetyOutboxId).isNotNull();
+            var handle = thumbnailService.claimAsyncThumbnailSafetyHandle(active.getId(), thumbKey);
+            assertThat(handle).isNotNull();
+            assertThat(handle.primaryOutboxId()).isNotNull();
+            assertThat(handle.followUpOutboxId()).isNotNull();
 
-            // 정리 워커가 먼저 안전망 outbox를 선점한 상황 재현
+            // 1) 유효한 정리 lease 보유 중 연결 거부
             jdbcTemplate.update(
                     "UPDATE storage_cleanup_outbox SET not_before = ?, claimed_until = ?, claim_token = ? WHERE id = ?",
                     java.sql.Timestamp.valueOf(LocalDateTime.now().minusSeconds(10)),
                     java.sql.Timestamp.valueOf(LocalDateTime.now().plusMinutes(2)),
                     "worker-claim-token",
-                    safetyOutboxId);
+                    handle.primaryOutboxId());
 
-            // 선점된 outbox가 있으면 썸네일 연결은 거부되고 ACTIVE thumbnailObjectKey에 연결되지 않는다
-            assertThatThrownBy(() -> thumbnailService.updateAssetThumbnail(active.getId(), thumbKey, safetyOutboxId))
+            assertThatThrownBy(() -> thumbnailService.updateAssetThumbnail(
+                    active.getId(), thumbKey, handle.primaryOutboxId(), handle.followUpOutboxId()))
+                    .isInstanceOf(BusinessException.class)
+                    .extracting(e -> ((BusinessException) e).getErrorCode())
+                    .isEqualTo(ErrorCode.ASSET4091);
+
+            // 2) 정리 lease가 만료(claimed_until < now)되어도 한 번 선점된 시도는 영구히 연결 불가 (지연 GCS 삭제 워커 보호)
+            jdbcTemplate.update(
+                    "UPDATE storage_cleanup_outbox SET claimed_until = ? WHERE id = ?",
+                    java.sql.Timestamp.valueOf(LocalDateTime.now().minusSeconds(5)),
+                    handle.primaryOutboxId());
+
+            assertThatThrownBy(() -> thumbnailService.updateAssetThumbnail(
+                    active.getId(), thumbKey, handle.primaryOutboxId(), handle.followUpOutboxId()))
                     .isInstanceOf(BusinessException.class)
                     .extracting(e -> ((BusinessException) e).getErrorCode())
                     .isEqualTo(ErrorCode.ASSET4091);
@@ -881,6 +895,168 @@ class AssetsConfirmPostgresTest {
         } finally {
             jdbcTemplate.update("DELETE FROM storage_cleanup_outbox WHERE object_key = ?", thumbKey);
             assetRepository.deleteById(active.getId());
+        }
+    }
+
+    @Test
+    void asyncThumbnailFollowUpOutboxSweepsLateWriteAfterEarlyPrimarySweep() {
+        Asset active = assetRepository.saveAndFlush(Asset.builder()
+                .userId(ALICE)
+                .noteId(ALICE_NOTE)
+                .fileName("async-late.pdf")
+                .fileSize(1024L)
+                .mimeType("application/pdf")
+                .objectKey("users/1001/notes/2001/confirmed/uuid-al_async-late.pdf")
+                .source(Asset.AssetSource.upload)
+                .status(AssetStatus.ACTIVE)
+                .build());
+        String thumbKey = "users/1001/notes/2001/thumbnails/uuid-al-87654321_thumb.jpg";
+
+        try {
+            var handle = thumbnailService.claimAsyncThumbnailSafetyHandle(active.getId(), thumbKey);
+            assertThat(handle).isNotNull();
+
+            // primary outbox가 지연 업로드보다 먼저 sweep 완료되어 사라진 상황
+            jdbcTemplate.update(
+                    "UPDATE storage_cleanup_outbox SET not_before = ? WHERE id = ?",
+                    java.sql.Timestamp.valueOf(LocalDateTime.now().minusSeconds(5)),
+                    handle.primaryOutboxId());
+            assetsService.cleanupFailedUploadAssets();
+            verify(gcsService, times(1)).deleteFile(thumbKey);
+            assertThat(outboxRepository.findById(handle.primaryOutboxId())).isEmpty();
+
+            // 프로세스 중단 없이 연결을 시도해도 primary가 이미 사라져 연결 불가
+            assertThatThrownBy(() -> thumbnailService.updateAssetThumbnail(
+                    active.getId(), thumbKey, handle.primaryOutboxId(), handle.followUpOutboxId()))
+                    .isInstanceOf(BusinessException.class)
+                    .extracting(e -> ((BusinessException) e).getErrorCode())
+                    .isEqualTo(ErrorCode.ASSET4091);
+
+            // 프로세스가 중단돼도 follow-up safety outbox가 살아 있어 만기 도래 시 늦게 쓰인 객체를 수거한다
+            assertThat(outboxRepository.findById(handle.followUpOutboxId())).isPresent();
+            jdbcTemplate.update(
+                    "UPDATE storage_cleanup_outbox SET not_before = ? WHERE id = ?",
+                    java.sql.Timestamp.valueOf(LocalDateTime.now().minusSeconds(1)),
+                    handle.followUpOutboxId());
+            assetsService.cleanupFailedUploadAssets();
+            verify(gcsService, times(2)).deleteFile(thumbKey);
+            assertThat(outboxRepository.findById(handle.followUpOutboxId())).isEmpty();
+        } finally {
+            jdbcTemplate.update("DELETE FROM storage_cleanup_outbox WHERE object_key = ?", thumbKey);
+            assetRepository.deleteById(active.getId());
+        }
+    }
+
+    @Test
+    void promotionSafetyOutboxSweepsLateGcsWriteAfterReconcilerAndPreservesNextAttempt() throws Exception {
+        byte[] png = encodeTestPng(22, 22, Color.ORANGE);
+        String stagingKey = "users/1001/notes/2001/assets/uuid-latepromo_ok.png";
+        String shaPrefix = "users/1001/notes/2001/confirmed/uuid-latepromo-" + HashUtils.sha256(png).substring(0, 16) + "-";
+
+        Asset pending = assetRepository.saveAndFlush(Asset.builder()
+                .userId(ALICE)
+                .noteId(ALICE_NOTE)
+                .fileName("latepromo.png")
+                .fileSize((long) png.length)
+                .mimeType("image/png")
+                .objectKey(stagingKey)
+                .source(Asset.AssetSource.upload)
+                .status(AssetStatus.PENDING)
+                .build());
+
+        when(gcsService.readFileBytesBoundedPinned(eq(stagingKey), anyLong(), eq(ErrorCode.ASSET4002)))
+                .thenReturn(new GcsService.PinnedBlobBytes(png, 601L));
+
+        java.util.concurrent.atomic.AtomicReference<String> firstAttemptKey = new java.util.concurrent.atomic.AtomicReference<>();
+        // 1차 시도: GCS 쓰기 지연 중 lease 만료 -> reconciler가 intent를 비운 뒤에도 1차 안전망 outbox는 남는다
+        // (롤백 콜백이 실행되지 못하고 프로세스가 중단된 경우까지 포함해 outbox 보존 확인)
+        doAnswer(invocation -> {
+            String k = invocation.getArgument(0);
+            if (firstAttemptKey.compareAndSet(null, k)) {
+                TransactionTemplate expireTx = new TransactionTemplate(transactionManager);
+                expireTx.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+                expireTx.executeWithoutResult(status -> jdbcTemplate.update(
+                        "UPDATE assets SET promotion_claimed_until = ? WHERE id = ?",
+                        java.sql.Timestamp.valueOf(LocalDateTime.now().minusMinutes(1)),
+                        pending.getId()));
+                assetsService.cleanupFailedUploadAssets();
+                // 1차 시도의 지연 GCS 쓰기가 reconciler 이후 끝났지만, 즉시 삭제가 실패하거나 프로세스가 종료돼도 안전망이 남아야 함
+                doThrow(new BusinessException(ErrorCode.COMMON500)).when(gcsService).deleteFile(k);
+            }
+            return "https://example.test/" + k;
+        }).when(gcsService).uploadFile(org.mockito.ArgumentMatchers.argThat(k -> k.startsWith(shaPrefix)),
+                any(), eq((long) png.length), eq("image/png"));
+
+        try {
+            assertThatThrownBy(() -> assetsService.confirmUpload(ALICE, pending.getId()))
+                    .isInstanceOf(BusinessException.class)
+                    .extracting(e -> ((BusinessException) e).getErrorCode())
+                    .isEqualTo(ErrorCode.ASSET4091);
+
+            String k1 = firstAttemptKey.get();
+            assertThat(k1).isNotNull();
+            assertThat(outboxRepository.findAll())
+                    .extracting("objectKey")
+                    .contains(k1);
+
+            // 2차 시도는 고유한 k2로 ACTIVE 확정 성공
+            var secondResp = assetsService.confirmUpload(ALICE, pending.getId());
+            Asset active = assetRepository.findById(secondResp.getAssetId()).orElseThrow();
+            assertThat(active.getStatus()).isEqualTo(AssetStatus.ACTIVE);
+            String k2 = active.getObjectKey();
+            assertThat(k2).isNotEqualTo(k1);
+
+            // 이후 GCS 삭제가 복구되어 1차 안전망 outbox가 sweep될 때 k1만 수거되고 k2는 보존된다
+            org.mockito.Mockito.doNothing().when(gcsService).deleteFile(k1);
+            jdbcTemplate.update(
+                    "UPDATE storage_cleanup_outbox SET not_before = ? WHERE object_key = ?",
+                    java.sql.Timestamp.valueOf(LocalDateTime.now().minusSeconds(1)),
+                    k1);
+            assetsService.cleanupFailedUploadAssets();
+
+            verify(gcsService, never()).deleteFile(k2);
+            assertThat(outboxRepository.findAll())
+                    .extracting("objectKey")
+                    .doesNotContain(k1);
+            assertThat(assetRepository.findById(active.getId())).isPresent();
+        } finally {
+            jdbcTemplate.update("DELETE FROM storage_cleanup_outbox WHERE object_key LIKE ?",
+                    "users/1001/notes/2001/%uuid-latepromo%");
+            assetRepository.findById(pending.getId()).ifPresent(a -> assetRepository.deleteById(a.getId()));
+        }
+    }
+
+    @Test
+    void expiredPendingReservationIsReapedAndExcludedFromNote512MiBCapacity() {
+        String abandonedKey = "users/1001/notes/2001/assets/uuid-abandoned_500m.pdf";
+        Asset abandoned = assetRepository.saveAndFlush(Asset.builder()
+                .userId(ALICE)
+                .noteId(ALICE_NOTE)
+                .fileName("abandoned.pdf")
+                .fileSize(500L * 1024 * 1024)
+                .mimeType("application/pdf")
+                .objectKey(abandonedKey)
+                .source(Asset.AssetSource.upload)
+                .status(AssetStatus.PENDING)
+                .uploadExpiresAt(LocalDateTime.now().minusMinutes(20))
+                .build());
+
+        when(gcsService.generatePresignedUploadUrl(anyString(), anyString(), any(Integer.class)))
+                .thenReturn("https://example.test/upload");
+
+        Long newAssetId = null;
+        try {
+            // 500MiB 만료 PENDING이 있어도 Note 잠금 아래 자동 수거되어 새 15MiB NOTE_ASSET 발급이 성공한다
+            var issued = assetsService.generateUploadUrl(ALICE, new UploadUrlRequest(
+                    ALICE_NOTE, "fresh-15m.pdf", "application/pdf", 15L * 1024 * 1024, AssetPurpose.NOTE_ASSET));
+            newAssetId = issued.getAssetId();
+            assertThat(assetRepository.findById(abandoned.getId())).isEmpty();
+            verify(gcsService).deleteFile(abandonedKey);
+        } finally {
+            if (newAssetId != null) {
+                assetRepository.deleteById(newAssetId);
+            }
+            jdbcTemplate.update("DELETE FROM storage_cleanup_outbox WHERE object_key = ?", abandonedKey);
         }
     }
 

@@ -163,11 +163,10 @@ public final class PdfIsolationRunner {
             }, "pdf-worker-stdin");
             stdinWriter.start();
 
-            long remainingMs = Math.max(1L, TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime()));
-            boolean finished = process.waitFor(remainingMs, TimeUnit.MILLISECONDS);
+            long remainingMs = remainingDeadlineMs(deadlineNanos);
+            boolean finished = remainingMs > 0 && process.waitFor(remainingMs, TimeUnit.MILLISECONDS);
             if (!finished) {
                 process.destroyForcibly();
-                process.waitFor(2, TimeUnit.SECONDS);
                 stdinWriter.interrupt();
                 log.warn("[PdfIsolation] 워커 실행/전송 deadline 초과 ({}s, 재시도 가능 오류로 보존) - mode: {}",
                         timeoutSeconds, mode);
@@ -175,10 +174,9 @@ public final class PdfIsolationRunner {
                 throw new BusinessException(ErrorCode.COMMON500);
             }
 
-            long joinDeadlineMs = Math.max(100L, TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime()));
-            stdinWriter.join(Math.min(1_000L, joinDeadlineMs));
-            stdoutReader.join(Math.min(1_000L, joinDeadlineMs));
-            stderrReader.join(Math.min(1_000L, joinDeadlineMs));
+            joinBounded(stdinWriter, deadlineNanos);
+            joinBounded(stdoutReader, deadlineNanos);
+            joinBounded(stderrReader, deadlineNanos);
 
             int exitCode = process.exitValue();
             if (exitCode == 0) {
@@ -210,12 +208,18 @@ public final class PdfIsolationRunner {
             log.error("[PdfIsolation] 워커 실행 실패 - mode: {}, error: {}", mode, e.getMessage(), e);
             throw new BusinessException(ErrorCode.COMMON500);
         } finally {
+            boolean deferredPermitRelease = false;
             if (process != null && process.isAlive()) {
                 process.destroyForcibly();
-                try {
-                    process.waitFor(1, TimeUnit.SECONDS);
-                } catch (InterruptedException ie) {
-                    Thread.currentThread().interrupt();
+                if (!awaitProcessExit(process, 5_000L)) {
+                    // 자식이 아직 살아 있으면 OS 종료가 확인되는 시점까지 permit을 유지한다.
+                    deferredPermitRelease = true;
+                    final boolean hadPermit = acquired;
+                    process.onExit().whenComplete((p, ex) -> {
+                        if (hadPermit) {
+                            WORKER_PERMITS.release();
+                        }
+                    });
                 }
             }
             if (outputFile != null) {
@@ -224,8 +228,44 @@ public final class PdfIsolationRunner {
                 } catch (Exception ignored) {
                 }
             }
-            if (acquired) {
+            if (acquired && !deferredPermitRelease) {
                 WORKER_PERMITS.release();
+            }
+        }
+    }
+
+    private static long remainingDeadlineMs(long deadlineNanos) {
+        return TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime());
+    }
+
+    private static void joinBounded(Thread thread, long deadlineNanos) throws InterruptedException {
+        long rem = remainingDeadlineMs(deadlineNanos);
+        if (rem > 0) {
+            thread.join(Math.min(1_000L, rem));
+        }
+    }
+
+    private static boolean awaitProcessExit(Process process, long maxWaitMs) {
+        long end = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(maxWaitMs);
+        boolean interrupted = false;
+        try {
+            while (process.isAlive()) {
+                long rem = TimeUnit.NANOSECONDS.toMillis(end - System.nanoTime());
+                if (rem <= 0) {
+                    return !process.isAlive();
+                }
+                try {
+                    if (process.waitFor(rem, TimeUnit.MILLISECONDS)) {
+                        return true;
+                    }
+                } catch (InterruptedException e) {
+                    interrupted = true;
+                }
+            }
+            return true;
+        } finally {
+            if (interrupted) {
+                Thread.currentThread().interrupt();
             }
         }
     }

@@ -165,22 +165,47 @@ public class StorageCleanupOutboxService {
         return saved.getId();
     }
 
-    public boolean deleteOutboxIfNotClaimedInCurrentTx(Long outboxId) {
-        if (outboxId == null) {
+    public boolean deleteOutboxIfNeverClaimedInCurrentTx(Long outboxId) {
+        if (outboxId == null || outboxId <= 0) {
             return true;
         }
-        return outboxRepository.deleteIfNotClaimed(outboxId, LocalDateTime.now()) > 0;
+        return outboxRepository.deleteIfNeverClaimed(outboxId) > 0;
     }
 
-    public void expediteRequiresNew(Long outboxId) {
-        if (outboxId == null) {
+    public boolean deleteOutboxIfNeverClaimedRequiresNew(Long outboxId) {
+        if (outboxId == null || outboxId <= 0) {
+            return true;
+        }
+        return Boolean.TRUE.equals(executeRequiresNew(() -> outboxRepository.deleteIfNeverClaimed(outboxId) > 0));
+    }
+
+    /**
+     * 기존 안전망 outbox 행이 아직 남아 있으면 즉시 실행 대상(notBefore=now)으로 당기고,
+     * 이미 먼저 sweep되어 사라진 경우에는 늦은 GCS 쓰기 수거를 위해 동일 키의 새 outbox 행을 영속 등록한다.
+     */
+    public void expediteOrReEnqueueRequiresNew(Long outboxId, String objectKey) {
+        if (objectKey == null || objectKey.isBlank()) {
             return;
         }
         executeRequiresNew(() -> {
-            outboxRepository.findById(outboxId).ifPresent(item -> {
-                item.recordFailure(item.getLastError(), LocalDateTime.now());
-                outboxRepository.saveAndFlush(item);
-            });
+            LocalDateTime now = LocalDateTime.now();
+            if (outboxId != null && outboxId > 0) {
+                var existing = outboxRepository.findById(outboxId);
+                if (existing.isPresent()) {
+                    StorageCleanupOutbox item = existing.get();
+                    if (item.getClaimedUntil() == null || !item.getClaimedUntil().isAfter(now)) {
+                        item.recordFailure(item.getLastError(), now);
+                        outboxRepository.saveAndFlush(item);
+                        return true;
+                    }
+                    // 이미 다른 워커가 선점 중인 경우, 늦은 쓰기를 대비해 별도 후속 sweep 행을 추가한다.
+                }
+            }
+            outboxRepository.saveAndFlush(StorageCleanupOutbox.builder()
+                    .objectKey(objectKey)
+                    .generation(null)
+                    .notBefore(now)
+                    .build());
             return true;
         });
     }
@@ -201,8 +226,9 @@ public class StorageCleanupOutboxService {
             }
             String token = UUID.randomUUID().toString();
             Boolean claimed = executeRequiresNew(() -> {
-                if (assetRepository != null && assetRepository.existsByThumbnailObjectKey(item.getObjectKey())) {
-                    // 이미 ACTIVE 자산의 썸네일로 연결 완료된 키는 안전망 outbox에서 제거하고 GCS 삭제하지 않는다.
+                if (assetRepository != null && (assetRepository.existsByStatusAndObjectKey(AssetStatus.ACTIVE, item.getObjectKey())
+                        || assetRepository.existsByStatusAndThumbnailObjectKey(AssetStatus.ACTIVE, item.getObjectKey()))) {
+                    // 이미 ACTIVE 자산에 연결 완료된 키는 안전망 outbox에서 제거하고 GCS 삭제하지 않는다.
                     outboxRepository.deleteById(id);
                     return false;
                 }

@@ -85,6 +85,36 @@ public interface AssetRepository extends JpaRepository<Asset, Long> {
     Long sumFileSizeByNoteIdAndStatus(@Param("noteId") Long noteId, @Param("status") AssetStatus status);
 
     /**
+     * 특정 노트의 만료되지 않은 PENDING NOTE_ASSET 파일 크기 합계 조회 (만료 예약 제외)
+     */
+    @Query("SELECT COALESCE(SUM(a.fileSize), 0) FROM Asset a " +
+           "WHERE a.noteId = :noteId " +
+           "AND a.purpose = com.proovy.domain.asset.entity.AssetPurpose.NOTE_ASSET " +
+           "AND a.status = com.proovy.domain.asset.entity.AssetStatus.PENDING " +
+           "AND (a.uploadExpiresAt IS NULL OR a.uploadExpiresAt >= :cutoff)")
+    Long sumUnexpiredPendingFileSizeByNoteId(@Param("noteId") Long noteId, @Param("cutoff") LocalDateTime cutoff);
+
+    /**
+     * 확정 유예 기간이 만료되고 활성 승격 lease가 없는 PENDING 자산 목록 조회 (노트 단위 / 전체)
+     */
+    @Query("SELECT a FROM Asset a " +
+           "WHERE a.noteId = :noteId " +
+           "AND a.status = com.proovy.domain.asset.entity.AssetStatus.PENDING " +
+           "AND a.uploadExpiresAt IS NOT NULL " +
+           "AND a.uploadExpiresAt < :cutoff " +
+           "AND (a.promotionClaimedUntil IS NULL OR a.promotionClaimedUntil < :now)")
+    List<Asset> findExpiredPendingByNoteId(@Param("noteId") Long noteId,
+                                           @Param("cutoff") LocalDateTime cutoff,
+                                           @Param("now") LocalDateTime now);
+
+    @Query("SELECT a FROM Asset a " +
+           "WHERE a.status = com.proovy.domain.asset.entity.AssetStatus.PENDING " +
+           "AND a.uploadExpiresAt IS NOT NULL " +
+           "AND a.uploadExpiresAt < :cutoff " +
+           "AND (a.promotionClaimedUntil IS NULL OR a.promotionClaimedUntil < :now)")
+    List<Asset> findExpiredPendingAssets(@Param("cutoff") LocalDateTime cutoff, @Param("now") LocalDateTime now);
+
+    /**
      * 특정 사용자의 ACTIVE 상태 NOTE_ASSET 파일 크기 합계 조회 (TURN_ATTACHMENT 제외)
      * (PENDING, FAILED 상태는 실제 S3에 저장되지 않으므로 제외)
      */
@@ -172,9 +202,11 @@ public interface AssetRepository extends JpaRepository<Asset, Long> {
     int clearPendingPromotionIfTokenMatches(@Param("assetId") Long assetId, @Param("token") String token);
 
     /**
-     * 특정 썸네일 키가 현재 어떤 Asset의 활성 thumbnailObjectKey로 연결되어 있는지 확인한다.
+     * 특정 키가 현재 ACTIVE 자산의 원본 또는 썸네일로 연결되어 있는지 확인한다.
      */
-    boolean existsByThumbnailObjectKey(String thumbnailObjectKey);
+    boolean existsByStatusAndObjectKey(AssetStatus status, String objectKey);
+
+    boolean existsByStatusAndThumbnailObjectKey(AssetStatus status, String thumbnailObjectKey);
 
     /**
      * 승격 최종화: PENDING + promotionToken + 유효 lease 조건을 만족할 때만 ATOMIC하게 ACTIVE로 전이한다.

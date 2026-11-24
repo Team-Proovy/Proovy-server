@@ -56,8 +56,13 @@ public class AssetsServiceImpl implements AssetsService {
 
     private static final int PRESIGNED_URL_DURATION_MINUTES = 15;
     private static final int PROMOTION_CLAIM_MINUTES = 5;
+    private static final int PROMOTION_LATE_WRITE_GRACE_MINUTES = 10;
+    private static final int PENDING_CONFIRM_GRACE_MINUTES = 15;
     private static final int OCR_TIMEOUT_MINUTES = 30; // OCR 처리 타임아웃
     public static final long NOTE_STORAGE_LIMIT = 536_870_912L; // 512MB
+
+    private record PromotionSafetyHandle(Long confirmedSafetyOutboxId, Long thumbSafetyOutboxId) {
+    }
     private final ApplicationContext applicationContext;
 
     @PersistenceContext
@@ -162,14 +167,37 @@ public class AssetsServiceImpl implements AssetsService {
     }
 
     private void validateStorageCapacity(Long noteId, Long fileSize) {
+        LocalDateTime now = LocalDateTime.now();
+        LocalDateTime cutoff = now.minusMinutes(PENDING_CONFIRM_GRACE_MINUTES);
+        // Note 잠금 아래 만료된 미확정 PENDING 예약을 먼저 수거해 용량을 반환한다.
+        expireAbandonedPendingForNoteInCurrentTx(noteId, cutoff, now);
+
         Long uploadedSize = assetRepository.sumFileSizeByNoteIdAndStatus(noteId, AssetStatus.ACTIVE);
-        Long pendingSize = assetRepository.sumFileSizeByNoteIdAndStatus(noteId, AssetStatus.PENDING);
+        Long pendingSize = assetRepository.sumUnexpiredPendingFileSizeByNoteId(noteId, cutoff);
+        if (pendingSize == null) {
+            pendingSize = assetRepository.sumFileSizeByNoteIdAndStatus(noteId, AssetStatus.PENDING);
+        }
 
         long currentUsage = (uploadedSize != null ? uploadedSize : 0L) + (pendingSize != null ? pendingSize : 0L);
 
         if (currentUsage + fileSize > NOTE_STORAGE_LIMIT) {
             throw new BusinessException(ErrorCode.STORAGE4005);
         }
+    }
+
+    private void expireAbandonedPendingForNoteInCurrentTx(Long noteId, LocalDateTime cutoff, LocalDateTime now) {
+        List<Asset> expired = assetRepository.findExpiredPendingByNoteId(noteId, cutoff, now);
+        if (expired == null || expired.isEmpty()) {
+            return;
+        }
+        List<StorageCleanupOutboxService.CleanupTarget> targets = storageCleanupOutboxService.collectTargets(expired);
+        assetRepository.deleteAllInBatch(expired);
+        storageCleanupOutboxService.enqueueAndScheduleAfterCommit(targets);
+    }
+
+    private static boolean isPendingConfirmWindowExpired(Asset asset, LocalDateTime now) {
+        LocalDateTime expiresAt = asset.getUploadExpiresAt();
+        return expiresAt != null && expiresAt.plusMinutes(PENDING_CONFIRM_GRACE_MINUTES).isBefore(now);
     }
 
     private String generateS3Key(Long userId, Long noteId, String fileName) {
@@ -226,6 +254,12 @@ public class AssetsServiceImpl implements AssetsService {
         if (asset.getStatus() != AssetStatus.PENDING) {
             throw new BusinessException(ErrorCode.ASSET4006);
         }
+        if (isPendingConfirmWindowExpired(asset, LocalDateTime.now())) {
+            Long expiredAssetId = asset.getId();
+            Long expiredNoteId = asset.getNoteId();
+            executeRequiresNew(() -> expireSinglePendingAsset(expiredNoteId, expiredAssetId));
+            throw new BusinessException(ErrorCode.ASSET4006);
+        }
 
         // Note 행 잠금(FOR NO KEY UPDATE)으로 동일 Note의 동시 발급·확정·삭제·썸네일 쓰기를 직렬화한다.
         noteRepository.lockByIdForNoKeyUpdate(asset.getNoteId());
@@ -238,6 +272,9 @@ public class AssetsServiceImpl implements AssetsService {
             throw new BusinessException(ErrorCode.ASSET4091);
         }
         if (asset.getStatus() != AssetStatus.PENDING) {
+            throw new BusinessException(ErrorCode.ASSET4006);
+        }
+        if (isPendingConfirmWindowExpired(asset, LocalDateTime.now())) {
             throw new BusinessException(ErrorCode.ASSET4006);
         }
 
@@ -265,7 +302,8 @@ public class AssetsServiceImpl implements AssetsService {
             throw e;
         }
 
-        // 4.5. REQUIRES_NEW 단일 트랜잭션 안에서 이전 시도 만료 확인·이전 키 outbox 인계·새 토큰/lease 선점을 원자 처리한다.
+        // 4.5. REQUIRES_NEW 단일 트랜잭션 안에서 이전 시도 만료 확인·이전 키 outbox 인계·새 토큰/lease 선점·
+        //      현재 시도 지연 쓰기 수거용 안전망 outbox 등록을 원자 처리한다.
         final String promotionToken = UUID.randomUUID().toString();
         final String attemptSuffix = promotionToken.substring(0, 8);
         final String confirmedS3Key = buildConfirmedS3Key(stagingS3Key, validated.sha256(), attemptSuffix);
@@ -277,7 +315,7 @@ public class AssetsServiceImpl implements AssetsService {
         final boolean txSyncActive = TransactionSynchronizationManager.isSynchronizationActive();
         final LocalDateTime claimUntil = LocalDateTime.now().plusMinutes(PROMOTION_CLAIM_MINUTES);
 
-        executeRequiresNew(() -> claimPendingPromotionIntent(
+        final PromotionSafetyHandle safetyHandle = executeRequiresNew(() -> claimPendingPromotionIntent(
                 assetIdRef, confirmedS3Key, stagingS3Key, stagingGeneration,
                 promotionToken, claimUntil, expectedPendingThumbnailKey));
         if (entityManager != null && entityManager.contains(asset)) {
@@ -292,9 +330,9 @@ public class AssetsServiceImpl implements AssetsService {
                 public void afterCompletion(int status) {
                     if (status == TransactionSynchronization.STATUS_ROLLED_BACK) {
                         reconcileRolledBackPromotion(
-                                assetIdRef, confirmedS3Key, expectedPendingThumbnailKey, promotionToken);
+                                assetIdRef, confirmedS3Key, expectedPendingThumbnailKey, promotionToken, safetyHandle);
                     }
-                    // STATUS_UNKNOWN(커밋 결과 불명확) 시 즉시 삭제하지 않고 reconciler가 DB ACTIVE 여부를 확인한 뒤 정리한다.
+                    // STATUS_UNKNOWN(커밋 결과 불명확) 시 즉시 삭제하지 않고 reconciler 및 안전망 outbox가 DB ACTIVE 확인 후 정리한다.
                 }
             });
         }
@@ -325,6 +363,14 @@ public class AssetsServiceImpl implements AssetsService {
         if (activated == 0) {
             log.warn("[Asset] 승격 토큰/lease 소유권 상실로 확정 중단 - assetId: {}", assetId);
             throw new BusinessException(ErrorCode.ASSET4091);
+        }
+        // 같은 트랜잭션 안에서 현재 시도의 지연 쓰기 안전망 outbox가 한 번도 선점되지 않았음을 검증하고 제거한다.
+        if (safetyHandle != null) {
+            if (!storageCleanupOutboxService.deleteOutboxIfNeverClaimedInCurrentTx(safetyHandle.confirmedSafetyOutboxId())
+                    || !storageCleanupOutboxService.deleteOutboxIfNeverClaimedInCurrentTx(safetyHandle.thumbSafetyOutboxId())) {
+                log.warn("[Asset] 승격 안전망 outbox가 이미 정리 선점 이력이 있어 확정을 중단 - assetId: {}", assetId);
+                throw new BusinessException(ErrorCode.ASSET4091);
+            }
         }
         if (entityManager != null) {
             entityManager.clear();
@@ -525,7 +571,7 @@ public class AssetsServiceImpl implements AssetsService {
         return candidate;
     }
 
-    private boolean claimPendingPromotionIntent(
+    private PromotionSafetyHandle claimPendingPromotionIntent(
             Long assetId, String confirmedKey, String stagingKey, Long stagingGeneration,
             String promotionToken, LocalDateTime claimedUntil, String pendingThumbnailKey) {
         LocalDateTime now = LocalDateTime.now();
@@ -545,32 +591,44 @@ public class AssetsServiceImpl implements AssetsService {
         if (updated == 0) {
             throw new BusinessException(ErrorCode.ASSET4091);
         }
-        // 선점 성공이 확정된 동일 트랜잭션 안에서만 만료된 이전 시도 키를 outbox에 인계한다.
+        // 선점 성공이 확정된 동일 트랜잭션 안에서 만료된 이전 시도 키를 outbox에 인계하고,
+        // 현재 시도 역시 만료 정리 이후 늦은 GCS 쓰기·프로세스 중단 시에도 수거되도록 후속 안전망 outbox를 영속화한다.
         if (prevConfirmed != null) {
             storageCleanupOutboxService.enqueueInCurrentTx(prevConfirmed, null, now);
         }
         if (prevThumb != null) {
             storageCleanupOutboxService.enqueueInCurrentTx(prevThumb, null, now);
         }
-        return true;
+        LocalDateTime lateWriteSweepAt = claimedUntil.plusMinutes(PROMOTION_LATE_WRITE_GRACE_MINUTES);
+        Long confirmedSafetyId = storageCleanupOutboxService.enqueueInCurrentTx(confirmedKey, null, lateWriteSweepAt);
+        Long thumbSafetyId = (pendingThumbnailKey != null && !pendingThumbnailKey.equals(confirmedKey))
+                ? storageCleanupOutboxService.enqueueInCurrentTx(pendingThumbnailKey, null, lateWriteSweepAt)
+                : null;
+        return new PromotionSafetyHandle(confirmedSafetyId, thumbSafetyId);
     }
 
     private void reconcileRolledBackPromotion(
-            Long assetId, String confirmedKey, String pendingThumbKey, String promotionToken) {
+            Long assetId, String confirmedKey, String pendingThumbKey, String promotionToken,
+            PromotionSafetyHandle safetyHandle) {
+        Long confirmedSafetyId = safetyHandle != null ? safetyHandle.confirmedSafetyOutboxId() : null;
+        Long thumbSafetyId = safetyHandle != null ? safetyHandle.thumbSafetyOutboxId() : null;
+
         try {
             s3Service.deleteFile(confirmedKey);
+            storageCleanupOutboxService.deleteOutboxIfNeverClaimedRequiresNew(confirmedSafetyId);
         } catch (Exception e) {
             log.warn("[Asset] 롤백된 confirmed GCS 객체 정리 실패 (outbox 이월) - assetId: {}, key: {}, error: {}",
                     assetId, confirmedKey, e.getMessage());
-            storageCleanupOutboxService.enqueueRequiresNew(confirmedKey, null, LocalDateTime.now());
+            storageCleanupOutboxService.expediteOrReEnqueueRequiresNew(confirmedSafetyId, confirmedKey);
         }
         if (pendingThumbKey != null && !pendingThumbKey.equals(confirmedKey)) {
             try {
                 s3Service.deleteFile(pendingThumbKey);
+                storageCleanupOutboxService.deleteOutboxIfNeverClaimedRequiresNew(thumbSafetyId);
             } catch (Exception e) {
                 log.warn("[Asset] 롤백된 고아 썸네일 GCS 객체 정리 실패 (outbox 이월) - assetId: {}, key: {}, error: {}",
                         assetId, pendingThumbKey, e.getMessage());
-                storageCleanupOutboxService.enqueueRequiresNew(pendingThumbKey, null, LocalDateTime.now());
+                storageCleanupOutboxService.expediteOrReEnqueueRequiresNew(thumbSafetyId, pendingThumbKey);
             }
         }
         // 시도별 고유 키를 사용하므로 outbox 이월 여부와 무관하게 이전 토큰·lease를 즉시 해제해 재시도를 허용한다.
@@ -660,9 +718,42 @@ public class AssetsServiceImpl implements AssetsService {
     @Scheduled(fixedRate = 300000)
     public void cleanupFailedUploadAssets() {
         reconcilePendingPromotions();
+        reconcileExpiredPendingAssets();
         reconcileFailedAssets();
         reconcileActiveStagingCleanups();
         storageCleanupOutboxService.processDueOutboxItems();
+    }
+
+    private void reconcileExpiredPendingAssets() {
+        LocalDateTime now = LocalDateTime.now();
+        LocalDateTime cutoff = now.minusMinutes(PENDING_CONFIRM_GRACE_MINUTES);
+        List<Asset> expired = assetRepository.findExpiredPendingAssets(cutoff, now);
+        for (Asset candidate : expired) {
+            try {
+                executeRequiresNew(() -> expireSinglePendingAsset(candidate.getNoteId(), candidate.getId()));
+            } catch (Exception e) {
+                log.warn("[Asset] 만료 PENDING 예약 수거 실패 - assetId: {}, error: {}",
+                        candidate.getId(), e.getMessage());
+            }
+        }
+    }
+
+    private boolean expireSinglePendingAsset(Long noteId, Long assetId) {
+        noteRepository.lockByIdForNoKeyUpdate(noteId);
+        LocalDateTime now = LocalDateTime.now();
+        return assetRepository.findById(assetId)
+                .filter(a -> a.getStatus() == AssetStatus.PENDING)
+                .filter(a -> isPendingConfirmWindowExpired(a, now))
+                .filter(a -> a.getPromotionClaimedUntil() == null || a.getPromotionClaimedUntil().isBefore(now))
+                .map(a -> {
+                    List<StorageCleanupOutboxService.CleanupTarget> targets =
+                            storageCleanupOutboxService.collectTargets(List.of(a));
+                    assetRepository.delete(a);
+                    assetRepository.flush();
+                    storageCleanupOutboxService.enqueueAndScheduleAfterCommit(targets);
+                    return true;
+                })
+                .orElse(false);
     }
 
     private void reconcilePendingPromotions() {

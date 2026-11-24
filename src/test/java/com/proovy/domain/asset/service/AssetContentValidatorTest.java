@@ -477,6 +477,7 @@ class AssetContentValidatorTest {
         ReflectionTestUtils.setField(pending, "id", 88L);
 
         when(assetRepo.findById(88L)).thenReturn(Optional.of(pending));
+        when(outboxService.deleteOutboxIfNeverClaimedInCurrentTx(any())).thenReturn(true);
         when(assetRepo.claimPromotionIntentIfAvailable(
                 eq(88L), any(), any(), eq(stagingKey), eq(77L), any(), any(), any()))
                 .thenAnswer(inv -> {
