@@ -107,6 +107,7 @@ class AssetsConfirmPostgresTest {
     @Autowired StorageCleanupOutboxRepository outboxRepository;
     @Autowired StorageService storageService;
     @Autowired NoteService noteService;
+    @Autowired com.proovy.global.infra.thumbnail.ThumbnailService thumbnailService;
     @Autowired com.proovy.domain.run.snapshot.JdbcRunSnapshotSources snapshotSources;
     @Autowired MockMvc mockMvc;
     @Autowired PlatformTransactionManager transactionManager;
@@ -429,6 +430,16 @@ class AssetsConfirmPostgresTest {
             assertThat(finalized.getStatus()).isEqualTo(AssetStatus.ACTIVE);
             assertThat(finalized.getObjectKey()).startsWith(sha1Prefix);
             assertThat(finalized.getPendingConfirmedObjectKey()).isNull();
+
+            // 선행 ACTIVE 원본과 썸네일은 outbox에 들어가지 않으며 sweep 후에도 유지된다
+            assertThat(outboxRepository.findAll())
+                    .extracting("objectKey")
+                    .doesNotContain(finalized.getObjectKey(), finalized.getThumbnailObjectKey());
+            assetsService.cleanupFailedUploadAssets();
+            verify(gcsService, never()).deleteFile(finalized.getObjectKey());
+            if (finalized.getThumbnailObjectKey() != null) {
+                verify(gcsService, never()).deleteFile(finalized.getThumbnailObjectKey());
+            }
         } finally {
             allowFirstToFinish.countDown();
             executor.shutdownNow();
@@ -831,6 +842,81 @@ class AssetsConfirmPostgresTest {
         assertThat(afterStale.getStatus()).isEqualTo(AssetStatus.PENDING);
         assertThat(afterStale.getObjectKey()).isEqualTo(stagingKey);
         assetRepository.deleteById(pending.getId());
+    }
+
+    @Test
+    void asyncThumbnailOutboxClaimAndLinkAreMutuallyExclusive() {
+        Asset active = assetRepository.saveAndFlush(Asset.builder()
+                .userId(ALICE)
+                .noteId(ALICE_NOTE)
+                .fileName("async-thumb.pdf")
+                .fileSize(1024L)
+                .mimeType("application/pdf")
+                .objectKey("users/1001/notes/2001/confirmed/uuid-at_async-thumb.pdf")
+                .source(Asset.AssetSource.upload)
+                .status(AssetStatus.ACTIVE)
+                .build());
+        String thumbKey = "users/1001/notes/2001/thumbnails/uuid-at-12345678_thumb.jpg";
+
+        try {
+            Long safetyOutboxId = thumbnailService.claimAsyncThumbnailIntentWithSafetyOutbox(active.getId(), thumbKey);
+            assertThat(safetyOutboxId).isNotNull();
+
+            // 정리 워커가 먼저 안전망 outbox를 선점한 상황 재현
+            jdbcTemplate.update(
+                    "UPDATE storage_cleanup_outbox SET not_before = ?, claimed_until = ?, claim_token = ? WHERE id = ?",
+                    java.sql.Timestamp.valueOf(LocalDateTime.now().minusSeconds(10)),
+                    java.sql.Timestamp.valueOf(LocalDateTime.now().plusMinutes(2)),
+                    "worker-claim-token",
+                    safetyOutboxId);
+
+            // 선점된 outbox가 있으면 썸네일 연결은 거부되고 ACTIVE thumbnailObjectKey에 연결되지 않는다
+            assertThatThrownBy(() -> thumbnailService.updateAssetThumbnail(active.getId(), thumbKey, safetyOutboxId))
+                    .isInstanceOf(BusinessException.class)
+                    .extracting(e -> ((BusinessException) e).getErrorCode())
+                    .isEqualTo(ErrorCode.ASSET4091);
+
+            Asset after = assetRepository.findById(active.getId()).orElseThrow();
+            assertThat(after.getThumbnailObjectKey()).isNull();
+        } finally {
+            jdbcTemplate.update("DELETE FROM storage_cleanup_outbox WHERE object_key = ?", thumbKey);
+            assetRepository.deleteById(active.getId());
+        }
+    }
+
+    @Test
+    void oldPendingPdfRefreshesUpdatedAtOnActivationAndSurvivesOcrTimeoutSweep() throws Exception {
+        byte[] pdfBytes = createSimplePdf(1);
+        String stagingKey = "users/1001/notes/2001/assets/uuid-old_pending.pdf";
+        Asset oldPending = assetRepository.saveAndFlush(Asset.builder()
+                .userId(ALICE)
+                .noteId(ALICE_NOTE)
+                .fileName("old-pending.pdf")
+                .fileSize((long) pdfBytes.length)
+                .mimeType("application/pdf")
+                .objectKey(stagingKey)
+                .source(Asset.AssetSource.upload)
+                .status(AssetStatus.PENDING)
+                .build());
+
+        jdbcTemplate.update(
+                "UPDATE assets SET updated_at = ? WHERE id = ?",
+                java.sql.Timestamp.valueOf(LocalDateTime.now().minusHours(2)),
+                oldPending.getId());
+
+        when(gcsService.readFileBytesBoundedPinned(eq(stagingKey), anyLong(), eq(ErrorCode.ASSET4002)))
+                .thenReturn(new GcsService.PinnedBlobBytes(pdfBytes, 501L));
+
+        try {
+            assetsService.confirmUpload(ALICE, oldPending.getId());
+            assetsService.markTimedOutOcrAsFailed();
+
+            Asset confirmed = assetRepository.findById(oldPending.getId()).orElseThrow();
+            assertThat(confirmed.getStatus()).isEqualTo(AssetStatus.ACTIVE);
+            assertThat(confirmed.getOcrStatus()).isEqualTo(Asset.OcrStatus.processing);
+        } finally {
+            assetRepository.deleteById(oldPending.getId());
+        }
     }
 
     @Test

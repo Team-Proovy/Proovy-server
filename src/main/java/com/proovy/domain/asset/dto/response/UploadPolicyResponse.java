@@ -71,6 +71,7 @@ public class UploadPolicyResponse {
         private int maxPdfPages;
         private long maxPdfSizeBytes;
         private long maxImageSizeBytes;
+        private long maxImagePixels;
     }
 
     public static UploadPolicyResponse current() {
@@ -79,7 +80,8 @@ public class UploadPolicyResponse {
                 DEFAULT_TURN_MAX_TOTAL_BYTES,
                 DEFAULT_TURN_MAX_PDF_PAGES,
                 AssetContentValidator.PDF_MAX_BYTES,
-                AssetContentValidator.IMAGE_MAX_BYTES);
+                AssetContentValidator.IMAGE_MAX_BYTES,
+                AssetContentValidator.IMAGE_MAX_PIXELS);
     }
 
     public static UploadPolicyResponse from(RunSnapshotProperties properties) {
@@ -87,12 +89,13 @@ public class UploadPolicyResponse {
             return current();
         }
         RunSnapshotProperties.TurnAttachmentPolicy ta = properties.turnAttachments();
-        int clampedCount = Math.max(1, Math.min(ta.maxCount(), BrowserRunContract.TURN_ATTACHMENT_IDS_WIRE_MAX));
-        long clampedTotalBytes = Math.max(1L, ta.maxTotalSize().toBytes());
-        int clampedPdfPages = Math.max(1, Math.min(ta.maxPdfPages(), AssetContentValidator.PDF_MAX_PAGES));
-        long clampedPdfBytes = Math.max(1L, Math.min(ta.maxPdfSize().toBytes(), AssetContentValidator.PDF_MAX_BYTES));
-        long clampedImageBytes = Math.max(1L, Math.min(ta.maxImageSize().toBytes(), AssetContentValidator.IMAGE_MAX_BYTES));
-        return build(clampedCount, clampedTotalBytes, clampedPdfPages, clampedPdfBytes, clampedImageBytes);
+        return build(
+                ta.effectiveMaxCount(),
+                ta.effectiveMaxTotalSizeBytes(),
+                ta.effectiveMaxPdfPages(),
+                ta.effectiveMaxPdfSizeBytes(),
+                ta.effectiveMaxImageSizeBytes(),
+                ta.effectiveMaxImagePixels());
     }
 
     private static UploadPolicyResponse build(
@@ -100,7 +103,8 @@ public class UploadPolicyResponse {
             long maxTurnTotalBytes,
             int maxTurnPdfPages,
             long maxTurnPdfBytes,
-            long maxTurnImageBytes) {
+            long maxTurnImageBytes,
+            long maxTurnImagePixels) {
         return UploadPolicyResponse.builder()
                 .allowedMimeTypes(Arrays.stream(AllowedMimeType.values())
                         .map(AllowedMimeType::getMimeType)
@@ -125,6 +129,7 @@ public class UploadPolicyResponse {
                         .maxPdfPages(maxTurnPdfPages)
                         .maxPdfSizeBytes(maxTurnPdfBytes)
                         .maxImageSizeBytes(maxTurnImageBytes)
+                        .maxImagePixels(maxTurnImagePixels)
                         .build())
                 .noteStorageLimitBytes(AssetsServiceImpl.NOTE_STORAGE_LIMIT)
                 .build();

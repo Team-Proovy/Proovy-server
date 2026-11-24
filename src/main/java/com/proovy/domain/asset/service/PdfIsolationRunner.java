@@ -169,13 +169,16 @@ public final class PdfIsolationRunner {
                 process.destroyForcibly();
                 process.waitFor(2, TimeUnit.SECONDS);
                 stdinWriter.interrupt();
-                log.warn("[PdfIsolation] 워커 단일 deadline 초과 ({}s) - mode: {}", timeoutSeconds, mode);
-                throw new BusinessException(ErrorCode.ASSET4002);
+                log.warn("[PdfIsolation] 워커 실행/전송 deadline 초과 ({}s, 재시도 가능 오류로 보존) - mode: {}",
+                        timeoutSeconds, mode);
+                // 시작/전송 지연 타임아웃은 파일 검증 거부가 아니므로 PENDING 보존을 위해 COMMON500 반환
+                throw new BusinessException(ErrorCode.COMMON500);
             }
 
-            stdinWriter.join(1_000);
-            stdoutReader.join(1_000);
-            stderrReader.join(1_000);
+            long joinDeadlineMs = Math.max(100L, TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime()));
+            stdinWriter.join(Math.min(1_000L, joinDeadlineMs));
+            stdoutReader.join(Math.min(1_000L, joinDeadlineMs));
+            stderrReader.join(Math.min(1_000L, joinDeadlineMs));
 
             int exitCode = process.exitValue();
             if (exitCode == 0) {
@@ -209,6 +212,11 @@ public final class PdfIsolationRunner {
         } finally {
             if (process != null && process.isAlive()) {
                 process.destroyForcibly();
+                try {
+                    process.waitFor(1, TimeUnit.SECONDS);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                }
             }
             if (outputFile != null) {
                 try {

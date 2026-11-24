@@ -229,6 +229,9 @@ public class AssetsServiceImpl implements AssetsService {
 
         // Note 행 잠금(FOR NO KEY UPDATE)으로 동일 Note의 동시 발급·확정·삭제·썸네일 쓰기를 직렬화한다.
         noteRepository.lockByIdForNoKeyUpdate(asset.getNoteId());
+        if (entityManager != null) {
+            entityManager.clear();
+        }
         asset = assetRepository.findById(assetId)
                 .orElseThrow(() -> new BusinessException(ErrorCode.ASSET4041));
         if (asset.getStatus() == AssetStatus.ACTIVE) {
@@ -262,16 +265,7 @@ public class AssetsServiceImpl implements AssetsService {
             throw e;
         }
 
-        // 4.5. 이전 만료 시도의 잔여 intent 키가 있다면 먼저 outbox에 보존한 뒤, REQUIRES_NEW로 새 토큰·lease를 원자 선점한다.
-        if (asset.getPendingConfirmedObjectKey() != null) {
-            storageCleanupOutboxService.enqueueRequiresNew(
-                    asset.getPendingConfirmedObjectKey(), null, LocalDateTime.now());
-        }
-        if (asset.getPendingThumbnailObjectKey() != null) {
-            storageCleanupOutboxService.enqueueRequiresNew(
-                    asset.getPendingThumbnailObjectKey(), null, LocalDateTime.now());
-        }
-
+        // 4.5. REQUIRES_NEW 단일 트랜잭션 안에서 이전 시도 만료 확인·이전 키 outbox 인계·새 토큰/lease 선점을 원자 처리한다.
         final String promotionToken = UUID.randomUUID().toString();
         final String attemptSuffix = promotionToken.substring(0, 8);
         final String confirmedS3Key = buildConfirmedS3Key(stagingS3Key, validated.sha256(), attemptSuffix);
@@ -296,10 +290,11 @@ public class AssetsServiceImpl implements AssetsService {
             TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
                 @Override
                 public void afterCompletion(int status) {
-                    if (status != TransactionSynchronization.STATUS_COMMITTED) {
+                    if (status == TransactionSynchronization.STATUS_ROLLED_BACK) {
                         reconcileRolledBackPromotion(
                                 assetIdRef, confirmedS3Key, expectedPendingThumbnailKey, promotionToken);
                     }
+                    // STATUS_UNKNOWN(커밋 결과 불명확) 시 즉시 삭제하지 않고 reconciler가 DB ACTIVE 여부를 확인한 뒤 정리한다.
                 }
             });
         }
@@ -534,11 +529,28 @@ public class AssetsServiceImpl implements AssetsService {
             Long assetId, String confirmedKey, String stagingKey, Long stagingGeneration,
             String promotionToken, LocalDateTime claimedUntil, String pendingThumbnailKey) {
         LocalDateTime now = LocalDateTime.now();
+        Asset current = assetRepository.findById(assetId)
+                .orElseThrow(() -> new BusinessException(ErrorCode.ASSET4091));
+        if (current.getStatus() != AssetStatus.PENDING) {
+            throw new BusinessException(ErrorCode.ASSET4091);
+        }
+        if (current.getPromotionClaimedUntil() != null && !current.getPromotionClaimedUntil().isBefore(now)) {
+            throw new BusinessException(ErrorCode.ASSET4091);
+        }
+        String prevConfirmed = current.getPendingConfirmedObjectKey();
+        String prevThumb = current.getPendingThumbnailObjectKey();
         int updated = assetRepository.claimPromotionIntentIfAvailable(
                 assetId, confirmedKey, pendingThumbnailKey, stagingKey, stagingGeneration,
                 promotionToken, now, claimedUntil);
         if (updated == 0) {
             throw new BusinessException(ErrorCode.ASSET4091);
+        }
+        // 선점 성공이 확정된 동일 트랜잭션 안에서만 만료된 이전 시도 키를 outbox에 인계한다.
+        if (prevConfirmed != null) {
+            storageCleanupOutboxService.enqueueInCurrentTx(prevConfirmed, null, now);
+        }
+        if (prevThumb != null) {
+            storageCleanupOutboxService.enqueueInCurrentTx(prevThumb, null, now);
         }
         return true;
     }

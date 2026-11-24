@@ -33,6 +33,11 @@ public interface StorageCleanupOutboxRepository extends JpaRepository<StorageCle
     int deleteIfOwned(@Param("id") Long id, @Param("token") String token);
 
     @Modifying(clearAutomatically = true, flushAutomatically = true)
+    @Query("DELETE FROM StorageCleanupOutbox o " +
+           "WHERE o.id = :id AND (o.claimedUntil IS NULL OR o.claimedUntil <= :now)")
+    int deleteIfNotClaimed(@Param("id") Long id, @Param("now") LocalDateTime now);
+
+    @Modifying(clearAutomatically = true, flushAutomatically = true)
     @Query("UPDATE StorageCleanupOutbox o " +
            "SET o.attempts = o.attempts + 1, " +
            "    o.claimedUntil = NULL, " +

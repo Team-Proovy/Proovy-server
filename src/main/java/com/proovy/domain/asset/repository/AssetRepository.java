@@ -172,7 +172,13 @@ public interface AssetRepository extends JpaRepository<Asset, Long> {
     int clearPendingPromotionIfTokenMatches(@Param("assetId") Long assetId, @Param("token") String token);
 
     /**
+     * 특정 썸네일 키가 현재 어떤 Asset의 활성 thumbnailObjectKey로 연결되어 있는지 확인한다.
+     */
+    boolean existsByThumbnailObjectKey(String thumbnailObjectKey);
+
+    /**
      * 승격 최종화: PENDING + promotionToken + 유효 lease 조건을 만족할 때만 ATOMIC하게 ACTIVE로 전이한다.
+     * updatedAt도 함께 갱신해 오래된 PENDING이 OCR 타임아웃 대상으로 오인되지 않도록 한다.
      */
     @Modifying(clearAutomatically = true, flushAutomatically = true)
     @Query("UPDATE Asset a " +
@@ -185,6 +191,7 @@ public interface AssetRepository extends JpaRepository<Asset, Long> {
            "    a.pixelHeight = :pixelHeight, " +
            "    a.pixelCount = :pixelCount, " +
            "    a.ocrStatus = com.proovy.domain.asset.entity.Asset$OcrStatus.processing, " +
+           "    a.updatedAt = :now, " +
            "    a.pendingConfirmedObjectKey = NULL, " +
            "    a.pendingThumbnailObjectKey = NULL, " +
            "    a.promotionToken = NULL, " +

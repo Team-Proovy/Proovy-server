@@ -276,21 +276,31 @@ class AssetContentValidatorTest {
         assertThat(policy.getTurnAttachment().getMaxTotalSizeBytes()).isEqualTo(30L * 1024 * 1024);
         assertThat(policy.getTurnAttachment().getMaxPdfPages()).isEqualTo(50);
 
-        // 런타임 설정 오버라이드 시에도 wire/업로드 상한(10개, 100쪽, PDF 20MB, 이미지 15MB) 내로 클램핑된다
+        // 런타임 설정 오버라이드 시에도 wire/업로드 상한(10개, 100쪽, PDF 20MB, 이미지 15MB) 내로 클램핑되고, 0 이하 설정은 기동 시 거부된다
+        var overriddenPolicy = new com.proovy.domain.run.snapshot.RunSnapshotProperties.TurnAttachmentPolicy(
+                25,
+                org.springframework.util.unit.DataSize.ofMegabytes(30),
+                org.springframework.util.unit.DataSize.ofMegabytes(50),
+                200,
+                org.springframework.util.unit.DataSize.ofMegabytes(30),
+                50_000_000L);
         var overridden = mock(com.proovy.domain.run.snapshot.RunSnapshotProperties.class);
-        when(overridden.turnAttachments()).thenReturn(
-                new com.proovy.domain.run.snapshot.RunSnapshotProperties.TurnAttachmentPolicy(
-                        25,
-                        org.springframework.util.unit.DataSize.ofMegabytes(30),
-                        org.springframework.util.unit.DataSize.ofMegabytes(50),
-                        200,
-                        org.springframework.util.unit.DataSize.ofMegabytes(30),
-                        40_000_000L));
+        when(overridden.turnAttachments()).thenReturn(overriddenPolicy);
         UploadPolicyResponse clamped = UploadPolicyResponse.from(overridden);
         assertThat(clamped.getTurnAttachment().getMaxAttachmentsPerTurn()).isEqualTo(10);
         assertThat(clamped.getTurnAttachment().getMaxPdfPages()).isEqualTo(100);
         assertThat(clamped.getTurnAttachment().getMaxPdfSizeBytes()).isEqualTo(AssetContentValidator.PDF_MAX_BYTES);
         assertThat(clamped.getTurnAttachment().getMaxImageSizeBytes()).isEqualTo(AssetContentValidator.IMAGE_MAX_BYTES);
+        assertThat(clamped.getTurnAttachment().getMaxImagePixels()).isEqualTo(AssetContentValidator.IMAGE_MAX_PIXELS);
+
+        assertThatThrownBy(() -> new com.proovy.domain.run.snapshot.RunSnapshotProperties.TurnAttachmentPolicy(
+                0,
+                org.springframework.util.unit.DataSize.ofMegabytes(30),
+                org.springframework.util.unit.DataSize.ofMegabytes(20),
+                50,
+                org.springframework.util.unit.DataSize.ofMegabytes(15),
+                40_000_000L))
+                .isInstanceOf(IllegalArgumentException.class);
     }
 
     @Test

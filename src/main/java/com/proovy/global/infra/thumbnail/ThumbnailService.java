@@ -178,8 +178,9 @@ public class ThumbnailService {
                 return;
             }
 
-            // 4. 썸네일 S3 키 생성 및 Note 잠금 하에 안전망 outbox 등록 (삭제/크래시/모호한 쓰기 오류 대비)
-            thumbnailS3Key = generateThumbnailS3Key(s3Key);
+            // 4. 시도별 고유 썸네일 S3 키 생성 및 Note 잠금 하에 안전망 outbox 등록 (삭제/크래시/모호한 쓰기 오류 대비)
+            String attemptSuffix = java.util.UUID.randomUUID().toString().substring(0, 8);
+            thumbnailS3Key = generateThumbnailS3Key(s3Key, attemptSuffix);
             safetyOutboxId = getSelf().claimAsyncThumbnailIntentWithSafetyOutbox(assetId, thumbnailS3Key);
             if (safetyOutboxId == null && noteRepository != null) {
                 log.info("[Thumbnail] 자산이 이미 삭제/비활성 상태라 썸네일 업로드를 중단 - assetId: {}", assetId);
@@ -405,6 +406,10 @@ public class ThumbnailService {
      * → users/{userId}/notes/{noteId}/thumbnails/{uuid}_thumb.jpg
      */
     public static String generateThumbnailS3Key(String originalS3Key) {
+        return generateThumbnailS3Key(originalS3Key, null);
+    }
+
+    public static String generateThumbnailS3Key(String originalS3Key, String attemptSuffix) {
         String[] parts = originalS3Key.split("/");
         if (parts.length < 5) {
             throw new IllegalArgumentException("잘못된 S3 키 형식: " + originalS3Key);
@@ -413,10 +418,13 @@ public class ThumbnailService {
         // UUID 추출 (파일명에서 첫 번째 '_' 앞부분)
         String fileName = parts[parts.length - 1];
         String uuid = fileName.split("_")[0];
+        String leaf = (attemptSuffix != null && !attemptSuffix.isBlank())
+                ? uuid + "-" + attemptSuffix + "_thumb.jpg"
+                : uuid + "_thumb.jpg";
 
-        // users/{userId}/notes/{noteId}/thumbnails/{uuid}_thumb.jpg
-        return String.format("%s/%s/%s/%s/thumbnails/%s_thumb.jpg",
-                parts[0], parts[1], parts[2], parts[3], uuid);
+        // users/{userId}/notes/{noteId}/thumbnails/{uuid}[ -attempt ]_thumb.jpg
+        return String.format("%s/%s/%s/%s/thumbnails/%s",
+                parts[0], parts[1], parts[2], parts[3], leaf);
     }
 
     /**
@@ -444,12 +452,17 @@ public class ThumbnailService {
         if (locked.getStatus() != AssetStatus.ACTIVE) {
             throw new BusinessException(ErrorCode.ASSET4041);
         }
+        if (safetyOutboxId != null && safetyOutboxId > 0 && storageCleanupOutboxService != null) {
+            boolean outboxRemoved = storageCleanupOutboxService.deleteOutboxIfNotClaimedInCurrentTx(safetyOutboxId);
+            if (!outboxRemoved) {
+                log.warn("[Thumbnail] 안전망 outbox가 이미 정리 워커에 선점되어 썸네일 연결을 중단 - assetId: {}, outboxId: {}",
+                        assetId, safetyOutboxId);
+                throw new BusinessException(ErrorCode.ASSET4091);
+            }
+        }
         locked.updateThumbnail(thumbnailS3Key);
         locked.clearPendingThumbnailObjectKey();
         assetRepository.save(locked);
-        if (safetyOutboxId != null && safetyOutboxId > 0 && storageCleanupOutboxService != null) {
-            storageCleanupOutboxService.deleteOutboxByIdInCurrentTx(safetyOutboxId);
-        }
         log.info("[Thumbnail] Asset 업데이트 완료 - assetId: {}, thumbnailS3Key: {}",
                 assetId, thumbnailS3Key);
     }

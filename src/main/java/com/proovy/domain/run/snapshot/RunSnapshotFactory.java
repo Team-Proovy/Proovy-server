@@ -250,15 +250,15 @@ public class RunSnapshotFactory {
         for (CurrentAttachment attachment : resolved) {
             total += attachment.byteSize();
             boolean withinItem = attachment.mime().isPdf()
-                    ? attachment.byteSize() <= policy.maxPdfSize().toBytes()
-                    && attachment.pageCount() != null && attachment.pageCount() <= policy.maxPdfPages()
-                    : attachment.byteSize() <= policy.maxImageSize().toBytes()
-                    && attachment.pixelCount() != null && attachment.pixelCount() <= policy.maxImagePixels();
+                    ? attachment.byteSize() <= policy.effectiveMaxPdfSizeBytes()
+                    && attachment.pageCount() != null && attachment.pageCount() <= policy.effectiveMaxPdfPages()
+                    : attachment.byteSize() <= policy.effectiveMaxImageSizeBytes()
+                    && attachment.pixelCount() != null && attachment.pixelCount() <= policy.effectiveMaxImagePixels();
             if (!withinItem) {
                 throw RunSnapshotRejectedException.referenceUnavailable();
             }
         }
-        if (resolved.size() > policy.maxCount() || total > policy.maxTotalSize().toBytes()) {
+        if (resolved.size() > policy.effectiveMaxCount() || total > policy.effectiveMaxTotalSizeBytes()) {
             throw RunSnapshotRejectedException.referenceUnavailable();
         }
     }

@@ -3,6 +3,7 @@ package com.proovy.domain.asset.service;
 import com.proovy.domain.asset.entity.Asset;
 import com.proovy.domain.asset.entity.AssetStatus;
 import com.proovy.domain.asset.entity.StorageCleanupOutbox;
+import com.proovy.domain.asset.repository.AssetRepository;
 import com.proovy.domain.asset.repository.StorageCleanupOutboxRepository;
 import com.proovy.global.infra.gcs.GcsService;
 import lombok.RequiredArgsConstructor;
@@ -34,6 +35,7 @@ public class StorageCleanupOutboxService {
     private static final int RETRY_DELAY_SECONDS = 60;
 
     private final StorageCleanupOutboxRepository outboxRepository;
+    private final AssetRepository assetRepository;
     private final GcsService gcsService;
     private final PlatformTransactionManager transactionManager;
 
@@ -163,10 +165,11 @@ public class StorageCleanupOutboxService {
         return saved.getId();
     }
 
-    public void deleteOutboxByIdInCurrentTx(Long outboxId) {
-        if (outboxId != null) {
-            outboxRepository.deleteById(outboxId);
+    public boolean deleteOutboxIfNotClaimedInCurrentTx(Long outboxId) {
+        if (outboxId == null) {
+            return true;
         }
+        return outboxRepository.deleteIfNotClaimed(outboxId, LocalDateTime.now()) > 0;
     }
 
     public void expediteRequiresNew(Long outboxId) {
@@ -198,6 +201,11 @@ public class StorageCleanupOutboxService {
             }
             String token = UUID.randomUUID().toString();
             Boolean claimed = executeRequiresNew(() -> {
+                if (assetRepository != null && assetRepository.existsByThumbnailObjectKey(item.getObjectKey())) {
+                    // 이미 ACTIVE 자산의 썸네일로 연결 완료된 키는 안전망 outbox에서 제거하고 GCS 삭제하지 않는다.
+                    outboxRepository.deleteById(id);
+                    return false;
+                }
                 LocalDateTime now = LocalDateTime.now();
                 return outboxRepository.claimIfDue(id, token, now, now.plusSeconds(CLAIM_SECONDS)) > 0;
             });
