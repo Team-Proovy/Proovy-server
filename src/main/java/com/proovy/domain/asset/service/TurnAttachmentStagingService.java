@@ -4,8 +4,8 @@ import com.proovy.domain.asset.entity.Asset;
 import com.proovy.domain.asset.entity.AssetPurpose;
 import com.proovy.domain.asset.entity.AssetStatus;
 import com.proovy.domain.asset.repository.AssetRepository;
-import com.proovy.domain.run.admission.RunAdmissionRejectedException;
 import com.proovy.domain.run.snapshot.RunSnapshotProperties;
+import com.proovy.global.exception.BusinessException;
 import com.proovy.global.response.ErrorCode;
 import java.sql.Timestamp;
 import java.time.Clock;
@@ -183,7 +183,7 @@ public class TurnAttachmentStagingService {
                     runId, userMessageId, nowTs,
                     attachmentId, userId, noteId, nowTs, userId, noteId);
             if (bound.isEmpty()) {
-                throw RunAdmissionRejectedException.of(ErrorCode.RUN4221);
+                throw new BusinessException(ErrorCode.RUN4221);
             }
             BoundStagingRow row = bound.getFirst();
             jdbc.update("""

@@ -218,7 +218,7 @@ class TurnAttachmentAdmissionPostgresTest {
                 UUID.randomUUID().toString(), String.valueOf(BOB_NOTE), "잔액 충전 후 재접수", null,
                 List.of(), List.of(), List.of(bobAttachmentId.toString()), null);
         RunAdmission bobAdmitted = admissionTransaction.admit(BOB, bobRetryReq, BrowserRequestFingerprint.of(bobRetryReq));
-        assertThat(bobAdmitted.run().getId()).isNotNull();
+        assertThat(bobAdmitted.runId()).isNotNull();
 
         // 정상 접수 + 동일 requestId replay
         String reqId = UUID.randomUUID().toString();
@@ -228,7 +228,7 @@ class TurnAttachmentAdmissionPostgresTest {
         BrowserRequestFingerprint fp = BrowserRequestFingerprint.of(validReq);
         RunAdmission admission = admissionTransaction.admit(ALICE, validReq, fp);
         RunAdmission replayed = admissionTransaction.admit(ALICE, validReq, fp);
-        assertThat(replayed.run().getId()).isEqualTo(admission.run().getId());
+        assertThat(replayed.runId()).isEqualTo(admission.runId());
 
         // 귀속 후 상세 조회에서는 소비된 attachmentId가 더 이상 노출되지 않는다
         assertThat(assetsService.getAssetDetail(ALICE, pdfAsset.getId()).getAttachmentId()).isNull();
@@ -241,7 +241,7 @@ class TurnAttachmentAdmissionPostgresTest {
                 .isEqualTo(ErrorCode.ASSET4092);
 
         // RUNNING 전이(started_at 포함) 후 서명 URL 발급 검증
-        AiRun run = aiRunRepository.findById(admission.run().getId()).orElseThrow();
+        AiRun run = aiRunRepository.findById(admission.runId()).orElseThrow();
         jdbc.update(
                 "UPDATE ai_runs SET status = 'RUNNING', attempt = 1, fence_token = 'fence-1', started_at = now() WHERE run_id = ?",
                 run.getId());

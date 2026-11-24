@@ -27,6 +27,7 @@ import com.proovy.domain.usage.exception.InsufficientUsageBalanceException;
 import com.proovy.domain.usage.exception.RequestUsageConflictException;
 import com.proovy.domain.usage.service.RequestUsageService;
 import com.proovy.domain.user.entity.User;
+import com.proovy.global.exception.BusinessException;
 import com.proovy.global.response.ErrorCode;
 import jakarta.persistence.EntityManager;
 import java.sql.Timestamp;
@@ -183,7 +184,11 @@ public class RunAdmissionTransaction {
         AiRun run = aiRunRepository.saveAndFlush(snapshot.toPendingRun(userMessageId, assistantMessageId, now));
         if (request.turnAttachmentIds() != null && !request.turnAttachmentIds().isEmpty()) {
             List<UUID> attachmentIds = request.turnAttachmentIds().stream().map(UUID::fromString).toList();
-            turnAttachmentStagingService.bindToRun(runId, userMessageId, userId, noteId, attachmentIds, now);
+            try {
+                turnAttachmentStagingService.bindToRun(runId, userMessageId, userId, noteId, attachmentIds, now);
+            } catch (BusinessException e) {
+                throw RunAdmissionRejectedException.of(e.getErrorCode());
+            }
         }
 
         List<RunAssetDependency> dependencies = snapshot.assetDependencies(now);
