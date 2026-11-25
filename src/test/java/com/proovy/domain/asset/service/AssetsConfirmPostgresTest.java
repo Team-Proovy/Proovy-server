@@ -28,6 +28,7 @@ import com.proovy.domain.storage.dto.request.BulkDeleteRequest;
 import com.proovy.domain.storage.service.StorageService;
 import com.proovy.global.exception.BusinessException;
 import com.proovy.global.infra.gcs.GcsService;
+import com.proovy.global.infra.thumbnail.ThumbnailService;
 import com.proovy.global.response.ErrorCode;
 import com.proovy.global.util.HashUtils;
 import com.proovy.support.db.PostgresTestDatabase;
@@ -104,7 +105,9 @@ class AssetsConfirmPostgresTest {
 
     @Autowired AssetsService assetsService;
     @Autowired AssetRepository assetRepository;
+    @Autowired com.proovy.domain.note.repository.NoteRepository noteRepository;
     @Autowired StorageCleanupOutboxRepository outboxRepository;
+    @Autowired StorageCleanupOutboxService storageCleanupOutboxService;
     @Autowired StorageService storageService;
     @Autowired NoteService noteService;
     @Autowired com.proovy.global.infra.thumbnail.ThumbnailService thumbnailService;
@@ -1134,6 +1137,451 @@ class AssetsConfirmPostgresTest {
         assertThat(outboxRepository.findAll())
                 .extracting("objectKey")
                 .doesNotContain(stagingKey);
+    }
+
+    @Test
+    void continuousReconciliationSweepsLateOrphansAfterLastOutboxSweepWithGenerationMatch() {
+        String activeConfirmed = "users/1001/notes/2001/confirmed/uuid-rec-active_ok.png";
+        String activeThumb = "users/1001/notes/2001/thumbnails/uuid-rec-active_thumb.jpg";
+        String inFlightConfirmed = "users/1001/notes/2001/confirmed/uuid-rec-inflight_ok.png";
+        String stagingKey = "users/1001/notes/2001/assets/uuid-rec-stage_ok.png";
+        String lateOrphanConfirmed = "users/1001/notes/2001/confirmed/uuid-rec-late1_ok.png";
+        String lateOrphanThumb = "users/1001/notes/2001/thumbnails/uuid-rec-late2_thumb.jpg";
+        String transientFailOrphan = "users/1001/notes/2001/confirmed/uuid-rec-late3_ok.png";
+
+        Asset active = Asset.builder()
+                .userId(ALICE)
+                .noteId(ALICE_NOTE)
+                .fileName("rec-active.png")
+                .fileSize(256L)
+                .mimeType("image/png")
+                .objectKey(activeConfirmed)
+                .source(Asset.AssetSource.upload)
+                .status(AssetStatus.ACTIVE)
+                .build();
+        active.updateThumbnail(activeThumb);
+        active = assetRepository.saveAndFlush(active);
+
+        Asset inFlight = Asset.builder()
+                .userId(ALICE)
+                .noteId(ALICE_NOTE)
+                .fileName("rec-inflight.png")
+                .fileSize(256L)
+                .mimeType("image/png")
+                .objectKey(stagingKey)
+                .source(Asset.AssetSource.upload)
+                .status(AssetStatus.PENDING)
+                .build();
+        inFlight.claimPromotionIntent(inFlightConfirmed, stagingKey, 700L, LocalDateTime.now().plusMinutes(5), null);
+        inFlight = assetRepository.saveAndFlush(inFlight);
+
+        java.time.Instant now = java.time.Instant.now();
+        when(gcsService.listObjects("users/")).thenReturn(java.util.List.of(
+                new GcsService.ListedBlob(activeConfirmed, 701L, now),
+                new GcsService.ListedBlob(activeThumb, 702L, now),
+                new GcsService.ListedBlob(inFlightConfirmed, 703L, now),
+                new GcsService.ListedBlob(stagingKey, 704L, now),
+                new GcsService.ListedBlob(lateOrphanConfirmed, 705L, now),
+                new GcsService.ListedBlob(lateOrphanThumb, 706L, now),
+                new GcsService.ListedBlob(transientFailOrphan, 707L, now)
+        ));
+        doThrow(new BusinessException(ErrorCode.COMMON500))
+                .when(gcsService).deleteFile(transientFailOrphan, 707L);
+
+        try {
+            assetsService.cleanupFailedUploadAssets();
+
+            // 마지막 outbox sweep 이후 콜백 없이 남은 늦은 승격·썸네일 고아 객체를 generation-match로 수거한다
+            verify(gcsService).deleteFile(lateOrphanConfirmed, 705L);
+            verify(gcsService).deleteFile(lateOrphanThumb, 706L);
+            verify(gcsService).deleteFile(transientFailOrphan, 707L);
+
+            // ACTIVE 원본/썸네일, 진행 중 intent, 클라이언트 staging 키는 절대 삭제하지 않는다
+            verify(gcsService, never()).deleteFile(activeConfirmed);
+            verify(gcsService, never()).deleteFile(activeConfirmed, 701L);
+            verify(gcsService, never()).deleteFile(activeThumb);
+            verify(gcsService, never()).deleteFile(activeThumb, 702L);
+            verify(gcsService, never()).deleteFile(inFlightConfirmed);
+            verify(gcsService, never()).deleteFile(inFlightConfirmed, 703L);
+            verify(gcsService, never()).deleteFile(stagingKey);
+            verify(gcsService, never()).deleteFile(stagingKey, 704L);
+
+            // 일시적 삭제 실패 고아 객체는 동일 generation으로 outbox에 영속 등록되어 후속 재시도된다
+            var queued = outboxRepository.findAll().stream()
+                    .filter(o -> transientFailOrphan.equals(o.getObjectKey()))
+                    .toList();
+            assertThat(queued).hasSize(1);
+            assertThat(queued.get(0).getGeneration()).isEqualTo(707L);
+        } finally {
+            jdbcTemplate.update("DELETE FROM storage_cleanup_outbox WHERE object_key = ?", transientFailOrphan);
+            assetRepository.deleteById(active.getId());
+            assetRepository.deleteById(inFlight.getId());
+        }
+    }
+
+    @Test
+    void uncertainConfirmedUploadPreservesDelayedSafetyOutboxEvenWhenRollbackDeleteReturnsNormally() throws Exception {
+        byte[] png = encodeTestPng(20, 20, Color.CYAN);
+        String stagingKey = "users/1001/notes/2001/assets/uuid-uncertain_ok.png";
+        String shaPrefix = "users/1001/notes/2001/confirmed/uuid-uncertain-" + HashUtils.sha256(png).substring(0, 16) + "-";
+
+        Asset pending = assetRepository.saveAndFlush(Asset.builder()
+                .userId(ALICE)
+                .noteId(ALICE_NOTE)
+                .fileName("uncertain.png")
+                .fileSize((long) png.length)
+                .mimeType("image/png")
+                .objectKey(stagingKey)
+                .source(Asset.AssetSource.upload)
+                .status(AssetStatus.PENDING)
+                .build());
+
+        when(gcsService.readFileBytesBoundedPinned(eq(stagingKey), anyLong(), eq(ErrorCode.ASSET4002)))
+                .thenReturn(new GcsService.PinnedBlobBytes(png, 811L));
+
+        java.util.concurrent.atomic.AtomicReference<String> firstKeyRef = new java.util.concurrent.atomic.AtomicReference<>();
+        doAnswer(inv -> {
+            String k = inv.getArgument(0);
+            if (firstKeyRef.compareAndSet(null, k)) {
+                // 원격 GCS에 요청은 전송됐으나 클라이언트에서 불명확한 네트워크 오류 발생
+                throw new BusinessException(ErrorCode.COMMON500);
+            }
+            return "https://example.test/" + k;
+        }).when(gcsService).uploadFile(org.mockito.ArgumentMatchers.argThat(k -> k.startsWith(shaPrefix)),
+                any(), eq((long) png.length), eq("image/png"));
+
+        try {
+            assertThatThrownBy(() -> assetsService.confirmUpload(ALICE, pending.getId()))
+                    .isInstanceOf(BusinessException.class)
+                    .extracting(e -> ((BusinessException) e).getErrorCode())
+                    .isEqualTo(ErrorCode.COMMON500);
+
+            String k1 = firstKeyRef.get();
+            assertThat(k1).isNotNull();
+            // 롤백 콜백에서 즉시 deleteFile(k1)이 정상(404) 반환했더라도 지연 안전망 outbox 행은 보존되어야 한다
+            verify(gcsService, times(1)).deleteFile(k1);
+            var preserved = outboxRepository.findAll().stream()
+                    .filter(o -> k1.equals(o.getObjectKey()))
+                    .toList();
+            assertThat(preserved).hasSize(1);
+            assertThat(preserved.get(0).getNotBefore()).isAfter(LocalDateTime.now().plusMinutes(1));
+
+            // 재시도는 새로운 k2로 ACTIVE 성공하고, 추후 k1 안전망 만기 시 k1만 수거되며 k2는 보존된다
+            var retryResp = assetsService.confirmUpload(ALICE, pending.getId());
+            Asset active = assetRepository.findById(retryResp.getAssetId()).orElseThrow();
+            assertThat(active.getStatus()).isEqualTo(AssetStatus.ACTIVE);
+            String k2 = active.getObjectKey();
+            assertThat(k2).isNotEqualTo(k1);
+
+            jdbcTemplate.update(
+                    "UPDATE storage_cleanup_outbox SET not_before = ? WHERE object_key = ?",
+                    java.sql.Timestamp.valueOf(LocalDateTime.now().minusSeconds(1)),
+                    k1);
+            assetsService.cleanupFailedUploadAssets();
+
+            verify(gcsService, times(2)).deleteFile(k1);
+            verify(gcsService, never()).deleteFile(k2);
+            assertThat(outboxRepository.findAll()).extracting("objectKey").doesNotContain(k1);
+        } finally {
+            jdbcTemplate.update("DELETE FROM storage_cleanup_outbox WHERE object_key LIKE ?",
+                    "users/1001/notes/2001/%uuid-uncertain%");
+            assetRepository.findById(pending.getId()).ifPresent(a -> assetRepository.deleteById(a.getId()));
+        }
+    }
+
+    @Test
+    void imageThumbnailFallbackPreservesUnreferencedThumbnailSafetyOutbox() throws Exception {
+        byte[] png = encodeTestPng(24, 24, Color.YELLOW);
+        String stagingKey = "users/1001/notes/2001/assets/uuid-fallback_ok.png";
+        String confirmedPrefix = "users/1001/notes/2001/confirmed/uuid-fallback-" + HashUtils.sha256(png).substring(0, 16) + "-";
+
+        Asset pending = assetRepository.saveAndFlush(Asset.builder()
+                .userId(ALICE)
+                .noteId(ALICE_NOTE)
+                .fileName("fallback.png")
+                .fileSize((long) png.length)
+                .mimeType("image/png")
+                .objectKey(stagingKey)
+                .source(Asset.AssetSource.upload)
+                .status(AssetStatus.PENDING)
+                .build());
+
+        when(gcsService.readFileBytesBoundedPinned(eq(stagingKey), anyLong(), eq(ErrorCode.ASSET4002)))
+                .thenReturn(new GcsService.PinnedBlobBytes(png, 822L));
+        when(gcsService.uploadFile(org.mockito.ArgumentMatchers.argThat(k -> k.startsWith(confirmedPrefix)),
+                any(), eq((long) png.length), eq("image/png")))
+                .thenReturn("https://example.test/confirmed");
+        // 동기 이미지 썸네일 업로드 시 불명확한 오류 발생 -> 확정 원본 fallback 커밋
+        doThrow(new BusinessException(ErrorCode.COMMON500))
+                .when(gcsService).uploadFile(org.mockito.ArgumentMatchers.argThat(k -> k.contains("/thumbnails/uuid-fallback-")),
+                        any(), anyLong(), eq("image/jpeg"));
+
+        try {
+            var resp = assetsService.confirmUpload(ALICE, pending.getId());
+            Asset active = assetRepository.findById(resp.getAssetId()).orElseThrow();
+            String confirmedKey = active.getObjectKey();
+            String expectedUnreferencedThumbKey = ThumbnailService.generateThumbnailS3Key(confirmedKey);
+
+            assertThat(active.getStatus()).isEqualTo(AssetStatus.ACTIVE);
+            assertThat(active.getThumbnailObjectKey()).isEqualTo(confirmedKey);
+
+            // confirmed 안전망은 제거되었지만, fallback으로 미참조된 썸네일 키의 안전망 outbox는 남아 있어야 한다
+            assertThat(outboxRepository.findAll()).extracting("objectKey")
+                    .doesNotContain(confirmedKey)
+                    .contains(expectedUnreferencedThumbKey);
+
+            // 만기 도래 시 미참조 썸네일 키만 수거되고 ACTIVE 원본은 보존된다
+            jdbcTemplate.update(
+                    "UPDATE storage_cleanup_outbox SET not_before = ? WHERE object_key = ?",
+                    java.sql.Timestamp.valueOf(LocalDateTime.now().minusSeconds(1)),
+                    expectedUnreferencedThumbKey);
+            assetsService.cleanupFailedUploadAssets();
+
+            verify(gcsService).deleteFile(expectedUnreferencedThumbKey);
+            verify(gcsService, never()).deleteFile(confirmedKey);
+            assertThat(outboxRepository.findAll()).extracting("objectKey")
+                    .doesNotContain(expectedUnreferencedThumbKey);
+        } finally {
+            jdbcTemplate.update("DELETE FROM storage_cleanup_outbox WHERE object_key LIKE ?",
+                    "users/1001/notes/2001/%uuid-fallback%");
+            assetRepository.findById(pending.getId()).ifPresent(a -> assetRepository.deleteById(a.getId()));
+        }
+    }
+
+    @Test
+    void asyncThumbnailCommitResponseLossPreservesActiveThumbnailWithoutDirectDelete() throws Exception {
+        byte[] png = encodeTestPng(30, 30, Color.PINK);
+        String confirmedKey = "users/1001/notes/2001/confirmed/uuid-commitloss_ok.png";
+        Asset active = assetRepository.saveAndFlush(Asset.builder()
+                .userId(ALICE)
+                .noteId(ALICE_NOTE)
+                .fileName("commitloss.png")
+                .fileSize((long) png.length)
+                .mimeType("image/png")
+                .objectKey(confirmedKey)
+                .source(Asset.AssetSource.upload)
+                .status(AssetStatus.ACTIVE)
+                .build());
+
+        when(gcsService.readFileBytesBounded(eq(confirmedKey), anyLong(), eq(ErrorCode.ASSET4002)))
+                .thenReturn(png);
+
+        java.util.concurrent.atomic.AtomicReference<String> committedThumbRef = new java.util.concurrent.atomic.AtomicReference<>();
+        org.springframework.context.ApplicationContext fakeCtx = org.mockito.Mockito.mock(
+                org.springframework.context.ApplicationContext.class);
+        ThumbnailService commitLossProxy = org.mockito.Mockito.mock(ThumbnailService.class);
+        when(fakeCtx.getBean(ThumbnailService.class)).thenReturn(commitLossProxy);
+
+        when(commitLossProxy.claimAsyncThumbnailSafetyHandle(eq(active.getId()), anyString()))
+                .thenAnswer(inv -> thumbnailService.claimAsyncThumbnailSafetyHandle(inv.getArgument(0), inv.getArgument(1)));
+        doAnswer(inv -> {
+            Long id = inv.getArgument(0);
+            String tKey = inv.getArgument(1);
+            Long pId = inv.getArgument(2);
+            Long fId = inv.getArgument(3);
+            // 실제 DB 트랜잭션이 ACTIVE 썸네일 연결과 안전망 제거를 커밋 완료한 직후 응답 유실 예외를 던진다
+            thumbnailService.updateAssetThumbnail(id, tKey, pId, fId);
+            committedThumbRef.set(tKey);
+            throw new org.springframework.transaction.TransactionSystemException("Simulated commit response loss");
+        }).when(commitLossProxy).updateAssetThumbnail(eq(active.getId()), anyString(), any(), any());
+
+        ThumbnailService runner = new ThumbnailService(
+                gcsService, assetRepository, noteRepository, storageCleanupOutboxService, fakeCtx);
+
+        try {
+            runner.generateThumbnailAsync(active.getId(), confirmedKey, "image/png");
+
+            String committedThumbKey = committedThumbRef.get();
+            assertThat(committedThumbKey).isNotNull();
+            Asset reloaded = assetRepository.findById(active.getId()).orElseThrow();
+            assertThat(reloaded.getThumbnailObjectKey()).isEqualTo(committedThumbKey);
+
+            // 커밋 응답 유실 catch 경로는 절대 직접 deleteFile을 호출하면 안 된다
+            verify(gcsService, never()).deleteFile(committedThumbKey);
+
+            // 후속 outbox sweep과 버킷 대조 역시 DB ACTIVE 참조를 확인하고 객체를 보존해야 한다
+            when(gcsService.listObjects("users/")).thenReturn(java.util.List.of(
+                    new GcsService.ListedBlob(committedThumbKey, 888L, java.time.Instant.now())));
+            assetsService.cleanupFailedUploadAssets();
+
+            verify(gcsService, never()).deleteFile(committedThumbKey);
+            verify(gcsService, never()).deleteFile(committedThumbKey, 888L);
+            assertThat(outboxRepository.findAll()).extracting("objectKey").doesNotContain(committedThumbKey);
+        } finally {
+            String tKey = committedThumbRef.get();
+            if (tKey != null) {
+                jdbcTemplate.update("DELETE FROM storage_cleanup_outbox WHERE object_key = ?", tKey);
+            }
+            assetRepository.deleteById(active.getId());
+        }
+    }
+
+    @Test
+    void confirmUploadCrossingGraceBoundaryWithLargerActualSizeDoesNotSelfReapOrDeadlock() throws Exception {
+        byte[] png = encodeTestPng(32, 32, Color.GRAY);
+        assertThat(png.length).isGreaterThan(10);
+
+        String abandonedKey = "users/1001/notes/2001/assets/uuid-grace-abandoned_500m.pdf";
+        Asset abandonedSibling = assetRepository.saveAndFlush(Asset.builder()
+                .userId(ALICE)
+                .noteId(ALICE_NOTE)
+                .fileName("abandoned-sibling.pdf")
+                .fileSize(500L * 1024 * 1024)
+                .mimeType("application/pdf")
+                .objectKey(abandonedKey)
+                .source(Asset.AssetSource.upload)
+                .status(AssetStatus.PENDING)
+                .uploadExpiresAt(LocalDateTime.now().minusMinutes(20))
+                .build());
+
+        String stagingKey = "users/1001/notes/2001/assets/uuid-grace-self_ok.png";
+        // 유예 만료 400ms 직전인 PENDING NOTE_ASSET (예약 크기 10B < 실제 PNG 크기)
+        Asset boundaryPending = assetRepository.saveAndFlush(Asset.builder()
+                .userId(ALICE)
+                .noteId(ALICE_NOTE)
+                .fileName("grace-self.png")
+                .fileSize(10L)
+                .mimeType("image/png")
+                .objectKey(stagingKey)
+                .source(Asset.AssetSource.upload)
+                .status(AssetStatus.PENDING)
+                .purpose(AssetPurpose.NOTE_ASSET)
+                .uploadExpiresAt(LocalDateTime.now().minusMinutes(15).plusSeconds(2))
+                .build());
+
+        when(gcsService.readFileBytesBoundedPinned(eq(stagingKey), anyLong(), eq(ErrorCode.ASSET4002)))
+                .thenAnswer(inv -> {
+                    // 읽기/검증 도중 실제 시계가 uploadExpiresAt + 15분 유예 경계를 통과한다
+                    Thread.sleep(2300L);
+                    return new GcsService.PinnedBlobBytes(png, 833L);
+                });
+
+        try {
+            var resp = assetsService.confirmUpload(ALICE, boundaryPending.getId());
+
+            Asset confirmed = assetRepository.findById(resp.getAssetId()).orElseThrow();
+            assertThat(confirmed.getStatus()).isEqualTo(AssetStatus.ACTIVE);
+            assertThat(confirmed.getFileSize()).isEqualTo((long) png.length);
+            // 동일 노트의 만료 형제 예약은 정상 수거되면서도, 자기 행은 수거/교착 없이 확정 완료된다
+            assertThat(assetRepository.findById(abandonedSibling.getId())).isEmpty();
+        } finally {
+            jdbcTemplate.update("DELETE FROM storage_cleanup_outbox WHERE object_key = ?", abandonedKey);
+            assetRepository.findById(abandonedSibling.getId()).ifPresent(a -> assetRepository.deleteById(a.getId()));
+            assetRepository.findById(boundaryPending.getId()).ifPresent(a -> assetRepository.deleteById(a.getId()));
+        }
+    }
+
+    @Test
+    void concurrentAsyncThumbnailRetriesEnforceAttemptOwnershipAndEnqueueReplacedThumbnail() {
+        Asset active = assetRepository.saveAndFlush(Asset.builder()
+                .userId(ALICE)
+                .noteId(ALICE_NOTE)
+                .fileName("thumb-own.pdf")
+                .fileSize(1024L)
+                .mimeType("application/pdf")
+                .objectKey("users/1001/notes/2001/confirmed/uuid-own_thumb.pdf")
+                .source(Asset.AssetSource.upload)
+                .status(AssetStatus.ACTIVE)
+                .build());
+        String thumbA = "users/1001/notes/2001/thumbnails/uuid-own-aaaa1111_thumb.jpg";
+        String thumbB = "users/1001/notes/2001/thumbnails/uuid-own-bbbb2222_thumb.jpg";
+        String thumbC = "users/1001/notes/2001/thumbnails/uuid-own-cccc3333_thumb.jpg";
+
+        try {
+            var handleA = thumbnailService.claimAsyncThumbnailSafetyHandle(active.getId(), thumbA);
+            var handleB = thumbnailService.claimAsyncThumbnailSafetyHandle(active.getId(), thumbB);
+            assertThat(handleA).isNotNull();
+            assertThat(handleB).isNotNull();
+
+            // 후발 시도 B가 pendingThumbnailObjectKey를 대체했으므로 선발 시도 A의 연결은 거부되고 B의 표식을 지우지 않는다
+            assertThatThrownBy(() -> thumbnailService.updateAssetThumbnail(
+                    active.getId(), thumbA, handleA.primaryOutboxId(), handleA.followUpOutboxId()))
+                    .isInstanceOf(BusinessException.class)
+                    .extracting(e -> ((BusinessException) e).getErrorCode())
+                    .isEqualTo(ErrorCode.ASSET4091);
+
+            Asset afterARejected = assetRepository.findById(active.getId()).orElseThrow();
+            assertThat(afterARejected.getThumbnailObjectKey()).isNull();
+            assertThat(afterARejected.getPendingThumbnailObjectKey()).isEqualTo(thumbB);
+
+            // 시도 B는 정상 연결되고 pending 표식을 정리한다
+            thumbnailService.updateAssetThumbnail(
+                    active.getId(), thumbB, handleB.primaryOutboxId(), handleB.followUpOutboxId());
+            Asset afterB = assetRepository.findById(active.getId()).orElseThrow();
+            assertThat(afterB.getThumbnailObjectKey()).isEqualTo(thumbB);
+            assertThat(afterB.getPendingThumbnailObjectKey()).isNull();
+
+            // 후속 재시도 C가 기존 썸네일 B를 교체하면 같은 트랜잭션에서 B를 outbox에 수거 등록한다
+            var handleC = thumbnailService.claimAsyncThumbnailSafetyHandle(active.getId(), thumbC);
+            thumbnailService.updateAssetThumbnail(
+                    active.getId(), thumbC, handleC.primaryOutboxId(), handleC.followUpOutboxId());
+
+            Asset afterC = assetRepository.findById(active.getId()).orElseThrow();
+            assertThat(afterC.getThumbnailObjectKey()).isEqualTo(thumbC);
+            assertThat(afterC.getPendingThumbnailObjectKey()).isNull();
+            verify(gcsService).deleteFile(thumbB);
+        } finally {
+            jdbcTemplate.update("DELETE FROM storage_cleanup_outbox WHERE object_key IN (?, ?, ?)",
+                    thumbA, thumbB, thumbC);
+            assetRepository.deleteById(active.getId());
+        }
+    }
+
+    @Test
+    void preWriteFenceAbortsAsyncThumbnailBeforeGcsUploadWhenSafetyOutboxWasAlreadyClaimed() throws Exception {
+        byte[] png = encodeTestPng(16, 16, Color.BLUE);
+        String confirmedKey = "users/1001/notes/2001/confirmed/uuid-fence_ok.png";
+        Asset active = assetRepository.saveAndFlush(Asset.builder()
+                .userId(ALICE)
+                .noteId(ALICE_NOTE)
+                .fileName("fence.png")
+                .fileSize((long) png.length)
+                .mimeType("image/png")
+                .objectKey(confirmedKey)
+                .source(Asset.AssetSource.upload)
+                .status(AssetStatus.ACTIVE)
+                .build());
+
+        when(gcsService.readFileBytesBounded(eq(confirmedKey), anyLong(), eq(ErrorCode.ASSET4002)))
+                .thenReturn(png);
+
+        java.util.concurrent.atomic.AtomicReference<String> fencedThumbKeyRef = new java.util.concurrent.atomic.AtomicReference<>();
+        org.springframework.context.ApplicationContext fakeCtx = org.mockito.Mockito.mock(
+                org.springframework.context.ApplicationContext.class);
+        ThumbnailService fenceProxy = org.mockito.Mockito.mock(ThumbnailService.class);
+        when(fakeCtx.getBean(ThumbnailService.class)).thenReturn(fenceProxy);
+        when(fenceProxy.claimAsyncThumbnailSafetyHandle(eq(active.getId()), anyString()))
+                .thenAnswer(inv -> {
+                    String tKey = inv.getArgument(1);
+                    fencedThumbKeyRef.set(tKey);
+                    var h = thumbnailService.claimAsyncThumbnailSafetyHandle(inv.getArgument(0), tKey);
+                    // 워커가 업로드 직전 멈춘 사이 정리 워커가 primary outbox를 먼저 선점/수거한 상황 재현
+                    jdbcTemplate.update(
+                            "UPDATE storage_cleanup_outbox SET not_before = ? WHERE id = ?",
+                            java.sql.Timestamp.valueOf(LocalDateTime.now().minusSeconds(5)),
+                            h.primaryOutboxId());
+                    storageCleanupOutboxService.processDueOutboxItems();
+                    return h;
+                });
+
+        ThumbnailService runner = new ThumbnailService(
+                gcsService, assetRepository, noteRepository, storageCleanupOutboxService, fakeCtx);
+
+        try {
+            runner.generateThumbnailAsync(active.getId(), confirmedKey, "image/png");
+
+            String tKey = fencedThumbKeyRef.get();
+            assertThat(tKey).isNotNull();
+            // 쓰기 직전 펜스가 차단해 GCS uploadFile 자체가 호출되지 않아야 한다
+            verify(gcsService, never()).uploadFile(eq(tKey), any(), anyLong(), anyString());
+            verify(fenceProxy, never()).updateAssetThumbnail(anyLong(), anyString(), any(), any());
+        } finally {
+            String tKey = fencedThumbKeyRef.get();
+            if (tKey != null) {
+                jdbcTemplate.update("DELETE FROM storage_cleanup_outbox WHERE object_key = ?", tKey);
+            }
+            assetRepository.deleteById(active.getId());
+        }
     }
 
     private static byte[] encodeTestPng(int w, int h, Color color) throws Exception {

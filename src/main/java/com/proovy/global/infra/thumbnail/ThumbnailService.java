@@ -52,6 +52,9 @@ public class ThumbnailService {
     private final StorageCleanupOutboxService storageCleanupOutboxService;
     private final ApplicationContext applicationContext;
 
+    @jakarta.persistence.PersistenceContext
+    private jakarta.persistence.EntityManager entityManager;
+
     @Autowired
     public ThumbnailService(GcsService s3Service,
                             AssetRepository assetRepository,
@@ -165,6 +168,9 @@ public class ThumbnailService {
     public void generateThumbnailAsync(Long assetId, String s3Key, String mimeType) {
         String thumbnailS3Key = null;
         AsyncThumbnailSafetyHandle safetyHandle = null;
+        boolean uploadEntered = false;
+        boolean uploadUncertain = false;
+        boolean linkPhaseEntered = false;
         try {
             log.info("[Thumbnail] 썸네일 생성 시작 - assetId: {}, s3Key: {}, mimeType: {}",
                     assetId, s3Key, mimeType);
@@ -194,13 +200,25 @@ public class ThumbnailService {
                 return;
             }
 
+            // 4.5. 외부 GCS 쓰기 직전 펜스: 이미 정리 선점됐거나 다른 시도가 소유권을 대체했으면 업로드를 차단한다.
+            if (!isAsyncThumbnailAttemptStillValid(assetId, thumbnailS3Key, safetyHandle)) {
+                log.info("[Thumbnail] 썸네일 업로드 직전 펜스 불일치로 중단 - assetId: {}, thumbnailS3Key: {}",
+                        assetId, thumbnailS3Key);
+                return;
+            }
+
             // 5. 썸네일 S3 업로드
+            uploadEntered = true;
             try (InputStream thumbnailStream = new ByteArrayInputStream(thumbnailBytes)) {
                 s3Service.uploadFile(thumbnailS3Key, thumbnailStream,
                         thumbnailBytes.length, "image/jpeg");
+            } catch (Exception uploadEx) {
+                uploadUncertain = true;
+                throw uploadEx;
             }
 
             // 6. Asset 엔티티 업데이트 및 안전망 outbox 제거 (같은 트랜잭션, 한 번이라도 선점된 outbox는 연결 거부)
+            linkPhaseEntered = true;
             getSelf().updateAssetThumbnail(
                     assetId,
                     thumbnailS3Key,
@@ -211,23 +229,56 @@ public class ThumbnailService {
                     assetId, thumbnailS3Key);
 
         } catch (Exception e) {
-            if (thumbnailS3Key != null && storageCleanupOutboxService != null) {
-                storageCleanupOutboxService.expediteOrReEnqueueRequiresNew(
-                        safetyHandle != null ? safetyHandle.primaryOutboxId() : null,
-                        thumbnailS3Key);
-            }
             if (thumbnailS3Key != null) {
-                try {
-                    s3Service.deleteFile(thumbnailS3Key);
-                    log.warn("[Thumbnail] Asset 업데이트 실패로 고아 썸네일 삭제 - assetId: {}, thumbnailS3Key: {}",
-                            assetId, thumbnailS3Key);
-                } catch (Exception deleteException) {
-                    log.error("[Thumbnail] 고아 썸네일 즉시 삭제 실패 (outbox 이월) - assetId: {}, thumbnailS3Key: {}, error: {}",
-                            assetId, thumbnailS3Key, deleteException.getMessage());
+                if (linkPhaseEntered) {
+                    // 커밋 응답 유실(TransactionSystemException 등)로 DB에는 이미 ACTIVE 썸네일 연결이
+                    // 커밋됐을 수 있으므로 절대 직접 GCS 삭제하지 않고 outbox 워커(ACTIVE 확인 게이트)에 위임한다.
+                    if (storageCleanupOutboxService != null) {
+                        storageCleanupOutboxService.enqueueRequiresNew(
+                                thumbnailS3Key, null, java.time.LocalDateTime.now());
+                    } else if (assetRepository != null
+                            && !assetRepository.existsByStatusAndThumbnailObjectKey(AssetStatus.ACTIVE, thumbnailS3Key)) {
+                        safeDirectDeleteThumbnail(assetId, thumbnailS3Key);
+                    }
+                } else if (uploadUncertain || uploadEntered) {
+                    // 업로드 실패/불명확 시 기존 지연 안전망(primary/followUp)은 단축·삭제하지 않고 보존한 채
+                    // 즉시 수거용 outbox 행만 별도 등록한다.
+                    if (storageCleanupOutboxService != null) {
+                        storageCleanupOutboxService.enqueueRequiresNew(
+                                thumbnailS3Key, null, java.time.LocalDateTime.now());
+                    } else {
+                        safeDirectDeleteThumbnail(assetId, thumbnailS3Key);
+                    }
                 }
             }
             log.error("[Thumbnail] 썸네일 생성 실패 - assetId: {}, error: {}",
                     assetId, e.getMessage(), e);
+        }
+    }
+
+    private boolean isAsyncThumbnailAttemptStillValid(
+            Long assetId, String thumbnailS3Key, AsyncThumbnailSafetyHandle safetyHandle) {
+        if (storageCleanupOutboxService != null && safetyHandle != null) {
+            if (!storageCleanupOutboxService.isNeverClaimed(safetyHandle.primaryOutboxId())
+                    || !storageCleanupOutboxService.isNeverClaimed(safetyHandle.followUpOutboxId())) {
+                return false;
+            }
+        }
+        if (noteRepository != null && assetRepository != null) {
+            return assetRepository.existsByIdAndStatusAndPendingThumbnailObjectKey(
+                    assetId, AssetStatus.ACTIVE, thumbnailS3Key);
+        }
+        return true;
+    }
+
+    private void safeDirectDeleteThumbnail(Long assetId, String thumbnailS3Key) {
+        try {
+            s3Service.deleteFile(thumbnailS3Key);
+            log.warn("[Thumbnail] 고아 썸네일 직접 삭제 - assetId: {}, thumbnailS3Key: {}",
+                    assetId, thumbnailS3Key);
+        } catch (Exception deleteException) {
+            log.error("[Thumbnail] 고아 썸네일 직접 삭제 실패 - assetId: {}, thumbnailS3Key: {}, error: {}",
+                    assetId, thumbnailS3Key, deleteException.getMessage());
         }
     }
 
@@ -245,6 +296,9 @@ public class ThumbnailService {
         }
         if (noteRepository != null) {
             noteRepository.lockByIdForNoKeyUpdate(asset.getNoteId());
+            if (entityManager != null) {
+                entityManager.clear();
+            }
         }
         Asset locked = assetRepository.findById(assetId).orElse(null);
         if (locked == null || locked.getStatus() != AssetStatus.ACTIVE) {
@@ -471,11 +525,29 @@ public class ThumbnailService {
 
         if (noteRepository != null) {
             noteRepository.lockByIdForNoKeyUpdate(asset.getNoteId());
+            if (entityManager != null) {
+                entityManager.clear();
+            }
         }
         Asset locked = assetRepository.findById(assetId)
                 .orElseThrow(() -> new BusinessException(ErrorCode.ASSET4041));
         if (locked.getStatus() != AssetStatus.ACTIVE) {
             throw new BusinessException(ErrorCode.ASSET4041);
+        }
+        // 동시 재시도 소유권 검사: 추적 중인 비동기 시도는 pendingThumbnailObjectKey가 자기 시도 키와 일치해야만 연결한다.
+        boolean trackedAttempt = (safetyOutboxId != null && safetyOutboxId > 0)
+                || (followUpOutboxId != null && followUpOutboxId > 0);
+        if (trackedAttempt) {
+            if (!thumbnailS3Key.equals(locked.getPendingThumbnailObjectKey())) {
+                log.warn("[Thumbnail] 후발 시도에 의해 소유권이 대체되어 썸네일 연결 중단 - assetId: {}, attemptKey: {}, currentPending: {}",
+                        assetId, thumbnailS3Key, locked.getPendingThumbnailObjectKey());
+                throw new BusinessException(ErrorCode.ASSET4091);
+            }
+        } else if (locked.getPendingThumbnailObjectKey() != null
+                && !thumbnailS3Key.equals(locked.getPendingThumbnailObjectKey())) {
+            log.warn("[Thumbnail] 다른 pending 썸네일 시도가 진행 중이어서 연결 중단 - assetId: {}, attemptKey: {}, currentPending: {}",
+                    assetId, thumbnailS3Key, locked.getPendingThumbnailObjectKey());
+            throw new BusinessException(ErrorCode.ASSET4091);
         }
         if (storageCleanupOutboxService != null) {
             if (safetyOutboxId != null && safetyOutboxId > 0
@@ -491,9 +563,21 @@ public class ThumbnailService {
                 throw new BusinessException(ErrorCode.ASSET4091);
             }
         }
+        String previousThumbnailKey = locked.getThumbnailObjectKey();
+        if (storageCleanupOutboxService != null
+                && previousThumbnailKey != null
+                && !previousThumbnailKey.equals(thumbnailS3Key)
+                && !previousThumbnailKey.equals(locked.getObjectKey())) {
+            // 기존에 연결되어 있던 별도 썸네일 키를 교체할 경우 같은 트랜잭션에서 outbox에 수거 등록한다.
+            storageCleanupOutboxService.enqueueAndScheduleAfterCommit(
+                    java.util.List.of(new StorageCleanupOutboxService.CleanupTarget(
+                            previousThumbnailKey, null, java.time.LocalDateTime.now())));
+        }
         locked.updateThumbnail(thumbnailS3Key);
-        locked.clearPendingThumbnailObjectKey();
-        assetRepository.save(locked);
+        if (thumbnailS3Key.equals(locked.getPendingThumbnailObjectKey())) {
+            locked.clearPendingThumbnailObjectKey();
+        }
+        assetRepository.saveAndFlush(locked);
         log.info("[Thumbnail] Asset 업데이트 완료 - assetId: {}, thumbnailS3Key: {}",
                 assetId, thumbnailS3Key);
     }

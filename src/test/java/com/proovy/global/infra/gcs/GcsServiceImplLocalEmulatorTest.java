@@ -92,6 +92,61 @@ class GcsServiceImplLocalEmulatorTest {
                 .isEqualTo("http://127.0.0.1:9/dev-bucket/users%2F1%2Ffile.png");
     }
 
+    @Test
+    void deleteFileWithGenerationUsesGenerationMatchAndListObjectsMapsBlobs() {
+        Storage storage = org.mockito.Mockito.mock(Storage.class);
+        GcsServiceImpl service = new GcsServiceImpl(storage, "test-bucket", "", GcsLocalSigning.disabled());
+
+        String key = "users/1/notes/2/confirmed/uuid-a_file.png";
+        service.deleteFile(key, 42L);
+        org.mockito.Mockito.verify(storage).delete(
+                com.google.cloud.storage.BlobId.of("test-bucket", key),
+                Storage.BlobSourceOption.generationMatch(42L));
+
+        // 412 Precondition Failed 및 404 Not Found는 멱등 성공으로 간주한다
+        org.mockito.Mockito.when(storage.delete(
+                        com.google.cloud.storage.BlobId.of("test-bucket", key),
+                        Storage.BlobSourceOption.generationMatch(99L)))
+                .thenThrow(new com.google.cloud.storage.StorageException(412, "Precondition Failed"));
+        service.deleteFile(key, 99L);
+
+        org.mockito.Mockito.when(storage.delete(
+                        com.google.cloud.storage.BlobId.of("test-bucket", key),
+                        Storage.BlobSourceOption.generationMatch(100L)))
+                .thenThrow(new com.google.cloud.storage.StorageException(404, "Not Found"));
+        service.deleteFile(key, 100L);
+
+        // 500 오류는 BusinessException(COMMON500)으로 전파한다
+        org.mockito.Mockito.when(storage.delete(
+                        com.google.cloud.storage.BlobId.of("test-bucket", key),
+                        Storage.BlobSourceOption.generationMatch(101L)))
+                .thenThrow(new com.google.cloud.storage.StorageException(500, "Internal Error"));
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> service.deleteFile(key, 101L))
+                .isInstanceOf(com.proovy.global.exception.BusinessException.class);
+
+        // listObjects는 디렉터리를 제외하고 objectKey/generation/updatedAt을 매핑한다
+        com.google.cloud.storage.Blob fileBlob = org.mockito.Mockito.mock(com.google.cloud.storage.Blob.class);
+        java.time.OffsetDateTime updated = java.time.OffsetDateTime.parse("2026-11-25T10:00:00Z");
+        org.mockito.Mockito.when(fileBlob.getName()).thenReturn(key);
+        org.mockito.Mockito.when(fileBlob.getGeneration()).thenReturn(777L);
+        org.mockito.Mockito.when(fileBlob.isDirectory()).thenReturn(false);
+        org.mockito.Mockito.when(fileBlob.getUpdateTimeOffsetDateTime()).thenReturn(updated);
+
+        com.google.cloud.storage.Blob dirBlob = org.mockito.Mockito.mock(com.google.cloud.storage.Blob.class);
+        org.mockito.Mockito.when(dirBlob.getName()).thenReturn("users/1/");
+        org.mockito.Mockito.when(dirBlob.isDirectory()).thenReturn(true);
+
+        @SuppressWarnings("unchecked")
+        com.google.api.gax.paging.Page<com.google.cloud.storage.Blob> page =
+                org.mockito.Mockito.mock(com.google.api.gax.paging.Page.class);
+        org.mockito.Mockito.when(page.iterateAll()).thenReturn(java.util.List.of(dirBlob, fileBlob));
+        org.mockito.Mockito.when(storage.list("test-bucket", Storage.BlobListOption.prefix("users/")))
+                .thenReturn(page);
+
+        var listed = service.listObjects("users/");
+        assertThat(listed).containsExactly(new GcsService.ListedBlob(key, 777L, updated.toInstant()));
+    }
+
     private static String generatePkcs8Pem() throws Exception {
         KeyPairGenerator generator = KeyPairGenerator.getInstance("RSA");
         generator.initialize(2048);

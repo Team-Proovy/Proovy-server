@@ -209,6 +209,33 @@ public interface AssetRepository extends JpaRepository<Asset, Long> {
     boolean existsByStatusAndThumbnailObjectKey(AssetStatus status, String thumbnailObjectKey);
 
     /**
+     * 특정 GCS 키가 어떤 Asset(활성/대기/승격 intent/썸네일)에라도 참조되고 있는지 확인한다.
+     */
+    @Query("SELECT CASE WHEN COUNT(a) > 0 THEN true ELSE false END FROM Asset a " +
+           "WHERE a.objectKey = :key " +
+           "   OR a.thumbnailObjectKey = :key " +
+           "   OR a.pendingConfirmedObjectKey = :key " +
+           "   OR a.pendingThumbnailObjectKey = :key")
+    boolean existsAnyReferenceToKey(@Param("key") String key);
+
+    /**
+     * 외부 GCS 업로드 직전 현재 승격 시도 토큰과 lease가 아직 유효한지 확인한다(pre-write fence).
+     */
+    @Query("SELECT CASE WHEN COUNT(a) > 0 THEN true ELSE false END FROM Asset a " +
+           "WHERE a.id = :assetId " +
+           "  AND a.status = com.proovy.domain.asset.entity.AssetStatus.PENDING " +
+           "  AND a.promotionToken = :token " +
+           "  AND (a.promotionClaimedUntil IS NULL OR a.promotionClaimedUntil >= :now)")
+    boolean existsActivePromotionClaim(@Param("assetId") Long assetId,
+                                       @Param("token") String token,
+                                       @Param("now") LocalDateTime now);
+
+    /**
+     * 비동기 썸네일 업로드 직전 현재 시도가 ACTIVE 자산의 유효한 pending 소유자인지 확인한다.
+     */
+    boolean existsByIdAndStatusAndPendingThumbnailObjectKey(Long id, AssetStatus status, String pendingThumbnailObjectKey);
+
+    /**
      * 승격 최종화: PENDING + promotionToken + 유효 lease 조건을 만족할 때만 ATOMIC하게 ACTIVE로 전이한다.
      * updatedAt도 함께 갱신해 오래된 PENDING이 OCR 타임아웃 대상으로 오인되지 않도록 한다.
      */

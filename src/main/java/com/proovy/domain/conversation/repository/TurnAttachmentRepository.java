@@ -9,4 +9,6 @@ import java.util.UUID;
 public interface TurnAttachmentRepository extends JpaRepository<TurnAttachment, UUID> {
 
     List<TurnAttachment> findBySourceMessageIdOrderByAttachmentIndexAsc(UUID sourceMessageId);
+
+    boolean existsByObjectKeyOrThumbnailObjectKey(String objectKey, String thumbnailObjectKey);
 }

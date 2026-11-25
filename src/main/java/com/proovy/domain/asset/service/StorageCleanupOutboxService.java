@@ -5,9 +5,10 @@ import com.proovy.domain.asset.entity.AssetStatus;
 import com.proovy.domain.asset.entity.StorageCleanupOutbox;
 import com.proovy.domain.asset.repository.AssetRepository;
 import com.proovy.domain.asset.repository.StorageCleanupOutboxRepository;
+import com.proovy.domain.conversation.repository.TurnAttachmentRepository;
 import com.proovy.global.infra.gcs.GcsService;
-import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
@@ -28,16 +29,37 @@ import java.util.UUID;
  */
 @Slf4j
 @Service
-@RequiredArgsConstructor
 public class StorageCleanupOutboxService {
 
     private static final int CLAIM_SECONDS = 120;
     private static final int RETRY_DELAY_SECONDS = 60;
+    private static final String RECONCILE_PREFIX = "users/";
 
     private final StorageCleanupOutboxRepository outboxRepository;
     private final AssetRepository assetRepository;
+    private final TurnAttachmentRepository turnAttachmentRepository;
     private final GcsService gcsService;
     private final PlatformTransactionManager transactionManager;
+
+    @Autowired
+    public StorageCleanupOutboxService(StorageCleanupOutboxRepository outboxRepository,
+                                       AssetRepository assetRepository,
+                                       TurnAttachmentRepository turnAttachmentRepository,
+                                       GcsService gcsService,
+                                       PlatformTransactionManager transactionManager) {
+        this.outboxRepository = outboxRepository;
+        this.assetRepository = assetRepository;
+        this.turnAttachmentRepository = turnAttachmentRepository;
+        this.gcsService = gcsService;
+        this.transactionManager = transactionManager;
+    }
+
+    public StorageCleanupOutboxService(StorageCleanupOutboxRepository outboxRepository,
+                                       AssetRepository assetRepository,
+                                       GcsService gcsService,
+                                       PlatformTransactionManager transactionManager) {
+        this(outboxRepository, assetRepository, null, gcsService, transactionManager);
+    }
 
     public record CleanupTarget(String objectKey, Long generation, LocalDateTime notBefore) {
     }
@@ -179,6 +201,13 @@ public class StorageCleanupOutboxService {
         return Boolean.TRUE.equals(executeRequiresNew(() -> outboxRepository.deleteIfNeverClaimed(outboxId) > 0));
     }
 
+    public boolean isNeverClaimed(Long outboxId) {
+        if (outboxId == null || outboxId <= 0) {
+            return true;
+        }
+        return Boolean.TRUE.equals(executeRequiresNew(() -> outboxRepository.existsNeverClaimed(outboxId)));
+    }
+
     /**
      * 기존 안전망 outbox 행이 아직 남아 있으면 즉시 실행 대상(notBefore=now)으로 당기고,
      * 이미 먼저 sweep되어 사라진 경우에는 늦은 GCS 쓰기 수거를 위해 동일 키의 새 outbox 행을 영속 등록한다.
@@ -218,6 +247,66 @@ public class StorageCleanupOutboxService {
         }
     }
 
+    /**
+     * 버킷(GCS) 실물 객체와 DB(Asset·TurnAttachment·Outbox)를 지속 대조하여,
+     * 마지막 outbox sweep 이후 뒤늦게 도착한 승격 원본(/confirmed/)·썸네일(/thumbnails/) 고아 객체를
+     * generation-match 삭제로 발견·수거한다.
+     */
+    public void reconcileOrphanStorageObjects() {
+        List<GcsService.ListedBlob> blobs;
+        try {
+            blobs = gcsService.listObjects(RECONCILE_PREFIX);
+        } catch (Exception e) {
+            log.warn("[CleanupReconcile] GCS 객체 목록 조회 실패 (다음 주기 재시도): {}", e.getMessage());
+            return;
+        }
+        if (blobs == null || blobs.isEmpty()) {
+            return;
+        }
+
+        for (GcsService.ListedBlob blob : blobs) {
+            if (blob == null || blob.objectKey() == null || !isServerManagedImmutableKey(blob.objectKey())) {
+                continue;
+            }
+            String key = blob.objectKey();
+            // REPEATABLE READ 단일 MVCC 스냅샷 안에서 Asset·TurnAttachment·Outbox를 함께 확인해
+            // 승격/활성화/삭제 커밋 경계의 중간 상태를 오탐하지 않는다.
+            Boolean referencedOrTracked = executeRepeatableReadReadOnly(() -> isKeyReferencedOrTracked(key));
+            if (Boolean.TRUE.equals(referencedOrTracked)) {
+                continue;
+            }
+            try {
+                if (blob.generation() != null) {
+                    gcsService.deleteFile(key, blob.generation());
+                } else {
+                    gcsService.deleteFile(key);
+                }
+                log.info("[CleanupReconcile] 미참조 고아 GCS 객체 수거 완료 - key: {}, generation: {}",
+                        key, blob.generation());
+            } catch (Exception e) {
+                log.warn("[CleanupReconcile] 미참조 고아 GCS 객체 삭제 실패 (outbox 이월) - key: {}, generation: {}, error: {}",
+                        key, blob.generation(), e.getMessage());
+                enqueueRequiresNew(key, blob.generation(), LocalDateTime.now().plusSeconds(RETRY_DELAY_SECONDS));
+            }
+        }
+    }
+
+    static boolean isServerManagedImmutableKey(String objectKey) {
+        return objectKey != null
+                && (objectKey.contains("/confirmed/") || objectKey.contains("/thumbnails/"));
+    }
+
+    private boolean isKeyReferencedOrTracked(String key) {
+        if (assetRepository != null && assetRepository.existsAnyReferenceToKey(key)) {
+            return true;
+        }
+        if (turnAttachmentRepository != null
+                && turnAttachmentRepository.existsByObjectKeyOrThumbnailObjectKey(key, key)) {
+            return true;
+        }
+        return outboxRepository.existsByObjectKey(key);
+    }
+
     private void processItems(List<StorageCleanupOutbox> items) {
         for (StorageCleanupOutbox item : items) {
             Long id = item.getId();
@@ -226,9 +315,13 @@ public class StorageCleanupOutboxService {
             }
             String token = UUID.randomUUID().toString();
             Boolean claimed = executeRequiresNew(() -> {
-                if (assetRepository != null && (assetRepository.existsByStatusAndObjectKey(AssetStatus.ACTIVE, item.getObjectKey())
-                        || assetRepository.existsByStatusAndThumbnailObjectKey(AssetStatus.ACTIVE, item.getObjectKey()))) {
-                    // 이미 ACTIVE 자산에 연결 완료된 키는 안전망 outbox에서 제거하고 GCS 삭제하지 않는다.
+                boolean activeInAssets = assetRepository != null
+                        && (assetRepository.existsByStatusAndObjectKey(AssetStatus.ACTIVE, item.getObjectKey())
+                                || assetRepository.existsByStatusAndThumbnailObjectKey(AssetStatus.ACTIVE, item.getObjectKey()));
+                boolean activeInTurnAttachments = turnAttachmentRepository != null
+                        && turnAttachmentRepository.existsByObjectKeyOrThumbnailObjectKey(item.getObjectKey(), item.getObjectKey());
+                if (activeInAssets || activeInTurnAttachments) {
+                    // 이미 ACTIVE 자산 또는 TurnAttachment에 연결 완료된 키는 안전망 outbox에서 제거하고 GCS 삭제하지 않는다.
                     outboxRepository.deleteById(id);
                     return false;
                 }
@@ -265,6 +358,17 @@ public class StorageCleanupOutboxService {
             TransactionTemplate requiresNew = new TransactionTemplate(transactionManager);
             requiresNew.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
             return requiresNew.execute(status -> work.get());
+        }
+        return work.get();
+    }
+
+    private <T> T executeRepeatableReadReadOnly(java.util.function.Supplier<T> work) {
+        if (transactionManager != null) {
+            TransactionTemplate template = new TransactionTemplate(transactionManager);
+            template.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+            template.setIsolationLevel(TransactionDefinition.ISOLATION_REPEATABLE_READ);
+            template.setReadOnly(true);
+            return template.execute(status -> work.get());
         }
         return work.get();
     }

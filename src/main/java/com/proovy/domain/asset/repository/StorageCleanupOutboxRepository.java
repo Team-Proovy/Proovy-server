@@ -40,6 +40,15 @@ public interface StorageCleanupOutboxRepository extends JpaRepository<StorageCle
            "  AND o.attempts = 0")
     int deleteIfNeverClaimed(@Param("id") Long id);
 
+    @Query("SELECT CASE WHEN COUNT(o) > 0 THEN true ELSE false END FROM StorageCleanupOutbox o " +
+           "WHERE o.id = :id " +
+           "  AND o.claimToken IS NULL " +
+           "  AND o.claimedUntil IS NULL " +
+           "  AND o.attempts = 0")
+    boolean existsNeverClaimed(@Param("id") Long id);
+
+    boolean existsByObjectKey(String objectKey);
+
     @Modifying(clearAutomatically = true, flushAutomatically = true)
     @Query("UPDATE StorageCleanupOutbox o " +
            "SET o.attempts = o.attempts + 1, " +

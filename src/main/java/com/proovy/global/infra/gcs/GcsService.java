@@ -10,6 +10,16 @@ public interface GcsService {
     record PinnedBlobBytes(byte[] bytes, Long generation) {
     }
 
+    record ListedBlob(String objectKey, Long generation, java.time.Instant updatedAt) {
+    }
+
+    /**
+     * 지정 prefix 아래 저장된 GCS 객체 메타데이터 목록을 조회한다 (지속적 고아 객체 대조용).
+     */
+    default List<ListedBlob> listObjects(String prefix) {
+        return List.of();
+    }
+
     /**
      * GCS에서 파일 삭제
      * @param gcsKey GCS 저장 경로

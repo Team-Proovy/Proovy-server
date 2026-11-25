@@ -167,10 +167,17 @@ public class AssetsServiceImpl implements AssetsService {
     }
 
     private void validateStorageCapacity(Long noteId, Long fileSize) {
-        LocalDateTime now = LocalDateTime.now();
+        validateStorageCapacity(noteId, fileSize, LocalDateTime.now().truncatedTo(java.time.temporal.ChronoUnit.MICROS), null);
+    }
+
+    private void validateStorageCapacity(Long noteId, Long fileSize, LocalDateTime referenceTime, Long excludeAssetId) {
+        LocalDateTime now = referenceTime != null
+                ? referenceTime.truncatedTo(java.time.temporal.ChronoUnit.MICROS)
+                : LocalDateTime.now().truncatedTo(java.time.temporal.ChronoUnit.MICROS);
         LocalDateTime cutoff = now.minusMinutes(PENDING_CONFIRM_GRACE_MINUTES);
         // Note 잠금 아래 만료된 미확정 PENDING 예약을 먼저 수거해 용량을 반환한다.
-        expireAbandonedPendingForNoteInCurrentTx(noteId, cutoff, now);
+        // 확정 진행 중인 자기 행(excludeAssetId)은 수거·행 잠금 대상에서 제외한다.
+        expireAbandonedPendingForNoteInCurrentTx(noteId, cutoff, now, excludeAssetId);
 
         Long uploadedSize = assetRepository.sumFileSizeByNoteIdAndStatus(noteId, AssetStatus.ACTIVE);
         Long pendingSize = assetRepository.sumUnexpiredPendingFileSizeByNoteId(noteId, cutoff);
@@ -185,10 +192,19 @@ public class AssetsServiceImpl implements AssetsService {
         }
     }
 
-    private void expireAbandonedPendingForNoteInCurrentTx(Long noteId, LocalDateTime cutoff, LocalDateTime now) {
+    private void expireAbandonedPendingForNoteInCurrentTx(
+            Long noteId, LocalDateTime cutoff, LocalDateTime now, Long excludeAssetId) {
         List<Asset> expired = assetRepository.findExpiredPendingByNoteId(noteId, cutoff, now);
         if (expired == null || expired.isEmpty()) {
             return;
+        }
+        if (excludeAssetId != null) {
+            expired = expired.stream()
+                    .filter(a -> !excludeAssetId.equals(a.getId()))
+                    .toList();
+            if (expired.isEmpty()) {
+                return;
+            }
         }
         List<StorageCleanupOutboxService.CleanupTarget> targets = storageCleanupOutboxService.collectTargets(expired);
         assetRepository.deleteAllInBatch(expired);
@@ -274,7 +290,8 @@ public class AssetsServiceImpl implements AssetsService {
         if (asset.getStatus() != AssetStatus.PENDING) {
             throw new BusinessException(ErrorCode.ASSET4006);
         }
-        if (isPendingConfirmWindowExpired(asset, LocalDateTime.now())) {
+        final LocalDateTime confirmReferenceTime = LocalDateTime.now().truncatedTo(java.time.temporal.ChronoUnit.MICROS);
+        if (isPendingConfirmWindowExpired(asset, confirmReferenceTime)) {
             throw new BusinessException(ErrorCode.ASSET4006);
         }
 
@@ -293,7 +310,11 @@ public class AssetsServiceImpl implements AssetsService {
             validated = assetContentValidator.validate(verifiedBytes, mimeType);
             validateFileSize(validated.byteSize(), mimeType);
             if (asset.getPurpose() == AssetPurpose.NOTE_ASSET && validated.byteSize() > asset.getFileSize()) {
-                validateStorageCapacity(asset.getNoteId(), validated.byteSize() - asset.getFileSize());
+                validateStorageCapacity(
+                        asset.getNoteId(),
+                        validated.byteSize() - asset.getFileSize(),
+                        confirmReferenceTime,
+                        asset.getId());
             }
         } catch (BusinessException e) {
             if (isValidationOrPolicyRejection(e.getErrorCode())) {
@@ -324,13 +345,24 @@ public class AssetsServiceImpl implements AssetsService {
             asset = assetRepository.findById(assetIdRef).orElse(asset);
         }
 
+        final java.util.concurrent.atomic.AtomicBoolean confirmedUploadUncertain =
+                new java.util.concurrent.atomic.AtomicBoolean(false);
+        final java.util.concurrent.atomic.AtomicBoolean thumbUploadUncertain =
+                new java.util.concurrent.atomic.AtomicBoolean(false);
+
         if (txSyncActive) {
             TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
                 @Override
                 public void afterCompletion(int status) {
                     if (status == TransactionSynchronization.STATUS_ROLLED_BACK) {
                         reconcileRolledBackPromotion(
-                                assetIdRef, confirmedS3Key, expectedPendingThumbnailKey, promotionToken, safetyHandle);
+                                assetIdRef,
+                                confirmedS3Key,
+                                expectedPendingThumbnailKey,
+                                promotionToken,
+                                safetyHandle,
+                                confirmedUploadUncertain.get(),
+                                thumbUploadUncertain.get());
                     }
                     // STATUS_UNKNOWN(커밋 결과 불명확) 시 즉시 삭제하지 않고 reconciler 및 안전망 outbox가 DB ACTIVE 확인 후 정리한다.
                 }
@@ -338,11 +370,22 @@ public class AssetsServiceImpl implements AssetsService {
         }
 
         if (!confirmedS3Key.equals(stagingS3Key)) {
+            // 외부 GCS 쓰기 직전 펜스: lease가 만료·회수되었거나 안전망 outbox가 이미 선점됐으면 업로드를 중단한다.
+            if (!assetRepository.existsActivePromotionClaim(assetIdRef, promotionToken, LocalDateTime.now())
+                    || (safetyHandle != null
+                            && safetyHandle.confirmedSafetyOutboxId() != null
+                            && safetyHandle.confirmedSafetyOutboxId() > 0
+                            && !storageCleanupOutboxService.isNeverClaimed(safetyHandle.confirmedSafetyOutboxId()))) {
+                log.warn("[Asset] 승격 GCS 업로드 직전 토큰/안전망 펜스 불일치로 중단 - assetId: {}", assetId);
+                throw new BusinessException(ErrorCode.ASSET4091);
+            }
             try (ByteArrayInputStream verifiedStream = new ByteArrayInputStream(verifiedBytes)) {
                 s3Service.uploadFile(confirmedS3Key, verifiedStream, verifiedBytes.length, mimeType);
             } catch (BusinessException e) {
+                confirmedUploadUncertain.set(true);
                 throw e;
             } catch (Exception e) {
+                confirmedUploadUncertain.set(true);
                 throw new BusinessException(ErrorCode.COMMON500);
             }
         }
@@ -364,13 +407,12 @@ public class AssetsServiceImpl implements AssetsService {
             log.warn("[Asset] 승격 토큰/lease 소유권 상실로 확정 중단 - assetId: {}", assetId);
             throw new BusinessException(ErrorCode.ASSET4091);
         }
-        // 같은 트랜잭션 안에서 현재 시도의 지연 쓰기 안전망 outbox가 한 번도 선점되지 않았음을 검증하고 제거한다.
-        if (safetyHandle != null) {
-            if (!storageCleanupOutboxService.deleteOutboxIfNeverClaimedInCurrentTx(safetyHandle.confirmedSafetyOutboxId())
-                    || !storageCleanupOutboxService.deleteOutboxIfNeverClaimedInCurrentTx(safetyHandle.thumbSafetyOutboxId())) {
-                log.warn("[Asset] 승격 안전망 outbox가 이미 정리 선점 이력이 있어 확정을 중단 - assetId: {}", assetId);
-                throw new BusinessException(ErrorCode.ASSET4091);
-            }
+        // 같은 트랜잭션 안에서 현재 시도의 confirmed 지연 쓰기 안전망 outbox가 한 번도 선점되지 않았음을 검증하고 제거한다.
+        // 이미지 썸네일 안전망(thumbSafetyOutboxId)은 실제 썸네일이 성공 연결될 때만 제거하고, fallback 시에는 보존한다.
+        if (safetyHandle != null
+                && !storageCleanupOutboxService.deleteOutboxIfNeverClaimedInCurrentTx(safetyHandle.confirmedSafetyOutboxId())) {
+            log.warn("[Asset] 승격 안전망 outbox가 이미 정리 선점 이력이 있어 확정을 중단 - assetId: {}", assetId);
+            throw new BusinessException(ErrorCode.ASSET4091);
         }
         if (entityManager != null) {
             entityManager.clear();
@@ -382,23 +424,52 @@ public class AssetsServiceImpl implements AssetsService {
 
         // 이미지 파일인 경우: 이미 검증·고정된 verifiedBytes로 동기 썸네일 생성 (mutable key 재조회 차단)
         if (mimeType.startsWith("image/")) {
-            try {
-                String thumbnailS3Key = thumbnailService.generateThumbnailSync(verifiedBytes, confirmedS3Key, mimeType);
-                if (thumbnailS3Key == null) {
-                    // 디코딩 이슈가 있어도 이미지는 즉시 미리보기가 가능해야 하므로 불변 확정 원본을 fallback으로 사용
-                    thumbnailS3Key = confirmedS3Key;
-                    log.warn("[Asset] 이미지 썸네일 생성 실패 - 확정 원본 fallback 사용 - assetId: {}, mimeType: {}",
-                            savedAssetId, mimeType);
+            String thumbnailS3Key = null;
+            boolean thumbSafetyIntact = safetyHandle == null
+                    || safetyHandle.thumbSafetyOutboxId() == null
+                    || safetyHandle.thumbSafetyOutboxId() <= 0
+                    || storageCleanupOutboxService.isNeverClaimed(safetyHandle.thumbSafetyOutboxId());
+            if (thumbSafetyIntact) {
+                try {
+                    thumbUploadUncertain.set(true);
+                    thumbnailS3Key = thumbnailService.generateThumbnailSync(verifiedBytes, confirmedS3Key, mimeType);
+                    if (thumbnailS3Key != null && thumbnailS3Key.equals(expectedPendingThumbnailKey)) {
+                        thumbUploadUncertain.set(false);
+                    }
+                } catch (Exception e) {
+                    log.error("[Asset] 이미지 썸네일 생성 중 오류 - assetId: {}, error: {}", savedAssetId, e.getMessage(), e);
                 }
-
-                // 썸네일 생성 성공 또는 fallback - 같은 트랜잭션 내에서 직접 업데이트
-                asset.updateThumbnail(thumbnailS3Key);
-                assetRepository.save(asset);
-                log.info("[Asset] 이미지 썸네일 생성 완료 (동기) - assetId: {}, thumbnailS3Key: {}",
-                        savedAssetId, thumbnailS3Key);
-            } catch (Exception e) {
-                log.error("[Asset] 이미지 썸네일 생성 중 오류 - assetId: {}, error: {}", savedAssetId, e.getMessage(), e);
+            } else {
+                log.warn("[Asset] 이미지 썸네일 안전망 outbox가 이미 정리 선점되어 확정 원본 fallback 사용 - assetId: {}",
+                        savedAssetId);
             }
+
+            boolean linkedDedicatedThumbnail = false;
+            if (thumbnailS3Key != null && thumbnailS3Key.equals(expectedPendingThumbnailKey)) {
+                boolean removedThumbSafety = safetyHandle == null
+                        || storageCleanupOutboxService.deleteOutboxIfNeverClaimedInCurrentTx(safetyHandle.thumbSafetyOutboxId());
+                if (removedThumbSafety) {
+                    linkedDedicatedThumbnail = true;
+                } else {
+                    log.warn("[Asset] 이미지 썸네일 생성 중 안전망 outbox가 선점되어 확정 원본 fallback 사용 - assetId: {}, thumbKey: {}",
+                            savedAssetId, expectedPendingThumbnailKey);
+                    storageCleanupOutboxService.enqueueInCurrentTx(
+                            expectedPendingThumbnailKey, null, LocalDateTime.now().plusMinutes(PROMOTION_LATE_WRITE_GRACE_MINUTES));
+                }
+            }
+
+            if (!linkedDedicatedThumbnail) {
+                // 디코딩/업로드 실패 또는 안전망 선점 시 불변 확정 원본을 fallback으로 사용하고
+                // 미참조 썸네일 키의 안전망 outbox(thumbSafetyOutboxId)는 삭제하지 않고 유지한다.
+                thumbnailS3Key = confirmedS3Key;
+                log.warn("[Asset] 이미지 썸네일 생성 실패/fallback - 확정 원본 사용 및 썸네일 안전망 보존 - assetId: {}, mimeType: {}",
+                        savedAssetId, mimeType);
+            }
+
+            asset.updateThumbnail(thumbnailS3Key);
+            assetRepository.save(asset);
+            log.info("[Asset] 이미지 썸네일 연결 완료 (동기) - assetId: {}, thumbnailS3Key: {}",
+                    savedAssetId, thumbnailS3Key);
         }
 
         final boolean hasSeparateStaging = !confirmedS3Key.equals(stagingS3Key);
@@ -609,26 +680,39 @@ public class AssetsServiceImpl implements AssetsService {
 
     private void reconcileRolledBackPromotion(
             Long assetId, String confirmedKey, String pendingThumbKey, String promotionToken,
-            PromotionSafetyHandle safetyHandle) {
+            PromotionSafetyHandle safetyHandle, boolean confirmedUploadUncertain, boolean thumbUploadUncertain) {
         Long confirmedSafetyId = safetyHandle != null ? safetyHandle.confirmedSafetyOutboxId() : null;
         Long thumbSafetyId = safetyHandle != null ? safetyHandle.thumbSafetyOutboxId() : null;
 
         try {
             s3Service.deleteFile(confirmedKey);
-            storageCleanupOutboxService.deleteOutboxIfNeverClaimedRequiresNew(confirmedSafetyId);
+            if (!confirmedUploadUncertain) {
+                storageCleanupOutboxService.deleteOutboxIfNeverClaimedRequiresNew(confirmedSafetyId);
+            } else {
+                // 원격 쓰기 결과가 불명확한 상태에서 즉시 삭제가 404 정상 반환할 수 있으므로
+                // 지연 안전망 outbox 행을 제거하지 않고 그대로 보존한다.
+                log.info("[Asset] 불명확한 confirmed 업로드 롤백 - 지연 안전망 outbox 보존 - assetId: {}, outboxId: {}",
+                        assetId, confirmedSafetyId);
+            }
         } catch (Exception e) {
-            log.warn("[Asset] 롤백된 confirmed GCS 객체 정리 실패 (outbox 이월) - assetId: {}, key: {}, error: {}",
+            log.warn("[Asset] 롤백된 confirmed GCS 객체 정리 실패 (지연 안전망 보존 + 즉시 재시도 outbox 추가) - assetId: {}, key: {}, error: {}",
                     assetId, confirmedKey, e.getMessage());
-            storageCleanupOutboxService.expediteOrReEnqueueRequiresNew(confirmedSafetyId, confirmedKey);
+            // 기존 지연 안전망(confirmedSafetyId)을 앞당겨 소진하지 않고 유지하면서 즉시 재시도 행을 별도 추가한다.
+            storageCleanupOutboxService.enqueueRequiresNew(confirmedKey, null, LocalDateTime.now());
         }
         if (pendingThumbKey != null && !pendingThumbKey.equals(confirmedKey)) {
             try {
                 s3Service.deleteFile(pendingThumbKey);
-                storageCleanupOutboxService.deleteOutboxIfNeverClaimedRequiresNew(thumbSafetyId);
+                if (!thumbUploadUncertain) {
+                    storageCleanupOutboxService.deleteOutboxIfNeverClaimedRequiresNew(thumbSafetyId);
+                } else {
+                    log.info("[Asset] 불명확한 이미지 썸네일 업로드 롤백 - 지연 안전망 outbox 보존 - assetId: {}, outboxId: {}",
+                            assetId, thumbSafetyId);
+                }
             } catch (Exception e) {
-                log.warn("[Asset] 롤백된 고아 썸네일 GCS 객체 정리 실패 (outbox 이월) - assetId: {}, key: {}, error: {}",
+                log.warn("[Asset] 롤백된 고아 썸네일 GCS 객체 정리 실패 (지연 안전망 보존 + 즉시 재시도 outbox 추가) - assetId: {}, key: {}, error: {}",
                         assetId, pendingThumbKey, e.getMessage());
-                storageCleanupOutboxService.expediteOrReEnqueueRequiresNew(thumbSafetyId, pendingThumbKey);
+                storageCleanupOutboxService.enqueueRequiresNew(pendingThumbKey, null, LocalDateTime.now());
             }
         }
         // 시도별 고유 키를 사용하므로 outbox 이월 여부와 무관하게 이전 토큰·lease를 즉시 해제해 재시도를 허용한다.
@@ -722,6 +806,7 @@ public class AssetsServiceImpl implements AssetsService {
         reconcileFailedAssets();
         reconcileActiveStagingCleanups();
         storageCleanupOutboxService.processDueOutboxItems();
+        storageCleanupOutboxService.reconcileOrphanStorageObjects();
     }
 
     private void reconcileExpiredPendingAssets() {

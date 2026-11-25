@@ -53,10 +53,13 @@ public class GcsServiceImpl implements GcsService {
         if (gcsKey == null || gcsKey.isBlank()) return;
 
         try {
-            BlobId blobId = generation != null
-                    ? BlobId.of(bucketName, gcsKey, generation)
-                    : BlobId.of(bucketName, gcsKey);
-            storage.delete(blobId);
+            if (generation != null) {
+                storage.delete(
+                        BlobId.of(bucketName, gcsKey),
+                        Storage.BlobSourceOption.generationMatch(generation));
+            } else {
+                storage.delete(BlobId.of(bucketName, gcsKey));
+            }
             log.info("[GCS] 파일 삭제 성공: {}, generation={}", gcsKey, generation);
         } catch (StorageException e) {
             if (e.getCode() == 404 || (generation != null && e.getCode() == 412)) {
@@ -66,6 +69,36 @@ public class GcsServiceImpl implements GcsService {
             }
             log.error("[GCS] 파일 삭제 실패: {}, generation={}, code={}, message={}",
                     gcsKey, generation, e.getCode(), e.getMessage(), e);
+            throw new BusinessException(ErrorCode.COMMON500);
+        }
+    }
+
+    @Override
+    public List<ListedBlob> listObjects(String prefix) {
+        if (prefix == null || prefix.isBlank()) {
+            return List.of();
+        }
+        try {
+            List<ListedBlob> result = new ArrayList<>();
+            com.google.api.gax.paging.Page<Blob> page = storage.list(
+                    bucketName,
+                    Storage.BlobListOption.prefix(prefix));
+            if (page != null) {
+                for (Blob blob : page.iterateAll()) {
+                    if (blob == null || blob.getName() == null || blob.isDirectory()) {
+                        continue;
+                    }
+                    java.time.Instant updatedAt = blob.getUpdateTimeOffsetDateTime() != null
+                            ? blob.getUpdateTimeOffsetDateTime().toInstant()
+                            : (blob.getCreateTimeOffsetDateTime() != null
+                                    ? blob.getCreateTimeOffsetDateTime().toInstant()
+                                    : null);
+                    result.add(new ListedBlob(blob.getName(), blob.getGeneration(), updatedAt));
+                }
+            }
+            return result;
+        } catch (StorageException e) {
+            log.error("[GCS] 객체 목록 조회 실패: prefix={}, message={}", prefix, e.getMessage(), e);
             throw new BusinessException(ErrorCode.COMMON500);
         }
     }
