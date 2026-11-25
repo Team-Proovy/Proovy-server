@@ -49,6 +49,9 @@ public interface StorageCleanupOutboxRepository extends JpaRepository<StorageCle
 
     boolean existsByObjectKey(String objectKey);
 
+    @Query("SELECT DISTINCT o.objectKey FROM StorageCleanupOutbox o WHERE o.objectKey IN :keys")
+    List<String> findObjectKeysIn(@Param("keys") java.util.Collection<String> keys);
+
     @Modifying(clearAutomatically = true, flushAutomatically = true)
     @Query("UPDATE StorageCleanupOutbox o " +
            "SET o.attempts = o.attempts + 1, " +

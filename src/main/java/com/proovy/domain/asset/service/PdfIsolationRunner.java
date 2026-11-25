@@ -123,9 +123,13 @@ public final class PdfIsolationRunner {
 
             List<String> cmd = new ArrayList<>();
             cmd.add(javaBin);
+            cmd.add("-Xms16m");
             cmd.add(WORKER_MAX_HEAP);
+            cmd.add("-XX:+UseSerialGC");
+            cmd.add("-XX:TieredStopAtLevel=1");
             cmd.add("-XX:+ExitOnOutOfMemoryError");
             cmd.add("-Djava.awt.headless=true");
+            cmd.add("-Djava.security.egd=file:/dev/./urandom");
             if (fatJar) {
                 cmd.add("-Dloader.main=" + PdfWorkerMain.class.getName());
                 cmd.add("-cp");
@@ -168,8 +172,8 @@ public final class PdfIsolationRunner {
             if (!finished) {
                 process.destroyForcibly();
                 stdinWriter.interrupt();
-                log.warn("[PdfIsolation] 워커 실행/전송 deadline 초과 ({}s, 재시도 가능 오류로 보존) - mode: {}",
-                        timeoutSeconds, mode);
+                log.warn("[PdfIsolation] 워커 실행/전송 deadline 초과 ({}s, 재시도 가능 오류로 보존) - mode: {}, stderr: {}",
+                        timeoutSeconds, mode, stderrBuf);
                 // 시작/전송 지연 타임아웃은 파일 검증 거부가 아니므로 PENDING 보존을 위해 COMMON500 반환
                 throw new BusinessException(ErrorCode.COMMON500);
             }

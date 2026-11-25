@@ -1141,12 +1141,14 @@ class AssetsConfirmPostgresTest {
 
     @Test
     void continuousReconciliationSweepsLateOrphansAfterLastOutboxSweepWithGenerationMatch() {
+        storageCleanupOutboxService.resetReconcileCursor();
         String activeConfirmed = "users/1001/notes/2001/confirmed/uuid-rec-active_ok.png";
-        String activeThumb = "users/1001/notes/2001/thumbnails/uuid-rec-active_thumb.jpg";
+        String activeThumb = "users/1001/notes/2001/thumbnails/uuid-rec-active_t2_thumb.jpg";
         String inFlightConfirmed = "users/1001/notes/2001/confirmed/uuid-rec-inflight_ok.png";
         String stagingKey = "users/1001/notes/2001/assets/uuid-rec-stage_ok.png";
+        String legacyUnlinkedThumb = "users/1001/notes/2001/thumbnails/550e8400-e29b-41d4-a716-446655440000_thumb.jpg";
         String lateOrphanConfirmed = "users/1001/notes/2001/confirmed/uuid-rec-late1_ok.png";
-        String lateOrphanThumb = "users/1001/notes/2001/thumbnails/uuid-rec-late2_thumb.jpg";
+        String lateOrphanThumb = "users/1001/notes/2001/thumbnails/uuid-rec-late2_t2_thumb.jpg";
         String transientFailOrphan = "users/1001/notes/2001/confirmed/uuid-rec-late3_ok.png";
 
         Asset active = Asset.builder()
@@ -1176,27 +1178,29 @@ class AssetsConfirmPostgresTest {
         inFlight = assetRepository.saveAndFlush(inFlight);
 
         java.time.Instant now = java.time.Instant.now();
-        when(gcsService.listObjects("users/")).thenReturn(java.util.List.of(
-                new GcsService.ListedBlob(activeConfirmed, 701L, now),
-                new GcsService.ListedBlob(activeThumb, 702L, now),
-                new GcsService.ListedBlob(inFlightConfirmed, 703L, now),
-                new GcsService.ListedBlob(stagingKey, 704L, now),
-                new GcsService.ListedBlob(lateOrphanConfirmed, 705L, now),
-                new GcsService.ListedBlob(lateOrphanThumb, 706L, now),
-                new GcsService.ListedBlob(transientFailOrphan, 707L, now)
-        ));
+        when(gcsService.listObjectsPage("users/", null, StorageCleanupOutboxService.RECONCILE_PAGE_SIZE))
+                .thenReturn(new GcsService.ListedBlobPage(java.util.List.of(
+                        new GcsService.ListedBlob(activeConfirmed, 701L, now),
+                        new GcsService.ListedBlob(activeThumb, 702L, now),
+                        new GcsService.ListedBlob(inFlightConfirmed, 703L, now),
+                        new GcsService.ListedBlob(stagingKey, 704L, now),
+                        new GcsService.ListedBlob(legacyUnlinkedThumb, 708L, now),
+                        new GcsService.ListedBlob(lateOrphanConfirmed, 705L, now),
+                        new GcsService.ListedBlob(lateOrphanThumb, 706L, now),
+                        new GcsService.ListedBlob(transientFailOrphan, 707L, now)
+                ), null));
         doThrow(new BusinessException(ErrorCode.COMMON500))
                 .when(gcsService).deleteFile(transientFailOrphan, 707L);
 
         try {
             assetsService.cleanupFailedUploadAssets();
 
-            // 마지막 outbox sweep 이후 콜백 없이 남은 늦은 승격·썸네일 고아 객체를 generation-match로 수거한다
+            // 마지막 outbox sweep 이후 콜백 없이 남은 늦은 tracked 승격·썸네일 고아 객체를 generation-match로 수거한다
             verify(gcsService).deleteFile(lateOrphanConfirmed, 705L);
             verify(gcsService).deleteFile(lateOrphanThumb, 706L);
             verify(gcsService).deleteFile(transientFailOrphan, 707L);
 
-            // ACTIVE 원본/썸네일, 진행 중 intent, 클라이언트 staging 키는 절대 삭제하지 않는다
+            // ACTIVE 원본/썸네일, 진행 중 intent, staging, 그리고 구 배포본 레거시 네임스페이스(_thumb.jpg)는 절대 삭제하지 않는다
             verify(gcsService, never()).deleteFile(activeConfirmed);
             verify(gcsService, never()).deleteFile(activeConfirmed, 701L);
             verify(gcsService, never()).deleteFile(activeThumb);
@@ -1205,6 +1209,8 @@ class AssetsConfirmPostgresTest {
             verify(gcsService, never()).deleteFile(inFlightConfirmed, 703L);
             verify(gcsService, never()).deleteFile(stagingKey);
             verify(gcsService, never()).deleteFile(stagingKey, 704L);
+            verify(gcsService, never()).deleteFile(legacyUnlinkedThumb);
+            verify(gcsService, never()).deleteFile(legacyUnlinkedThumb, 708L);
 
             // 일시적 삭제 실패 고아 객체는 동일 generation으로 outbox에 영속 등록되어 후속 재시도된다
             var queued = outboxRepository.findAll().stream()
@@ -1320,7 +1326,7 @@ class AssetsConfirmPostgresTest {
             var resp = assetsService.confirmUpload(ALICE, pending.getId());
             Asset active = assetRepository.findById(resp.getAssetId()).orElseThrow();
             String confirmedKey = active.getObjectKey();
-            String expectedUnreferencedThumbKey = ThumbnailService.generateThumbnailS3Key(confirmedKey);
+            String expectedUnreferencedThumbKey = ThumbnailService.generateTrackedThumbnailS3Key(confirmedKey, null);
 
             assertThat(active.getStatus()).isEqualTo(AssetStatus.ACTIVE);
             assertThat(active.getThumbnailObjectKey()).isEqualTo(confirmedKey);
@@ -1582,6 +1588,120 @@ class AssetsConfirmPostgresTest {
             }
             assetRepository.deleteById(active.getId());
         }
+    }
+
+    @Test
+    void asyncThumbnailLateWriteAfterBothOutboxesExhaustedIsReconciledEvenWhenPendingRemainedSet() {
+        storageCleanupOutboxService.resetReconcileCursor();
+        String confirmedKey = "users/1001/notes/2001/confirmed/uuid-abandoned-pdf_doc.pdf";
+        Asset active = assetRepository.saveAndFlush(Asset.builder()
+                .userId(ALICE)
+                .noteId(ALICE_NOTE)
+                .fileName("abandoned-pdf.pdf")
+                .fileSize(2048L)
+                .mimeType("application/pdf")
+                .objectKey(confirmedKey)
+                .source(Asset.AssetSource.upload)
+                .status(AssetStatus.ACTIVE)
+                .build());
+        String thumbKey = ThumbnailService.generateTrackedThumbnailS3Key(confirmedKey, "deadbeef");
+        String liveThumbKey = ThumbnailService.generateTrackedThumbnailS3Key(confirmedKey, "cafebabe");
+
+        try {
+            // 1) 실제 claim 및 쓰기 직전 펜스 통과 상태 확인 (pendingThumbnailObjectKey + primary/followUp 2행)
+            var handle = thumbnailService.claimAsyncThumbnailSafetyHandle(active.getId(), thumbKey);
+            assertThat(handle).isNotNull();
+            assertThat(storageCleanupOutboxService.isNeverClaimed(handle.primaryOutboxId())).isTrue();
+            assertThat(storageCleanupOutboxService.isNeverClaimed(handle.followUpOutboxId())).isTrue();
+            assertThat(assetRepository.existsByIdAndStatusAndPendingThumbnailObjectKey(
+                    active.getId(), AssetStatus.ACTIVE, thumbKey)).isTrue();
+
+            // 2) GCS 쓰기가 지연된 사이 두 outbox(primary + followUp)가 모두 만기 sweep되어 소진된다
+            jdbcTemplate.update(
+                    "UPDATE storage_cleanup_outbox SET not_before = ? WHERE id IN (?, ?)",
+                    java.sql.Timestamp.valueOf(LocalDateTime.now().minusSeconds(5)),
+                    handle.primaryOutboxId(),
+                    handle.followUpOutboxId());
+            assetsService.cleanupFailedUploadAssets();
+
+            assertThat(outboxRepository.findById(handle.primaryOutboxId())).isEmpty();
+            assertThat(outboxRepository.findById(handle.followUpOutboxId())).isEmpty();
+            // 마지막 outbox 소진 시 pending 표식도 함께 해제된다
+            assertThat(assetRepository.findById(active.getId()).orElseThrow().getPendingThumbnailObjectKey()).isNull();
+
+            // 3) 크래시 등으로 pending 표식이 ACTIVE 행에 그대로 남아 있는 최악 경합 상태를 재현해도,
+            //    연결은 여전히 ASSET4091로 영구 불가이며, 늦게 도착한 GCS 객체(gen=911)는 다음 대조에서 generation-match 수거된다
+            jdbcTemplate.update(
+                    "UPDATE assets SET pending_thumbnail_object_key = ? WHERE id = ?",
+                    thumbKey,
+                    active.getId());
+            assertThatThrownBy(() -> thumbnailService.updateAssetThumbnail(
+                    active.getId(), thumbKey, handle.primaryOutboxId(), handle.followUpOutboxId()))
+                    .isInstanceOf(BusinessException.class)
+                    .extracting(e -> ((BusinessException) e).getErrorCode())
+                    .isEqualTo(ErrorCode.ASSET4091);
+
+            when(gcsService.listObjectsPage("users/", null, StorageCleanupOutboxService.RECONCILE_PAGE_SIZE))
+                    .thenReturn(new GcsService.ListedBlobPage(java.util.List.of(
+                            new GcsService.ListedBlob(confirmedKey, 910L, java.time.Instant.now()),
+                            new GcsService.ListedBlob(thumbKey, 911L, java.time.Instant.now())
+                    ), null));
+
+            assetsService.cleanupFailedUploadAssets();
+
+            verify(gcsService).deleteFile(thumbKey, 911L);
+            verify(gcsService, never()).deleteFile(confirmedKey, 910L);
+            Asset afterReconcile = assetRepository.findById(active.getId()).orElseThrow();
+            assertThat(afterReconcile.getPendingThumbnailObjectKey()).isNull();
+            assertThat(afterReconcile.getThumbnailObjectKey()).isNull();
+
+            // 4) 반면 안전망 outbox가 아직 살아 있는 정상 진행 중 시도(liveThumbKey)는 배경 대조가 절대 건드리지 않는다
+            var liveHandle = thumbnailService.claimAsyncThumbnailSafetyHandle(active.getId(), liveThumbKey);
+            assertThat(liveHandle).isNotNull();
+            when(gcsService.listObjectsPage("users/", null, StorageCleanupOutboxService.RECONCILE_PAGE_SIZE))
+                    .thenReturn(new GcsService.ListedBlobPage(java.util.List.of(
+                            new GcsService.ListedBlob(liveThumbKey, 912L, java.time.Instant.now())
+                    ), null));
+            assetsService.cleanupFailedUploadAssets();
+            verify(gcsService, never()).deleteFile(liveThumbKey);
+            verify(gcsService, never()).deleteFile(liveThumbKey, 912L);
+        } finally {
+            jdbcTemplate.update("DELETE FROM storage_cleanup_outbox WHERE object_key IN (?, ?)", thumbKey, liveThumbKey);
+            assetRepository.deleteById(active.getId());
+        }
+    }
+
+    @Test
+    void continuousReconciliationBoundsPagesPerRunAndResumesFromPageCursor() {
+        storageCleanupOutboxService.resetReconcileCursor();
+        java.time.Instant now = java.time.Instant.now();
+        String orphanPage1 = "users/1001/notes/2001/confirmed/uuid-page1_a.png";
+        String orphanPage6 = "users/1001/notes/2001/thumbnails/uuid-page6-12345678_t2_thumb.jpg";
+
+        int pageSize = StorageCleanupOutboxService.RECONCILE_PAGE_SIZE;
+        when(gcsService.listObjectsPage("users/", null, pageSize))
+                .thenReturn(new GcsService.ListedBlobPage(
+                        java.util.List.of(new GcsService.ListedBlob(orphanPage1, 951L, now)), "tok-2"));
+        when(gcsService.listObjectsPage("users/", "tok-2", pageSize))
+                .thenReturn(new GcsService.ListedBlobPage(java.util.List.of(), "tok-3"));
+        when(gcsService.listObjectsPage("users/", "tok-3", pageSize))
+                .thenReturn(new GcsService.ListedBlobPage(java.util.List.of(), "tok-4"));
+        when(gcsService.listObjectsPage("users/", "tok-4", pageSize))
+                .thenReturn(new GcsService.ListedBlobPage(java.util.List.of(), "tok-5"));
+        when(gcsService.listObjectsPage("users/", "tok-5", pageSize))
+                .thenReturn(new GcsService.ListedBlobPage(java.util.List.of(), "tok-6"));
+        when(gcsService.listObjectsPage("users/", "tok-6", pageSize))
+                .thenReturn(new GcsService.ListedBlobPage(
+                        java.util.List.of(new GcsService.ListedBlob(orphanPage6, 956L, now)), null));
+
+        // 1차 주기: 최대 5페이지만 처리하고 커서(tok-6)를 보존한다 (6페이지 고아는 아직 미조회)
+        storageCleanupOutboxService.reconcileOrphanStorageObjects();
+        verify(gcsService).deleteFile(orphanPage1, 951L);
+        verify(gcsService, never()).deleteFile(orphanPage6, 956L);
+
+        // 2차 주기: tok-6부터 이어 읽어 6페이지 고아를 generation-match로 수거하고 커서를 초기화한다
+        storageCleanupOutboxService.reconcileOrphanStorageObjects();
+        verify(gcsService).deleteFile(orphanPage6, 956L);
     }
 
     private static byte[] encodeTestPng(int w, int h, Color color) throws Exception {

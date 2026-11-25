@@ -500,7 +500,7 @@ class AssetContentValidatorTest {
         when(gcsService.readFileBytesBoundedPinned(eq(stagingKey), anyLong(), eq(ErrorCode.ASSET4002)))
                 .thenReturn(new GcsService.PinnedBlobBytes(png, 77L));
         when(thumbnailService.generateThumbnailSync(eq(png), any(), eq("image/png")))
-                .thenAnswer(inv -> ThumbnailService.generateThumbnailS3Key(inv.getArgument(1)));
+                .thenAnswer(inv -> ThumbnailService.generateTrackedThumbnailS3Key(inv.getArgument(1), null));
         when(gcsService.getThumbnailUrl(any()))
                 .thenReturn("https://example.test/thumb.jpg");
 

@@ -13,11 +13,25 @@ public interface GcsService {
     record ListedBlob(String objectKey, Long generation, java.time.Instant updatedAt) {
     }
 
+    record ListedBlobPage(List<ListedBlob> blobs, String nextPageToken) {
+    }
+
     /**
      * 지정 prefix 아래 저장된 GCS 객체 메타데이터 목록을 조회한다 (지속적 고아 객체 대조용).
      */
     default List<ListedBlob> listObjects(String prefix) {
         return List.of();
+    }
+
+    /**
+     * 지정 prefix 아래 GCS 객체를 bounded page(pageSize + pageToken) 단위로 조회한다.
+     */
+    default ListedBlobPage listObjectsPage(String prefix, String pageToken, int pageSize) {
+        if (pageToken != null && !pageToken.isBlank()) {
+            return new ListedBlobPage(List.of(), null);
+        }
+        List<ListedBlob> all = listObjects(prefix);
+        return new ListedBlobPage(all != null ? all : List.of(), null);
     }
 
     /**

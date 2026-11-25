@@ -137,7 +137,10 @@ public class ThumbnailService {
             byte[] thumbnailBytes = createImageThumbnail(fileBytes);
 
             // 2. 썸네일 S3 키 생성
-            String thumbnailS3Key = generateThumbnailS3Key(s3Key);
+            //    확정(/confirmed/) 키에서 파생되는 동기 썸네일은 DB 안전망 선행 영속화가 보장된 tracked 네임스페이스(_t2_thumb.jpg)를 사용한다.
+            String thumbnailS3Key = StorageCleanupOutboxService.isConfirmedObjectKey(s3Key)
+                    ? generateTrackedThumbnailS3Key(s3Key, null)
+                    : generateThumbnailS3Key(s3Key);
 
             // 3. 썸네일 S3 업로드
             try (InputStream thumbnailStream = new ByteArrayInputStream(thumbnailBytes)) {
@@ -190,10 +193,10 @@ public class ThumbnailService {
                 return;
             }
 
-            // 4. 시도별 고유 썸네일 S3 키 생성 및 Note 잠금 하에 2단계 안전망 outbox 등록
+            // 4. 시도별 고유 tracked 썸네일 S3 키 생성 및 Note 잠금 하에 2단계 안전망 outbox 등록
             //    (primary: 정리/연결 배제 게이트, followUp: primary 조기 sweep 후 지연 쓰기·크래시 수거 보장)
             String attemptSuffix = java.util.UUID.randomUUID().toString().substring(0, 8);
-            thumbnailS3Key = generateThumbnailS3Key(s3Key, attemptSuffix);
+            thumbnailS3Key = generateTrackedThumbnailS3Key(s3Key, attemptSuffix);
             safetyHandle = getSelf().claimAsyncThumbnailSafetyHandle(assetId, thumbnailS3Key);
             if (safetyHandle == null && noteRepository != null) {
                 log.info("[Thumbnail] 자산이 이미 삭제/비활성 상태라 썸네일 업로드를 중단 - assetId: {}", assetId);
@@ -475,7 +478,13 @@ public class ThumbnailService {
     }
 
     /**
-     * 썸네일 S3 키 생성
+     * 구 버전 바이너리(_thumb.jpg)와 물리적으로 분리되는 DB 선행 영속화 전용 썸네일 접미사.
+     * 구 버전은 fileName.split("_")[0] + "_thumb.jpg"만 생성하므로 "_t2_thumb.jpg"와 절대 충돌하지 않는다.
+     */
+    public static final String TRACKED_THUMBNAIL_SUFFIX = "_t2_thumb.jpg";
+
+    /**
+     * 썸네일 S3 키 생성 (레거시 비추적 형식)
      * users/{userId}/notes/{noteId}/assets/{uuid}_{filename}
      * → users/{userId}/notes/{noteId}/thumbnails/{uuid}_thumb.jpg
      */
@@ -484,6 +493,18 @@ public class ThumbnailService {
     }
 
     public static String generateThumbnailS3Key(String originalS3Key, String attemptSuffix) {
+        return buildThumbnailS3Key(originalS3Key, attemptSuffix, "_thumb.jpg");
+    }
+
+    /**
+     * DB 안전망 선행 영속화(outbox + pending_thumbnail_object_key)를 거치는 신규 시도 전용 썸네일 키를 생성한다.
+     * 배경 고아 대조 스캔은 이 접미사(_t2_thumb.jpg)와 /confirmed/ 범위만 대상으로 삼아 구 바이너리와의 혼재 배포에서 fail-closed로 동작한다.
+     */
+    public static String generateTrackedThumbnailS3Key(String originalS3Key, String attemptSuffix) {
+        return buildThumbnailS3Key(originalS3Key, attemptSuffix, TRACKED_THUMBNAIL_SUFFIX);
+    }
+
+    private static String buildThumbnailS3Key(String originalS3Key, String attemptSuffix, String suffix) {
         String[] parts = originalS3Key.split("/");
         if (parts.length < 5) {
             throw new IllegalArgumentException("잘못된 S3 키 형식: " + originalS3Key);
@@ -493,10 +514,10 @@ public class ThumbnailService {
         String fileName = parts[parts.length - 1];
         String uuid = fileName.split("_")[0];
         String leaf = (attemptSuffix != null && !attemptSuffix.isBlank())
-                ? uuid + "-" + attemptSuffix + "_thumb.jpg"
-                : uuid + "_thumb.jpg";
+                ? uuid + "-" + attemptSuffix + suffix
+                : uuid + suffix;
 
-        // users/{userId}/notes/{noteId}/thumbnails/{uuid}[ -attempt ]_thumb.jpg
+        // users/{userId}/notes/{noteId}/thumbnails/{uuid}[-attempt]{suffix}
         return String.format("%s/%s/%s/%s/thumbnails/%s",
                 parts[0], parts[1], parts[2], parts[3], leaf);
     }

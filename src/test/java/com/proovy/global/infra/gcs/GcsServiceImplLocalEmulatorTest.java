@@ -145,6 +145,24 @@ class GcsServiceImplLocalEmulatorTest {
 
         var listed = service.listObjects("users/");
         assertThat(listed).containsExactly(new GcsService.ListedBlob(key, 777L, updated.toInstant()));
+
+        // listObjectsPage는 pageSize/pageToken으로 단일 페이지(getValues)만 조회하고 iterateAll을 호출하지 않는다
+        @SuppressWarnings("unchecked")
+        com.google.api.gax.paging.Page<com.google.cloud.storage.Blob> singlePage =
+                org.mockito.Mockito.mock(com.google.api.gax.paging.Page.class);
+        org.mockito.Mockito.when(singlePage.getValues()).thenReturn(java.util.List.of(dirBlob, fileBlob));
+        org.mockito.Mockito.when(singlePage.getNextPageToken()).thenReturn("cursor-page-2");
+        org.mockito.Mockito.when(storage.list(
+                        "test-bucket",
+                        Storage.BlobListOption.prefix("users/"),
+                        Storage.BlobListOption.pageSize(200),
+                        Storage.BlobListOption.pageToken("cursor-page-1")))
+                .thenReturn(singlePage);
+
+        var paged = service.listObjectsPage("users/", "cursor-page-1", 200);
+        assertThat(paged.blobs()).containsExactly(new GcsService.ListedBlob(key, 777L, updated.toInstant()));
+        assertThat(paged.nextPageToken()).isEqualTo("cursor-page-2");
+        org.mockito.Mockito.verify(singlePage, org.mockito.Mockito.never()).iterateAll();
     }
 
     private static String generatePkcs8Pem() throws Exception {

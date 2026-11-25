@@ -329,7 +329,7 @@ public class AssetsServiceImpl implements AssetsService {
         final String attemptSuffix = promotionToken.substring(0, 8);
         final String confirmedS3Key = buildConfirmedS3Key(stagingS3Key, validated.sha256(), attemptSuffix);
         final String expectedPendingThumbnailKey = mimeType.startsWith("image/")
-                ? ThumbnailService.generateThumbnailS3Key(confirmedS3Key)
+                ? ThumbnailService.generateTrackedThumbnailS3Key(confirmedS3Key, null)
                 : null;
         final Long stagingGeneration = pinned != null ? pinned.generation() : null;
         final Long assetIdRef = asset.getId();

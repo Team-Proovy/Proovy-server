@@ -34,12 +34,21 @@ public class StorageCleanupOutboxService {
     private static final int CLAIM_SECONDS = 120;
     private static final int RETRY_DELAY_SECONDS = 60;
     private static final String RECONCILE_PREFIX = "users/";
+    static final int RECONCILE_PAGE_SIZE = 200;
+    static final int RECONCILE_MAX_PAGES_PER_RUN = 5;
+    static final long RECONCILE_TIME_BUDGET_MS = 15_000L;
+    private static final java.util.regex.Pattern CONFIRMED_OBJECT_KEY_PATTERN =
+            java.util.regex.Pattern.compile("^users/[0-9]+/notes/[0-9]+/confirmed/[^/]+$");
+    private static final java.util.regex.Pattern TRACKED_THUMBNAIL_KEY_PATTERN =
+            java.util.regex.Pattern.compile("^users/[0-9]+/notes/[0-9]+/thumbnails/[^/]+_t2_thumb\\.jpg$");
 
     private final StorageCleanupOutboxRepository outboxRepository;
     private final AssetRepository assetRepository;
     private final TurnAttachmentRepository turnAttachmentRepository;
     private final GcsService gcsService;
     private final PlatformTransactionManager transactionManager;
+    private final java.util.concurrent.atomic.AtomicReference<String> reconcilePageToken =
+            new java.util.concurrent.atomic.AtomicReference<>(null);
 
     @Autowired
     public StorageCleanupOutboxService(StorageCleanupOutboxRepository outboxRepository,
@@ -247,32 +256,87 @@ public class StorageCleanupOutboxService {
         }
     }
 
+    private record PageSnapshotResult(
+            java.util.Set<String> protectedKeys,
+            java.util.Set<String> abandonedActivePendingThumbKeys) {
+    }
+
     /**
-     * 버킷(GCS) 실물 객체와 DB(Asset·TurnAttachment·Outbox)를 지속 대조하여,
-     * 마지막 outbox sweep 이후 뒤늦게 도착한 승격 원본(/confirmed/)·썸네일(/thumbnails/) 고아 객체를
-     * generation-match 삭제로 발견·수거한다.
+     * 버킷(GCS) 실물 객체와 DB(Asset·TurnAttachment·Outbox)를 bounded paging + 배치 조회로 지속 대조하여,
+     * 마지막 outbox sweep 이후 뒤늦게 도착한 신규 tracked 승격 원본(/confirmed/)·tracked 썸네일(_t2_thumb.jpg)
+     * 고아 객체를 generation-match 삭제로 발견·수거한다.
+     *
+     * 구 배포본 바이너리가 DB 선행 기록 없이 쓰는 레거시 썸네일(_thumb.jpg)과 클라이언트 staging(/assets/)은
+     * 스캔 범위에서 원천 제외(fail-closed)하므로 구/신 바이너리 혼재 롤링 배포에서도 오삭제하지 않는다.
      */
     public void reconcileOrphanStorageObjects() {
-        List<GcsService.ListedBlob> blobs;
-        try {
-            blobs = gcsService.listObjects(RECONCILE_PREFIX);
-        } catch (Exception e) {
-            log.warn("[CleanupReconcile] GCS 객체 목록 조회 실패 (다음 주기 재시도): {}", e.getMessage());
-            return;
+        long deadlineNanos = System.nanoTime() + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(RECONCILE_TIME_BUDGET_MS);
+        String pageToken = reconcilePageToken.get();
+        int pagesScanned = 0;
+
+        while (pagesScanned < RECONCILE_MAX_PAGES_PER_RUN && System.nanoTime() < deadlineNanos) {
+            GcsService.ListedBlobPage page;
+            try {
+                page = gcsService.listObjectsPage(RECONCILE_PREFIX, pageToken, RECONCILE_PAGE_SIZE);
+                if (page == null) {
+                    if (pageToken == null) {
+                        List<GcsService.ListedBlob> fallback = gcsService.listObjects(RECONCILE_PREFIX);
+                        page = new GcsService.ListedBlobPage(fallback != null ? fallback : List.of(), null);
+                    } else {
+                        reconcilePageToken.set(null);
+                        break;
+                    }
+                }
+            } catch (Exception e) {
+                log.warn("[CleanupReconcile] GCS 페이지 목록 조회 실패 (다음 주기 재시도): {}", e.getMessage());
+                return;
+            }
+
+            pagesScanned++;
+            List<GcsService.ListedBlob> blobs = page.blobs();
+            if (blobs != null && !blobs.isEmpty()) {
+                reconcilePageBlobs(blobs);
+            }
+
+            String nextToken = (page.nextPageToken() != null && !page.nextPageToken().isBlank())
+                    ? page.nextPageToken()
+                    : null;
+            reconcilePageToken.set(nextToken);
+            if (nextToken == null) {
+                break;
+            }
+            pageToken = nextToken;
         }
-        if (blobs == null || blobs.isEmpty()) {
+    }
+
+    void resetReconcileCursor() {
+        reconcilePageToken.set(null);
+    }
+
+    private void reconcilePageBlobs(List<GcsService.ListedBlob> blobs) {
+        List<GcsService.ListedBlob> candidates = new ArrayList<>();
+        java.util.Set<String> candidateKeys = new java.util.LinkedHashSet<>();
+        for (GcsService.ListedBlob blob : blobs) {
+            if (blob == null || blob.objectKey() == null || !isContinuouslyReconcilableKey(blob.objectKey())) {
+                continue;
+            }
+            candidates.add(blob);
+            candidateKeys.add(blob.objectKey());
+        }
+        if (candidates.isEmpty()) {
             return;
         }
 
-        for (GcsService.ListedBlob blob : blobs) {
-            if (blob == null || blob.objectKey() == null || !isServerManagedImmutableKey(blob.objectKey())) {
-                continue;
-            }
+        // 페이지 전체 후보를 단일 REPEATABLE READ 스냅샷 + 3회 배치 IN 조회로 일괄 판정한다.
+        PageSnapshotResult snapshot = executeRepeatableReadReadOnly(() -> lookupProtectedKeysInBatch(candidateKeys));
+        java.util.Set<String> protectedKeys = snapshot != null ? snapshot.protectedKeys() : java.util.Set.of();
+        java.util.Set<String> abandonedPendingKeys = snapshot != null
+                ? snapshot.abandonedActivePendingThumbKeys()
+                : java.util.Set.of();
+
+        for (GcsService.ListedBlob blob : candidates) {
             String key = blob.objectKey();
-            // REPEATABLE READ 단일 MVCC 스냅샷 안에서 Asset·TurnAttachment·Outbox를 함께 확인해
-            // 승격/활성화/삭제 커밋 경계의 중간 상태를 오탐하지 않는다.
-            Boolean referencedOrTracked = executeRepeatableReadReadOnly(() -> isKeyReferencedOrTracked(key));
-            if (Boolean.TRUE.equals(referencedOrTracked)) {
+            if (protectedKeys.contains(key)) {
                 continue;
             }
             try {
@@ -288,23 +352,82 @@ public class StorageCleanupOutboxService {
                         key, blob.generation(), e.getMessage());
                 enqueueRequiresNew(key, blob.generation(), LocalDateTime.now().plusSeconds(RETRY_DELAY_SECONDS));
             }
+            if (abandonedPendingKeys.contains(key) && assetRepository != null) {
+                executeRequiresNew(() -> assetRepository.clearAbandonedActivePendingThumbnail(key));
+            }
         }
     }
 
-    static boolean isServerManagedImmutableKey(String objectKey) {
+    private PageSnapshotResult lookupProtectedKeysInBatch(java.util.Set<String> candidateKeys) {
+        java.util.Set<String> protectedKeys = new java.util.HashSet<>();
+        java.util.Set<String> activePendingThumbKeys = new java.util.HashSet<>();
+
+        List<String> outboxKeys = outboxRepository.findObjectKeysIn(candidateKeys);
+        if (outboxKeys != null) {
+            protectedKeys.addAll(outboxKeys);
+        }
+
+        if (assetRepository != null) {
+            List<Object[]> assetRefs = assetRepository.findKeyReferencesIn(candidateKeys);
+            if (assetRefs != null) {
+                for (Object[] row : assetRefs) {
+                    String objKey = (String) row[0];
+                    String thumbKey = (String) row[1];
+                    String pendingConfirmedKey = (String) row[2];
+                    String pendingThumbKey = (String) row[3];
+                    AssetStatus status = (AssetStatus) row[4];
+
+                    if (objKey != null && candidateKeys.contains(objKey)) {
+                        protectedKeys.add(objKey);
+                    }
+                    if (thumbKey != null && candidateKeys.contains(thumbKey)) {
+                        protectedKeys.add(thumbKey);
+                    }
+                    if (pendingConfirmedKey != null && candidateKeys.contains(pendingConfirmedKey)) {
+                        protectedKeys.add(pendingConfirmedKey);
+                    }
+                    if (pendingThumbKey != null && candidateKeys.contains(pendingThumbKey)) {
+                        if (status != AssetStatus.ACTIVE) {
+                            // PENDING 승격 중인 이미지 썸네일은 보호한다.
+                            protectedKeys.add(pendingThumbKey);
+                        } else if (!protectedKeys.contains(pendingThumbKey)) {
+                            // ACTIVE 자산의 비동기 썸네일은 안전망 outbox가 1건 이상 살아 있을 때만 연결 가능하다.
+                            // 동일 REPEATABLE READ 스냅샷에서 outbox 행이 0건이면 영구 연결 불가(abandoned) 상태다.
+                            activePendingThumbKeys.add(pendingThumbKey);
+                        }
+                    }
+                }
+            }
+        }
+
+        if (turnAttachmentRepository != null) {
+            List<Object[]> turnRefs = turnAttachmentRepository.findKeyReferencesIn(candidateKeys);
+            if (turnRefs != null) {
+                for (Object[] row : turnRefs) {
+                    String objKey = (String) row[0];
+                    String thumbKey = (String) row[1];
+                    if (objKey != null && candidateKeys.contains(objKey)) {
+                        protectedKeys.add(objKey);
+                    }
+                    if (thumbKey != null && candidateKeys.contains(thumbKey)) {
+                        protectedKeys.add(thumbKey);
+                    }
+                }
+            }
+        }
+
+        activePendingThumbKeys.removeAll(protectedKeys);
+        return new PageSnapshotResult(protectedKeys, activePendingThumbKeys);
+    }
+
+    public static boolean isConfirmedObjectKey(String objectKey) {
+        return objectKey != null && CONFIRMED_OBJECT_KEY_PATTERN.matcher(objectKey).matches();
+    }
+
+    public static boolean isContinuouslyReconcilableKey(String objectKey) {
         return objectKey != null
-                && (objectKey.contains("/confirmed/") || objectKey.contains("/thumbnails/"));
-    }
-
-    private boolean isKeyReferencedOrTracked(String key) {
-        if (assetRepository != null && assetRepository.existsAnyReferenceToKey(key)) {
-            return true;
-        }
-        if (turnAttachmentRepository != null
-                && turnAttachmentRepository.existsByObjectKeyOrThumbnailObjectKey(key, key)) {
-            return true;
-        }
-        return outboxRepository.existsByObjectKey(key);
+                && (CONFIRMED_OBJECT_KEY_PATTERN.matcher(objectKey).matches()
+                        || TRACKED_THUMBNAIL_KEY_PATTERN.matcher(objectKey).matches());
     }
 
     private void processItems(List<StorageCleanupOutbox> items) {
@@ -337,7 +460,14 @@ public class StorageCleanupOutboxService {
                 } else {
                     gcsService.deleteFile(item.getObjectKey());
                 }
-                executeRequiresNew(() -> outboxRepository.deleteIfOwned(id, token) > 0);
+                executeRequiresNew(() -> {
+                    int deleted = outboxRepository.deleteIfOwned(id, token);
+                    if (deleted > 0 && assetRepository != null && !outboxRepository.existsByObjectKey(item.getObjectKey())) {
+                        // 해당 키의 안전망 outbox가 모두 소진되면 영구 연결 불가 시도의 pending 표식도 원자적으로 해제한다.
+                        assetRepository.clearAbandonedActivePendingThumbnail(item.getObjectKey());
+                    }
+                    return deleted > 0;
+                });
             } catch (Exception e) {
                 log.warn("[CleanupOutbox] GCS 객체 삭제 실패 (재시도 예약) - id: {}, key: {}, error: {}",
                         id, item.getObjectKey(), e.getMessage());

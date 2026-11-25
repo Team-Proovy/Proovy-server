@@ -219,6 +219,29 @@ public interface AssetRepository extends JpaRepository<Asset, Long> {
     boolean existsAnyReferenceToKey(@Param("key") String key);
 
     /**
+     * 페이지 단위 고아 대조용 배치 키 참조 조회.
+     * 반환 컬럼: [objectKey, thumbnailObjectKey, pendingConfirmedObjectKey, pendingThumbnailObjectKey, status]
+     */
+    @Query("SELECT a.objectKey, a.thumbnailObjectKey, a.pendingConfirmedObjectKey, a.pendingThumbnailObjectKey, a.status " +
+           "FROM Asset a " +
+           "WHERE a.objectKey IN :keys " +
+           "   OR a.thumbnailObjectKey IN :keys " +
+           "   OR a.pendingConfirmedObjectKey IN :keys " +
+           "   OR a.pendingThumbnailObjectKey IN :keys")
+    List<Object[]> findKeyReferencesIn(@Param("keys") java.util.Collection<String> keys);
+
+    /**
+     * 두 안전망 outbox가 모두 소진되어 영구 연결 불가해진 비동기 썸네일 시도의 pending 표식만 조건부 해제한다.
+     * 후발 시도가 다른 키로 교체한 경우에는 WHERE 조건이 불일치해 건드리지 않는다.
+     */
+    @Modifying(clearAutomatically = true, flushAutomatically = true)
+    @Query("UPDATE Asset a " +
+           "SET a.pendingThumbnailObjectKey = NULL " +
+           "WHERE a.status = com.proovy.domain.asset.entity.AssetStatus.ACTIVE " +
+           "  AND a.pendingThumbnailObjectKey = :key")
+    int clearAbandonedActivePendingThumbnail(@Param("key") String key);
+
+    /**
      * 외부 GCS 업로드 직전 현재 승격 시도 토큰과 lease가 아직 유효한지 확인한다(pre-write fence).
      */
     @Query("SELECT CASE WHEN COUNT(a) > 0 THEN true ELSE false END FROM Asset a " +
