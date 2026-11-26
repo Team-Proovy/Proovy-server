@@ -41,6 +41,7 @@ class DeployWorkflowHygieneTest {
                 .contains("c.get(\"type\") == \"Ready\"")
                 .contains("status.traffic")
                 .contains("t.get(\"tag\")")
+                .contains("if tagged or len(target) != 1 or others:")
                 .contains("65535")
                 .contains("443")
                 .contains("BRAIN_AUTH_MODE=id-token")

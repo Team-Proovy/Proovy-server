@@ -966,6 +966,86 @@ class BrowserRunSsePostgresTest {
         return bound;
     }
 
+    @Test
+    @DisplayName("실제 SecurityFilterChain에서 허용 Origin만 SSE preflight·POST·GET 응답의 CORS 헤더를 통과한다")
+    void sseEndpointsEnforceCorsOriginAndPreflightThroughSecurityChain() throws Exception {
+        String allowedOrigin = "https://proovy.ai.kr";
+        String deniedOrigin = "https://evil.example";
+
+        HttpResponse<Void> allowedPreflight = http.send(HttpRequest.newBuilder(uri("/api/conversations"))
+                        .method("OPTIONS", HttpRequest.BodyPublishers.noBody())
+                        .header("Origin", allowedOrigin)
+                        .header("Access-Control-Request-Method", "POST")
+                        .header("Access-Control-Request-Headers", "Authorization,Content-Type")
+                        .build(),
+                HttpResponse.BodyHandlers.discarding());
+        assertThat(allowedPreflight.statusCode()).isEqualTo(200);
+        assertThat(allowedPreflight.headers().firstValue("Access-Control-Allow-Origin")).contains(allowedOrigin);
+        assertThat(allowedPreflight.headers().firstValue("Access-Control-Allow-Credentials")).contains("true");
+
+        HttpResponse<Void> deniedPreflight = http.send(HttpRequest.newBuilder(uri("/api/conversations"))
+                        .method("OPTIONS", HttpRequest.BodyPublishers.noBody())
+                        .header("Origin", deniedOrigin)
+                        .header("Access-Control-Request-Method", "POST")
+                        .build(),
+                HttpResponse.BodyHandlers.discarding());
+        assertThat(deniedPreflight.statusCode()).isEqualTo(403);
+        assertThat(deniedPreflight.headers().firstValue("Access-Control-Allow-Origin")).isEmpty();
+
+        HttpResponse<Void> deniedPost = http.send(HttpRequest.newBuilder(uri("/api/conversations"))
+                        .header("Authorization", "Bearer " + alice())
+                        .header("Content-Type", "application/json")
+                        .header("Accept", "text/event-stream")
+                        .header("Origin", deniedOrigin)
+                        .POST(HttpRequest.BodyPublishers.ofString(requestBody(UUID.randomUUID().toString(), null)))
+                        .build(),
+                HttpResponse.BodyHandlers.discarding());
+        assertThat(deniedPost.statusCode()).isEqualTo(403);
+        assertThat(deniedPost.headers().firstValue("Access-Control-Allow-Origin")).isEmpty();
+
+        String requestId = UUID.randomUUID().toString();
+        HttpResponse<InputStream> allowedPost = http.send(HttpRequest.newBuilder(uri("/api/conversations"))
+                        .header("Authorization", "Bearer " + alice())
+                        .header("Content-Type", "application/json")
+                        .header("Accept", "text/event-stream")
+                        .header("Origin", allowedOrigin)
+                        .POST(HttpRequest.BodyPublishers.ofString(requestBody(requestId, null)))
+                        .build(),
+                HttpResponse.BodyHandlers.ofInputStream());
+        UUID runId;
+        try (Sse postSse = new Sse(allowedPost.statusCode(),
+                allowedPost.headers().firstValue("Content-Type").orElse(""), null, allowedPost.body())) {
+            assertThat(allowedPost.statusCode()).isEqualTo(200);
+            assertThat(allowedPost.headers().firstValue("Access-Control-Allow-Origin")).contains(allowedOrigin);
+            assertThat(allowedPost.headers().firstValue("Access-Control-Allow-Credentials")).contains("true");
+            runId = UUID.fromString(postSse.nextFrame().json().get("runId").asText());
+        }
+
+        HttpResponse<Void> deniedGet = http.send(HttpRequest.newBuilder(uri("/api/ai-runs/" + runId + "/events"))
+                        .header("Authorization", "Bearer " + alice())
+                        .header("Accept", "text/event-stream")
+                        .header("Origin", deniedOrigin)
+                        .GET()
+                        .build(),
+                HttpResponse.BodyHandlers.discarding());
+        assertThat(deniedGet.statusCode()).isEqualTo(403);
+        assertThat(deniedGet.headers().firstValue("Access-Control-Allow-Origin")).isEmpty();
+
+        HttpResponse<InputStream> allowedGet = http.send(HttpRequest.newBuilder(uri("/api/ai-runs/" + runId + "/events"))
+                        .header("Authorization", "Bearer " + alice())
+                        .header("Accept", "text/event-stream")
+                        .header("Origin", allowedOrigin)
+                        .GET()
+                        .build(),
+                HttpResponse.BodyHandlers.ofInputStream());
+        try (InputStream getBody = allowedGet.body()) {
+            assertThat(allowedGet.statusCode()).isEqualTo(200);
+            assertThat(allowedGet.headers().firstValue("Access-Control-Allow-Origin")).contains(allowedOrigin);
+            assertThat(allowedGet.headers().firstValue("Access-Control-Allow-Credentials")).contains("true");
+        }
+        awaitNoOpenStreams();
+    }
+
     // ------------------------------------------------------------------
     // 검사 도우미
     // ------------------------------------------------------------------

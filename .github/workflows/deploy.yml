@@ -214,9 +214,10 @@ jobs:
           import json, sys
           rev = sys.argv[1]
           traffic = json.loads(sys.argv[2]).get("status", {}).get("traffic", [])
+          tagged = [t for t in traffic if t.get("tag")]
           target = [t for t in traffic if t.get("revisionName") == rev and t.get("percent") == 100 and not t.get("tag")]
-          others = [t for t in traffic if t.get("revisionName") != rev and (t.get("percent", 0) > 0 or t.get("tag"))]
-          if len(target) != 1 or others:
+          others = [t for t in traffic if t.get("revisionName") != rev and t.get("percent", 0) > 0]
+          if tagged or len(target) != 1 or others:
               print(f"Unexpected Cloud Run traffic or tag state for {rev}: {traffic}", file=sys.stderr)
               sys.exit(1)
           ' "${REV_NAME}" "${TRAFFIC_JSON}"
