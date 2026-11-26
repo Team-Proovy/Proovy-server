@@ -9,7 +9,9 @@ import static com.proovy.support.db.ProductRows.BOB_NOTE;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import com.proovy.domain.asset.dto.request.UploadUrlRequest;
 import com.proovy.domain.asset.dto.response.AssetDetailResponse;
+import com.proovy.domain.asset.dto.response.UploadUrlResponse;
 import com.proovy.domain.asset.entity.Asset;
 import com.proovy.domain.asset.entity.AssetPurpose;
 import com.proovy.domain.asset.entity.AssetStatus;
@@ -48,6 +50,7 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
+import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
 
 /**
  * 실제 TURN_ATTACHMENT 확정 → 불투명 UUID attachmentId 발급/상세 조회 → run 접수 원자적 귀속 →
@@ -122,6 +125,75 @@ class TurnAttachmentAdmissionPostgresTest {
     @Autowired AiRunRepository aiRunRepository;
     @Autowired RunAssetAccessProvider accessProvider;
     @Autowired JdbcTemplate jdbc;
+    @MockitoSpyBean GcsService gcsService;
+
+    @Test
+    void realConfirmUploadIssuesOpaqueUuidAndRollsBackOnFailure() throws Exception {
+        java.awt.image.BufferedImage img = new java.awt.image.BufferedImage(2, 2, java.awt.image.BufferedImage.TYPE_INT_RGB);
+        java.io.ByteArrayOutputStream baos = new java.io.ByteArrayOutputStream();
+        javax.imageio.ImageIO.write(img, "png", baos);
+        byte[] validPng = baos.toByteArray();
+
+        // 1. 잘못된 파일(PNG 위장)로 confirmUpload 실패 시 PENDING/FAILED 정리 및 turn_attachment_staging 미생성 확인
+        UploadUrlRequest badReq = new UploadUrlRequest(
+                ALICE_NOTE, "bad.png", "image/png", 100L, AssetPurpose.TURN_ATTACHMENT);
+        UploadUrlResponse badUpload = assetsService.generateUploadUrl(ALICE, badReq);
+        org.mockito.Mockito.doReturn(new GcsService.PinnedBlobBytes("not-a-png".getBytes(StandardCharsets.UTF_8), 11L))
+                .when(gcsService)
+                .readFileBytesBoundedPinned(org.mockito.ArgumentMatchers.anyString(), org.mockito.ArgumentMatchers.anyLong(),
+                        org.mockito.ArgumentMatchers.any());
+        org.mockito.Mockito.doNothing().when(gcsService)
+                .deleteFile(org.mockito.ArgumentMatchers.anyString(), org.mockito.ArgumentMatchers.anyLong());
+
+        assertThatThrownBy(() -> assetsService.confirmUpload(ALICE, badUpload.getAssetId()))
+                .isInstanceOf(BusinessException.class);
+        assertThat(jdbc.queryForObject(
+                "SELECT count(*) FROM turn_attachment_staging WHERE asset_id = ?",
+                Integer.class, badUpload.getAssetId())).isZero();
+        assertThat(assetsService.getAssetDetail(ALICE, badUpload.getAssetId()).getAttachmentId()).isNull();
+
+        // 2. 정상 confirmUpload(TURN_ATTACHMENT) → 불투명 UUID attachmentId 반환 → run 접수 → 서명 URL 발급
+        UploadUrlRequest goodReq = new UploadUrlRequest(
+                ALICE_NOTE, "real-turn.png", "image/png", (long) validPng.length, AssetPurpose.TURN_ATTACHMENT);
+        UploadUrlResponse goodUpload = assetsService.generateUploadUrl(ALICE, goodReq);
+        org.mockito.Mockito.doReturn(new GcsService.PinnedBlobBytes(validPng, 22L))
+                .when(gcsService)
+                .readFileBytesBoundedPinned(org.mockito.ArgumentMatchers.anyString(), org.mockito.ArgumentMatchers.anyLong(),
+                        org.mockito.ArgumentMatchers.any());
+        org.mockito.Mockito.doReturn("ok").when(gcsService)
+                .uploadFile(org.mockito.ArgumentMatchers.anyString(), org.mockito.ArgumentMatchers.any(),
+                        org.mockito.ArgumentMatchers.anyLong(), org.mockito.ArgumentMatchers.anyString());
+
+        AssetDetailResponse confirmed = assetsService.confirmUpload(ALICE, goodUpload.getAssetId());
+        assertThat(confirmed.getPurpose()).isEqualTo("TURN_ATTACHMENT");
+        assertThat(confirmed.getAttachmentId()).isNotNull()
+                .isNotEqualTo(String.valueOf(goodUpload.getAssetId()));
+        UUID issuedUuid = UUID.fromString(confirmed.getAttachmentId());
+
+        ConversationRunRequest runReq = new ConversationRunRequest(
+                UUID.randomUUID().toString(), String.valueOf(ALICE_SECOND_NOTE), "잘못된 노트 테스트", null,
+                List.of(), List.of(), List.of(issuedUuid.toString()), null);
+        assertThatThrownBy(() -> admissionTransaction.admit(ALICE, runReq, BrowserRequestFingerprint.of(runReq)))
+                .isInstanceOf(RunAdmissionRejectedException.class)
+                .extracting(e -> ((RunAdmissionRejectedException) e).getErrorCode())
+                .isEqualTo(ErrorCode.RUN4221);
+
+        ConversationRunRequest validRunReq = new ConversationRunRequest(
+                UUID.randomUUID().toString(), String.valueOf(ALICE_NOTE), "실제 confirm 첨부", null,
+                List.of(), List.of(), List.of(issuedUuid.toString()), null);
+        RunAdmission admitted = admissionTransaction.admit(ALICE, validRunReq, BrowserRequestFingerprint.of(validRunReq));
+        jdbc.update(
+                "UPDATE ai_runs SET status = 'RUNNING', attempt = 1, fence_token = 'fence-real', started_at = now() WHERE run_id = ?",
+                admitted.runId());
+        AiRun run = aiRunRepository.findById(admitted.runId()).orElseThrow();
+        RunAssetAccess access = accessProvider.accessFor(run, null);
+        assertThat(access.turnAttachmentReadUrls()).containsOnlyKeys(issuedUuid.toString());
+        assertThat(access.turnAttachmentReadUrls().get(issuedUuid.toString())).contains("X-Goog-Signature=");
+
+        jdbc.update(
+                "UPDATE ai_runs SET status = 'COMPLETED', response_disposition = 'substantive', completed_at = now() WHERE run_id = ?",
+                admitted.runId());
+    }
 
     @Test
     void confirmedTurnAttachmentsPdfAndImageBindAtomicallyAndEnforceDeletionAndExpiryBoundaries() {

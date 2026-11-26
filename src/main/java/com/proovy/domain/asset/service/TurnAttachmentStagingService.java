@@ -7,6 +7,8 @@ import com.proovy.domain.asset.repository.AssetRepository;
 import com.proovy.domain.run.snapshot.RunSnapshotProperties;
 import com.proovy.global.exception.BusinessException;
 import com.proovy.global.response.ErrorCode;
+import jakarta.persistence.EntityManager;
+import jakarta.persistence.PersistenceContext;
 import java.sql.Timestamp;
 import java.time.Clock;
 import java.time.Duration;
@@ -39,6 +41,9 @@ public class TurnAttachmentStagingService {
     private final AssetRepository assetRepository;
     private final PlatformTransactionManager transactionManager;
     private final Clock clock;
+
+    @PersistenceContext
+    private EntityManager entityManager;
 
     @Autowired
     public TurnAttachmentStagingService(
@@ -271,6 +276,9 @@ public class TurnAttachmentStagingService {
                     candidate.attachmentId(), cutoff);
             if (removedAssetIds.isEmpty()) {
                 return false;
+            }
+            if (entityManager != null) {
+                entityManager.clear();
             }
             Optional<Asset> assetOpt = assetRepository.findById(candidate.assetId());
             if (assetOpt.isEmpty()) {

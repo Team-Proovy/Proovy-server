@@ -593,9 +593,6 @@ public class AssetsServiceImpl implements AssetsService {
 
         // run이 의존한 asset은 hard delete할 수 없다 (S13 DELETING 전환 전, 접수와 같은 Note 잠금 순서)
         runAssetDeletionGuard.requireNoRunDependency(List.of(asset.getNoteId()), List.of(assetId));
-        if (entityManager != null && entityManager.contains(asset)) {
-            entityManager.refresh(asset);
-        }
 
         // Note 잠금 획득 후 L1 캐시를 비우고 최신 자산 상태·키를 재조회한다.
         if (entityManager != null) {
