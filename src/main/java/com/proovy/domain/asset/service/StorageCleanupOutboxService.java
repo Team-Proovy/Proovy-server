@@ -270,7 +270,12 @@ public class StorageCleanupOutboxService {
      * 스캔 범위에서 원천 제외(fail-closed)하므로 구/신 바이너리 혼재 롤링 배포에서도 오삭제하지 않는다.
      */
     public void reconcileOrphanStorageObjects() {
-        long deadlineNanos = System.nanoTime() + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(RECONCILE_TIME_BUDGET_MS);
+        reconcileOrphanStorageObjects(RECONCILE_TIME_BUDGET_MS);
+    }
+
+    void reconcileOrphanStorageObjects(long timeBudgetMs) {
+        long boundedBudgetMs = Math.max(1L, timeBudgetMs);
+        long deadlineNanos = System.nanoTime() + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(boundedBudgetMs);
         String pageToken = reconcilePageToken.get();
         int pagesScanned = 0;
 
@@ -288,14 +293,25 @@ public class StorageCleanupOutboxService {
                     }
                 }
             } catch (Exception e) {
-                log.warn("[CleanupReconcile] GCS 페이지 목록 조회 실패 (다음 주기 재시도): {}", e.getMessage());
+                if (pageToken != null) {
+                    log.warn("[CleanupReconcile] GCS 페이지 커서 조회 실패 - 다음 주기에서 처음부터 재스캔하도록 커서 초기화: {}",
+                            e.getMessage());
+                    reconcilePageToken.set(null);
+                } else {
+                    log.warn("[CleanupReconcile] GCS 페이지 목록 조회 실패 (다음 주기 재시도): {}", e.getMessage());
+                }
                 return;
             }
 
             pagesScanned++;
             List<GcsService.ListedBlob> blobs = page.blobs();
+            boolean pageCompleted = true;
             if (blobs != null && !blobs.isEmpty()) {
-                reconcilePageBlobs(blobs);
+                pageCompleted = reconcilePageBlobs(blobs, deadlineNanos);
+            }
+            if (!pageCompleted) {
+                // 현재 페이지 처리 중 시간 예산에 도달하면 커서를 넘기지 않아 다음 주기가 잔여 후보를 이어 처리한다.
+                break;
             }
 
             String nextToken = (page.nextPageToken() != null && !page.nextPageToken().isBlank())
@@ -313,7 +329,7 @@ public class StorageCleanupOutboxService {
         reconcilePageToken.set(null);
     }
 
-    private void reconcilePageBlobs(List<GcsService.ListedBlob> blobs) {
+    private boolean reconcilePageBlobs(List<GcsService.ListedBlob> blobs, long deadlineNanos) {
         List<GcsService.ListedBlob> candidates = new ArrayList<>();
         java.util.Set<String> candidateKeys = new java.util.LinkedHashSet<>();
         for (GcsService.ListedBlob blob : blobs) {
@@ -324,7 +340,7 @@ public class StorageCleanupOutboxService {
             candidateKeys.add(blob.objectKey());
         }
         if (candidates.isEmpty()) {
-            return;
+            return true;
         }
 
         // 페이지 전체 후보를 단일 REPEATABLE READ 스냅샷 + 3회 배치 IN 조회로 일괄 판정한다.
@@ -338,6 +354,10 @@ public class StorageCleanupOutboxService {
             String key = blob.objectKey();
             if (protectedKeys.contains(key)) {
                 continue;
+            }
+            if (System.nanoTime() >= deadlineNanos) {
+                log.info("[CleanupReconcile] 시간 예산 도달로 페이지 나머지 후보 수거를 다음 주기로 이월");
+                return false;
             }
             try {
                 if (blob.generation() != null) {
@@ -356,6 +376,7 @@ public class StorageCleanupOutboxService {
                 executeRequiresNew(() -> assetRepository.clearAbandonedActivePendingThumbnail(key));
             }
         }
+        return true;
     }
 
     private PageSnapshotResult lookupProtectedKeysInBatch(java.util.Set<String> candidateKeys) {

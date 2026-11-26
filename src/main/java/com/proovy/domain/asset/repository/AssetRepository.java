@@ -95,14 +95,15 @@ public interface AssetRepository extends JpaRepository<Asset, Long> {
     Long sumUnexpiredPendingFileSizeByNoteId(@Param("noteId") Long noteId, @Param("cutoff") LocalDateTime cutoff);
 
     /**
-     * 확정 유예 기간이 만료되고 활성 승격 lease가 없는 PENDING 자산 목록 조회 (노트 단위 / 전체)
+     * 확정 유예 기간이 만료되고 활성 승격 lease(또는 구버전 무토큰/무lease 승격 intent)가 없는 PENDING 자산 목록 조회
      */
     @Query("SELECT a FROM Asset a " +
            "WHERE a.noteId = :noteId " +
            "AND a.status = com.proovy.domain.asset.entity.AssetStatus.PENDING " +
            "AND a.uploadExpiresAt IS NOT NULL " +
            "AND a.uploadExpiresAt < :cutoff " +
-           "AND (a.promotionClaimedUntil IS NULL OR a.promotionClaimedUntil < :now)")
+           "AND ((a.pendingConfirmedObjectKey IS NULL AND a.promotionClaimedUntil IS NULL) " +
+           "     OR (a.promotionClaimedUntil IS NOT NULL AND a.promotionClaimedUntil < :now))")
     List<Asset> findExpiredPendingByNoteId(@Param("noteId") Long noteId,
                                            @Param("cutoff") LocalDateTime cutoff,
                                            @Param("now") LocalDateTime now);
@@ -111,7 +112,8 @@ public interface AssetRepository extends JpaRepository<Asset, Long> {
            "WHERE a.status = com.proovy.domain.asset.entity.AssetStatus.PENDING " +
            "AND a.uploadExpiresAt IS NOT NULL " +
            "AND a.uploadExpiresAt < :cutoff " +
-           "AND (a.promotionClaimedUntil IS NULL OR a.promotionClaimedUntil < :now)")
+           "AND ((a.pendingConfirmedObjectKey IS NULL AND a.promotionClaimedUntil IS NULL) " +
+           "     OR (a.promotionClaimedUntil IS NOT NULL AND a.promotionClaimedUntil < :now))")
     List<Asset> findExpiredPendingAssets(@Param("cutoff") LocalDateTime cutoff, @Param("now") LocalDateTime now);
 
     /**
@@ -150,7 +152,9 @@ public interface AssetRepository extends JpaRepository<Asset, Long> {
     void deleteAllByUserId(Long userId);
 
     /**
-     * 승격 시도 원자적 선점 (PENDING 상태이고 활성 lease가 만료되었거나 없는 경우에만 선점 성공).
+     * 승격 시도 원자적 선점 (PENDING 상태이고, 미선점이거나 신규 lease가 만료된 경우에만 선점 성공).
+     * 구버전(edb9ae0)의 무토큰/무lease 승격 intent(pendingConfirmedObjectKey != null && promotionClaimedUntil == null)는
+     * 회수하지 않으며, 선점 시 @Version을 증가시켜 오래된 JPA 엔티티의 낙관적 락 커밋을 차단한다.
      */
     @Modifying(clearAutomatically = true, flushAutomatically = true)
     @Query("UPDATE Asset a " +
@@ -159,10 +163,12 @@ public interface AssetRepository extends JpaRepository<Asset, Long> {
            "    a.stagingObjectKey = :stagingKey, " +
            "    a.stagingGeneration = :stagingGen, " +
            "    a.promotionToken = :token, " +
-           "    a.promotionClaimedUntil = :claimedUntil " +
+           "    a.promotionClaimedUntil = :claimedUntil, " +
+           "    a.version = COALESCE(a.version, 0) + 1 " +
            "WHERE a.id = :assetId " +
            "  AND a.status = com.proovy.domain.asset.entity.AssetStatus.PENDING " +
-           "  AND (a.promotionClaimedUntil IS NULL OR a.promotionClaimedUntil < :now)")
+           "  AND ((a.pendingConfirmedObjectKey IS NULL AND a.promotionClaimedUntil IS NULL) " +
+           "       OR (a.promotionClaimedUntil IS NOT NULL AND a.promotionClaimedUntil < :now))")
     int claimPromotionIntentIfAvailable(@Param("assetId") Long assetId,
                                         @Param("confirmedKey") String confirmedKey,
                                         @Param("pendingThumbKey") String pendingThumbKey,
@@ -173,16 +179,19 @@ public interface AssetRepository extends JpaRepository<Asset, Long> {
                                         @Param("claimedUntil") LocalDateTime claimedUntil);
 
     /**
-     * Reconciler가 만료된 미완료 승격 행을 원자적으로 선점한다.
+     * Reconciler가 만료된 신규 lease 승격 행만 원자적으로 선점한다(구버전 무lease intent는 제외).
+     * 선점 시 @Version을 함께 증가시켜 구버전/구스냅샷 엔티티의 사후 커밋을 차단한다.
      */
     @Modifying(clearAutomatically = true, flushAutomatically = true)
     @Query("UPDATE Asset a " +
            "SET a.promotionToken = :reconcileToken, " +
-           "    a.promotionClaimedUntil = :reconcileUntil " +
+           "    a.promotionClaimedUntil = :reconcileUntil, " +
+           "    a.version = COALESCE(a.version, 0) + 1 " +
            "WHERE a.id = :assetId " +
            "  AND a.status = com.proovy.domain.asset.entity.AssetStatus.PENDING " +
            "  AND a.pendingConfirmedObjectKey = :pendingKey " +
-           "  AND (a.promotionClaimedUntil IS NULL OR a.promotionClaimedUntil < :now)")
+           "  AND a.promotionClaimedUntil IS NOT NULL " +
+           "  AND a.promotionClaimedUntil < :now")
     int claimExpiredPromotionForCleanup(@Param("assetId") Long assetId,
                                         @Param("pendingKey") String pendingKey,
                                         @Param("reconcileToken") String reconcileToken,
@@ -190,14 +199,15 @@ public interface AssetRepository extends JpaRepository<Asset, Long> {
                                         @Param("reconcileUntil") LocalDateTime reconcileUntil);
 
     /**
-     * 선점 토큰을 가진 호출자(승격 또는 reconciler)만 pending intent를 비운다.
+     * 선점 토큰을 가진 호출자(승격 또는 reconciler)만 pending intent를 비운다(@Version 함께 증가).
      */
     @Modifying(clearAutomatically = true, flushAutomatically = true)
     @Query("UPDATE Asset a " +
            "SET a.pendingConfirmedObjectKey = NULL, " +
            "    a.pendingThumbnailObjectKey = NULL, " +
            "    a.promotionToken = NULL, " +
-           "    a.promotionClaimedUntil = NULL " +
+           "    a.promotionClaimedUntil = NULL, " +
+           "    a.version = COALESCE(a.version, 0) + 1 " +
            "WHERE a.id = :assetId AND a.promotionToken = :token")
     int clearPendingPromotionIfTokenMatches(@Param("assetId") Long assetId, @Param("token") String token);
 
@@ -242,15 +252,18 @@ public interface AssetRepository extends JpaRepository<Asset, Long> {
     int clearAbandonedActivePendingThumbnail(@Param("key") String key);
 
     /**
-     * 외부 GCS 업로드 직전 현재 승격 시도 토큰과 lease가 아직 유효한지 확인한다(pre-write fence).
+     * 외부 GCS 업로드 직전 현재 승격 시도 토큰·키·lease가 아직 유효한지 확인한다(pre-write fence).
      */
     @Query("SELECT CASE WHEN COUNT(a) > 0 THEN true ELSE false END FROM Asset a " +
            "WHERE a.id = :assetId " +
            "  AND a.status = com.proovy.domain.asset.entity.AssetStatus.PENDING " +
            "  AND a.promotionToken = :token " +
-           "  AND (a.promotionClaimedUntil IS NULL OR a.promotionClaimedUntil >= :now)")
+           "  AND a.pendingConfirmedObjectKey = :confirmedKey " +
+           "  AND a.promotionClaimedUntil IS NOT NULL " +
+           "  AND a.promotionClaimedUntil >= :now")
     boolean existsActivePromotionClaim(@Param("assetId") Long assetId,
                                        @Param("token") String token,
+                                       @Param("confirmedKey") String confirmedKey,
                                        @Param("now") LocalDateTime now);
 
     /**
@@ -259,7 +272,7 @@ public interface AssetRepository extends JpaRepository<Asset, Long> {
     boolean existsByIdAndStatusAndPendingThumbnailObjectKey(Long id, AssetStatus status, String pendingThumbnailObjectKey);
 
     /**
-     * 승격 최종화: PENDING + promotionToken + 유효 lease 조건을 만족할 때만 ATOMIC하게 ACTIVE로 전이한다.
+     * 승격 최종화: PENDING + promotionToken + pendingConfirmedObjectKey + 유효 lease 조건을 만족할 때만 ATOMIC하게 ACTIVE로 전이한다.
      * updatedAt도 함께 갱신해 오래된 PENDING이 OCR 타임아웃 대상으로 오인되지 않도록 한다.
      */
     @Modifying(clearAutomatically = true, flushAutomatically = true)
@@ -282,7 +295,9 @@ public interface AssetRepository extends JpaRepository<Asset, Long> {
            "WHERE a.id = :assetId " +
            "  AND a.status = com.proovy.domain.asset.entity.AssetStatus.PENDING " +
            "  AND a.promotionToken = :token " +
-           "  AND (a.promotionClaimedUntil IS NULL OR a.promotionClaimedUntil >= :now)")
+           "  AND a.pendingConfirmedObjectKey = :confirmedKey " +
+           "  AND a.promotionClaimedUntil IS NOT NULL " +
+           "  AND a.promotionClaimedUntil >= :now")
     int activateIfPendingAndTokenMatches(@Param("assetId") Long assetId,
                                          @Param("token") String token,
                                          @Param("now") LocalDateTime now,

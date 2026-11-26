@@ -504,14 +504,28 @@ public class ThumbnailService {
         return buildThumbnailS3Key(originalS3Key, attemptSuffix, TRACKED_THUMBNAIL_SUFFIX);
     }
 
+    private static final java.util.regex.Pattern CANONICAL_ASSET_OR_CONFIRMED_KEY_PATTERN =
+            java.util.regex.Pattern.compile("^(users/[0-9]+/notes/[0-9]+)/(?:assets|confirmed)/(.+)$");
+
     private static String buildThumbnailS3Key(String originalS3Key, String attemptSuffix, String suffix) {
+        java.util.regex.Matcher canonical = CANONICAL_ASSET_OR_CONFIRMED_KEY_PATTERN.matcher(originalS3Key);
+        if (canonical.matches()) {
+            String notePrefix = canonical.group(1);
+            String safeLeaf = canonical.group(2).replace('/', '_').replace('\\', '_');
+            String uuid = safeLeaf.split("_")[0];
+            String leaf = (attemptSuffix != null && !attemptSuffix.isBlank())
+                    ? uuid + "-" + attemptSuffix + suffix
+                    : uuid + suffix;
+            return notePrefix + "/thumbnails/" + leaf;
+        }
+
         String[] parts = originalS3Key.split("/");
         if (parts.length < 5) {
             throw new IllegalArgumentException("잘못된 S3 키 형식: " + originalS3Key);
         }
 
         // UUID 추출 (파일명에서 첫 번째 '_' 앞부분)
-        String fileName = parts[parts.length - 1];
+        String fileName = parts[parts.length - 1].replace('\\', '_');
         String uuid = fileName.split("_")[0];
         String leaf = (attemptSuffix != null && !attemptSuffix.isBlank())
                 ? uuid + "-" + attemptSuffix + suffix

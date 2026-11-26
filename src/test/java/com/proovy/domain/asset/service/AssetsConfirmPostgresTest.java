@@ -1704,6 +1704,286 @@ class AssetsConfirmPostgresTest {
         verify(gcsService).deleteFile(orphanPage6, 956L);
     }
 
+    @Test
+    void legacyTokenlessPromotionIntentIsProtectedAndVersionGuardsMixedRevisionCommits() throws Exception {
+        storageCleanupOutboxService.resetReconcileCursor();
+        byte[] png = encodeTestPng(18, 18, Color.GREEN);
+        String legacyStagingKey = "users/1001/notes/2001/assets/uuid-legorig_ok.png";
+        String legacyConfirmedKey = "users/1001/notes/2001/confirmed/uuid-legorig-0123456789abcdef_ok.png";
+
+        // 1) 구버전(edb9ae0)이 토큰/lease 없이 pending_confirmed_object_key만 선점해 진행 중인 PENDING 행 재현
+        Asset legacyInFlight = Asset.builder()
+                .userId(ALICE)
+                .noteId(ALICE_NOTE)
+                .fileName("legorig.png")
+                .fileSize((long) png.length)
+                .mimeType("image/png")
+                .objectKey(legacyStagingKey)
+                .source(Asset.AssetSource.upload)
+                .status(AssetStatus.PENDING)
+                .uploadExpiresAt(LocalDateTime.now().minusMinutes(25))
+                .build();
+        legacyInFlight.claimPromotionIntent(legacyConfirmedKey, legacyStagingKey, 960L, null, null);
+        legacyInFlight = assetRepository.saveAndFlush(legacyInFlight);
+        Long initialVersion = legacyInFlight.getVersion();
+
+        when(gcsService.readFileBytesBoundedPinned(eq(legacyStagingKey), anyLong(), eq(ErrorCode.ASSET4002)))
+                .thenReturn(new GcsService.PinnedBlobBytes(png, 960L));
+        when(gcsService.listObjectsPage("users/", null, StorageCleanupOutboxService.RECONCILE_PAGE_SIZE))
+                .thenReturn(new GcsService.ListedBlobPage(java.util.List.of(
+                        new GcsService.ListedBlob(legacyConfirmedKey, 961L, java.time.Instant.now())
+                ), null));
+
+        Asset expiredNewLease = null;
+        Asset externallyCleared = null;
+        try {
+            // 신버전 전체 정리 주기(reconcilePendingPromotions + 만료 PENDING 수거 + 버킷 대조)는
+            // 구버전 무토큰/무lease 승격을 회수/삭제하거나 @Version을 건드리지 않는다
+            assetsService.cleanupFailedUploadAssets();
+
+            verify(gcsService, never()).deleteFile(legacyConfirmedKey);
+            verify(gcsService, never()).deleteFile(legacyConfirmedKey, 961L);
+            Asset afterCleanup = assetRepository.findById(legacyInFlight.getId()).orElseThrow();
+            assertThat(afterCleanup.getStatus()).isEqualTo(AssetStatus.PENDING);
+            assertThat(afterCleanup.getPendingConfirmedObjectKey()).isEqualTo(legacyConfirmedKey);
+            assertThat(afterCleanup.getVersion()).isEqualTo(initialVersion);
+
+            // 신버전 동시 confirmUpload: 만료 유예 초과 시에도 expireSinglePendingAsset이 구버전 승격 행을 삭제하지 않는다
+            Long legacyAssetId = legacyInFlight.getId();
+            assertThatThrownBy(() -> assetsService.confirmUpload(ALICE, legacyAssetId))
+                    .isInstanceOf(BusinessException.class)
+                    .extracting(e -> ((BusinessException) e).getErrorCode())
+                    .isEqualTo(ErrorCode.ASSET4006);
+            assertThat(assetRepository.findById(legacyAssetId)).isPresent();
+            assertThat(assetRepository.findById(legacyAssetId).orElseThrow().getPendingConfirmedObjectKey())
+                    .isEqualTo(legacyConfirmedKey);
+
+            // 유예 기간 내의 신버전 동시 confirmUpload도 구버전 승격 intent를 가로채거나 outbox에 넘기지 않고 ASSET4091 거절
+            jdbcTemplate.update(
+                    "UPDATE assets SET upload_expires_at = NULL WHERE id = ?",
+                    legacyAssetId);
+            assertThatThrownBy(() -> assetsService.confirmUpload(ALICE, legacyAssetId))
+                    .isInstanceOf(BusinessException.class)
+                    .extracting(e -> ((BusinessException) e).getErrorCode())
+                    .isEqualTo(ErrorCode.ASSET4091);
+            assertThat(outboxRepository.findAll()).extracting("objectKey").doesNotContain(legacyConfirmedKey);
+            assertThat(assetRepository.findById(legacyAssetId).orElseThrow().getVersion()).isEqualTo(initialVersion);
+
+            // 구버전 confirm이 원래 version 스냅샷으로 ACTIVE 전환 커밋 성공
+            legacyInFlight.relocateObjectKey(legacyConfirmedKey);
+            legacyInFlight.confirmMetadata(HashUtils.sha256(png), png.length, null, 18, 18, 324L);
+            assetRepository.saveAndFlush(legacyInFlight);
+            Asset committedLegacy = assetRepository.findById(legacyInFlight.getId()).orElseThrow();
+            assertThat(committedLegacy.getStatus()).isEqualTo(AssetStatus.ACTIVE);
+            assertThat(committedLegacy.getObjectKey()).isEqualTo(legacyConfirmedKey);
+
+            // 2) 만료된 신규 lease를 reconciler가 회수할 때는 @Version을 증가시켜 구 스냅샷 낙관적 락 커밋을 차단한다
+            String expiredKey = "users/1001/notes/2001/confirmed/uuid-ver-0123456789abcdef-11223344_ok.png";
+            expiredNewLease = Asset.builder()
+                    .userId(ALICE)
+                    .noteId(ALICE_NOTE)
+                    .fileName("ver.png")
+                    .fileSize(128L)
+                    .mimeType("image/png")
+                    .objectKey("users/1001/notes/2001/assets/uuid-ver_ok.png")
+                    .source(Asset.AssetSource.upload)
+                    .status(AssetStatus.PENDING)
+                    .build();
+            expiredNewLease.claimPromotionIntent(expiredKey, "users/1001/notes/2001/assets/uuid-ver_ok.png",
+                    962L, LocalDateTime.now().minusMinutes(1), null);
+            expiredNewLease = assetRepository.saveAndFlush(expiredNewLease);
+            Long beforeReclaimVersion = expiredNewLease.getVersion();
+
+            assetsService.cleanupFailedUploadAssets();
+
+            Asset afterReclaim = assetRepository.findById(expiredNewLease.getId()).orElseThrow();
+            assertThat(afterReclaim.getPendingConfirmedObjectKey()).isNull();
+            assertThat(afterReclaim.getVersion()).isGreaterThan(beforeReclaimVersion);
+
+            // 3) 반대로 구버전 reconciler 등이 신버전 진행 중 pendingConfirmedObjectKey를 외부에서 지운 경우
+            //    activateIfPendingAndTokenMatches는 fail-closed(0 rows)로 ACTIVE 전환을 차단한다
+            String extKey = "users/1001/notes/2001/confirmed/uuid-ext-0123456789abcdef-aabbccdd_ok.png";
+            externallyCleared = assetRepository.saveAndFlush(Asset.builder()
+                    .userId(ALICE)
+                    .noteId(ALICE_NOTE)
+                    .fileName("ext.png")
+                    .fileSize(128L)
+                    .mimeType("image/png")
+                    .objectKey("users/1001/notes/2001/assets/uuid-ext_ok.png")
+                    .source(Asset.AssetSource.upload)
+                    .status(AssetStatus.PENDING)
+                    .build());
+            final Long extId = externallyCleared.getId();
+            TransactionTemplate tx = new TransactionTemplate(transactionManager);
+            tx.executeWithoutResult(status -> {
+                int claimed = assetRepository.claimPromotionIntentIfAvailable(
+                        extId, extKey, null, "users/1001/notes/2001/assets/uuid-ext_ok.png", 963L,
+                        "tok-ext-1", LocalDateTime.now(), LocalDateTime.now().plusMinutes(5));
+                assertThat(claimed).isEqualTo(1);
+            });
+            // 외부(예: 구버전 reconciler)가 pending_confirmed_object_key만 NULL로 지운 상황
+            jdbcTemplate.update("UPDATE assets SET pending_confirmed_object_key = NULL WHERE id = ?", extId);
+            Integer activatedRows = tx.execute(status -> assetRepository.activateIfPendingAndTokenMatches(
+                    extId, "tok-ext-1", LocalDateTime.now(), extKey,
+                    HashUtils.sha256(png), png.length, null, 18, 18, 324L));
+            assertThat(activatedRows).isZero();
+        } finally {
+            assetRepository.findById(legacyInFlight.getId()).ifPresent(a -> assetRepository.deleteById(a.getId()));
+            if (expiredNewLease != null) {
+                assetRepository.findById(expiredNewLease.getId()).ifPresent(a -> assetRepository.deleteById(a.getId()));
+            }
+            if (externallyCleared != null) {
+                assetRepository.findById(externallyCleared.getId()).ifPresent(a -> assetRepository.deleteById(a.getId()));
+            }
+        }
+    }
+
+    @Test
+    void filenameWithSlashProducesCanonicalConfirmedAndTrackedThumbnailForNewAndPreIssuedStaging() throws Exception {
+        storageCleanupOutboxService.resetReconcileCursor();
+        byte[] png = encodeTestPng(28, 28, Color.MAGENTA);
+
+        when(gcsService.generatePresignedUploadUrl(anyString(), anyString(), any(Integer.class)))
+                .thenReturn("https://example.test/upload");
+
+        Long newAssetId = null;
+        Asset preIssued = null;
+        try {
+            // 1) 슬래시가 포함된 허용 파일명의 신규 발급 + 확정: staging/confirmed/thumbnail 모두 canonical 단일 leaf 생성
+            var issued = assetsService.generateUploadUrl(ALICE, new UploadUrlRequest(
+                    ALICE_NOTE, "folder/sub/report.png", "image/png", (long) png.length, AssetPurpose.NOTE_ASSET));
+            newAssetId = issued.getAssetId();
+            Asset newlyIssued = assetRepository.findById(newAssetId).orElseThrow();
+            assertThat(newlyIssued.getFileName()).isEqualTo("folder/sub/report.png");
+            assertThat(newlyIssued.getObjectKey())
+                    .matches("^users/[0-9]+/notes/[0-9]+/assets/[^/]+$");
+
+            when(gcsService.readFileBytesBoundedPinned(eq(newlyIssued.getObjectKey()), anyLong(), eq(ErrorCode.ASSET4002)))
+                    .thenReturn(new GcsService.PinnedBlobBytes(png, 970L));
+
+            var confirmedNewResp = assetsService.confirmUpload(ALICE, newAssetId);
+            Asset confirmedNew = assetRepository.findById(confirmedNewResp.getAssetId()).orElseThrow();
+            assertThat(confirmedNew.getStatus()).isEqualTo(AssetStatus.ACTIVE);
+            assertThat(StorageCleanupOutboxService.isConfirmedObjectKey(confirmedNew.getObjectKey())).isTrue();
+            assertThat(confirmedNew.getThumbnailObjectKey())
+                    .isEqualTo(ThumbnailService.generateTrackedThumbnailS3Key(confirmedNew.getObjectKey(), null))
+                    .endsWith(ThumbnailService.TRACKED_THUMBNAIL_SUFFIX)
+                    .isNotEqualTo(confirmedNew.getObjectKey());
+            assertThat(outboxRepository.findAll())
+                    .extracting("objectKey")
+                    .doesNotContain(confirmedNew.getObjectKey(), confirmedNew.getThumbnailObjectKey());
+
+            // 2) 이미 슬래시가 포함된 상태로 발급되어 있던 기존 PENDING staging 키의 확정
+            String preIssuedStaging = "users/1001/notes/2001/assets/uuid-slash_folder/report.png";
+            preIssued = assetRepository.saveAndFlush(Asset.builder()
+                    .userId(ALICE)
+                    .noteId(ALICE_NOTE)
+                    .fileName("folder/report.png")
+                    .fileSize((long) png.length)
+                    .mimeType("image/png")
+                    .objectKey(preIssuedStaging)
+                    .source(Asset.AssetSource.upload)
+                    .status(AssetStatus.PENDING)
+                    .build());
+
+            when(gcsService.readFileBytesBoundedPinned(eq(preIssuedStaging), anyLong(), eq(ErrorCode.ASSET4002)))
+                    .thenReturn(new GcsService.PinnedBlobBytes(png, 971L));
+
+            var confirmedPreResp = assetsService.confirmUpload(ALICE, preIssued.getId());
+            Asset confirmedPre = assetRepository.findById(confirmedPreResp.getAssetId()).orElseThrow();
+            assertThat(confirmedPre.getStatus()).isEqualTo(AssetStatus.ACTIVE);
+            assertThat(StorageCleanupOutboxService.isConfirmedObjectKey(confirmedPre.getObjectKey())).isTrue();
+            assertThat(confirmedPre.getObjectKey())
+                    .startsWith("users/1001/notes/2001/confirmed/uuid-slash-")
+                    .endsWith("_folder_report.png");
+            String expectedPreThumb = ThumbnailService.generateTrackedThumbnailS3Key(confirmedPre.getObjectKey(), null);
+            assertThat(confirmedPre.getThumbnailObjectKey())
+                    .isEqualTo(expectedPreThumb)
+                    .endsWith(ThumbnailService.TRACKED_THUMBNAIL_SUFFIX)
+                    .isNotEqualTo(confirmedPre.getObjectKey());
+            // 레거시 _thumb.jpg 업로드가 전혀 발생하지 않았음을 확인
+            verify(gcsService, never()).uploadFile(
+                    org.mockito.ArgumentMatchers.argThat(k -> k != null && k.endsWith("_thumb.jpg")
+                            && !k.endsWith(ThumbnailService.TRACKED_THUMBNAIL_SUFFIX)),
+                    any(), anyLong(), anyString());
+
+            // 3) 동일 슬래시 파일명에서 유한 sweep 이후 뒤늦게 도착한 고아 확정 원본도 canonical 경로이므로 배경 대조가 수거한다
+            String lateSlashOrphanConfirmed = AssetsServiceImpl.buildConfirmedS3Key(
+                    preIssuedStaging, HashUtils.sha256(png), "deadbeef");
+            assertThat(StorageCleanupOutboxService.isContinuouslyReconcilableKey(lateSlashOrphanConfirmed)).isTrue();
+            when(gcsService.listObjectsPage("users/", null, StorageCleanupOutboxService.RECONCILE_PAGE_SIZE))
+                    .thenReturn(new GcsService.ListedBlobPage(java.util.List.of(
+                            new GcsService.ListedBlob(lateSlashOrphanConfirmed, 972L, java.time.Instant.now())
+                    ), null));
+            assetsService.cleanupFailedUploadAssets();
+            verify(gcsService).deleteFile(lateSlashOrphanConfirmed, 972L);
+        } finally {
+            if (newAssetId != null) {
+                assetRepository.findById(newAssetId).ifPresent(a -> assetRepository.deleteById(a.getId()));
+            }
+            if (preIssued != null) {
+                assetRepository.findById(preIssued.getId()).ifPresent(a -> assetRepository.deleteById(a.getId()));
+            }
+            jdbcTemplate.update("DELETE FROM storage_cleanup_outbox WHERE object_key LIKE ?",
+                    "users/1001/notes/2001/%report.png%");
+        }
+    }
+
+    @Test
+    void reconcileOrphanStorageObjectsRecoversFromInvalidCursorAndHonorsMidPageTimeBudget() {
+        storageCleanupOutboxService.resetReconcileCursor();
+        int pageSize = StorageCleanupOutboxService.RECONCILE_PAGE_SIZE;
+        java.time.Instant now = java.time.Instant.now();
+
+        // 1) 무효/만료 pageToken 조회 실패 시 커서를 null로 초기화해 다음 주기가 처음부터 진행할 수 있어야 한다
+        String orphanRecovered = "users/1001/notes/2001/confirmed/uuid-cur-recover_a.png";
+        when(gcsService.listObjectsPage("users/", null, pageSize))
+                .thenReturn(new GcsService.ListedBlobPage(java.util.List.of(), "tok-expired"))
+                .thenReturn(new GcsService.ListedBlobPage(
+                        java.util.List.of(new GcsService.ListedBlob(orphanRecovered, 980L, now)), null));
+        when(gcsService.listObjectsPage("users/", "tok-expired", pageSize))
+                .thenThrow(new BusinessException(ErrorCode.COMMON500));
+
+        storageCleanupOutboxService.reconcileOrphanStorageObjects();
+        verify(gcsService, never()).deleteFile(orphanRecovered, 980L);
+
+        // 다음 주기는 깨진 tok-expired에 머물지 않고 null(첫 페이지)로 복구해 고아를 수거한다
+        storageCleanupOutboxService.reconcileOrphanStorageObjects();
+        verify(gcsService).deleteFile(orphanRecovered, 980L);
+
+        // 2) 페이지 내 순차 삭제 도중 시간 예산이 초과되면 즉시 중단하고 커서를 넘기지 않아 다음 주기에 나머지를 이어 처리한다
+        storageCleanupOutboxService.resetReconcileCursor();
+        String orphanSlow1 = "users/1001/notes/2001/confirmed/uuid-slow-1_a.png";
+        String orphanSlow2 = "users/1001/notes/2001/confirmed/uuid-slow-2_a.png";
+
+        when(gcsService.listObjectsPage("users/", null, pageSize))
+                .thenReturn(new GcsService.ListedBlobPage(java.util.List.of(
+                        new GcsService.ListedBlob(orphanSlow1, 981L, now),
+                        new GcsService.ListedBlob(orphanSlow2, 982L, now)
+                ), "tok-after-slow"))
+                .thenReturn(new GcsService.ListedBlobPage(java.util.List.of(
+                        new GcsService.ListedBlob(orphanSlow2, 982L, now)
+                ), "tok-after-slow"));
+        when(gcsService.listObjectsPage("users/", "tok-after-slow", pageSize))
+                .thenReturn(new GcsService.ListedBlobPage(java.util.List.of(), null));
+
+        doAnswer(inv -> {
+            Thread.sleep(40L);
+            return null;
+        }).when(gcsService).deleteFile(orphanSlow1, 981L);
+
+        // 20ms 예산: 첫 객체 삭제(40ms) 후 시간 예산 초과로 두 번째 객체 삭제 및 tok-after-slow 진행을 보류한다
+        storageCleanupOutboxService.reconcileOrphanStorageObjects(20L);
+        verify(gcsService, times(1)).deleteFile(orphanSlow1, 981L);
+        verify(gcsService, never()).deleteFile(orphanSlow2, 982L);
+        verify(gcsService, never()).listObjectsPage("users/", "tok-after-slow", pageSize);
+
+        // 다음 주기(충분한 예산)에서 같은 페이지를 이어 처리해 두 번째 객체를 수거하고 tok-after-slow까지 완료한다
+        storageCleanupOutboxService.reconcileOrphanStorageObjects(5_000L);
+        verify(gcsService, times(1)).deleteFile(orphanSlow2, 982L);
+        verify(gcsService, times(1)).listObjectsPage("users/", "tok-after-slow", pageSize);
+    }
+
     private static byte[] encodeTestPng(int w, int h, Color color) throws Exception {
         BufferedImage img = new BufferedImage(w, h, BufferedImage.TYPE_INT_RGB);
         var g = img.createGraphics();

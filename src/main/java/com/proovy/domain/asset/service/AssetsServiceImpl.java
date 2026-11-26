@@ -216,10 +216,27 @@ public class AssetsServiceImpl implements AssetsService {
         return expiresAt != null && expiresAt.plusMinutes(PENDING_CONFIRM_GRACE_MINUTES).isBefore(now);
     }
 
+    private static final java.util.regex.Pattern CANONICAL_STAGING_KEY_PATTERN =
+            java.util.regex.Pattern.compile("^(users/[0-9]+/notes/[0-9]+)/assets/(.+)$");
+
     private String generateS3Key(Long userId, Long noteId, String fileName) {
         String uuid = UUID.randomUUID().toString();
         return String.format("users/%d/notes/%d/assets/%s_%s",
-                userId, noteId, uuid, fileName);
+                userId, noteId, uuid, sanitizeKeyLeaf(fileName));
+    }
+
+    private static String sanitizeKeyLeaf(String rawLeaf) {
+        if (rawLeaf == null || rawLeaf.isBlank()) {
+            return "file";
+        }
+        return rawLeaf.replace('/', '_').replace('\\', '_');
+    }
+
+    private static boolean isLegacyTokenlessPromotionIntent(Asset asset) {
+        return asset != null
+                && asset.getPendingConfirmedObjectKey() != null
+                && asset.getPromotionToken() == null
+                && asset.getPromotionClaimedUntil() == null;
     }
 
     @Override
@@ -370,8 +387,8 @@ public class AssetsServiceImpl implements AssetsService {
         }
 
         if (!confirmedS3Key.equals(stagingS3Key)) {
-            // 외부 GCS 쓰기 직전 펜스: lease가 만료·회수되었거나 안전망 outbox가 이미 선점됐으면 업로드를 중단한다.
-            if (!assetRepository.existsActivePromotionClaim(assetIdRef, promotionToken, LocalDateTime.now())
+            // 외부 GCS 쓰기 직전 펜스: lease/키가 만료·회수되었거나 안전망 outbox가 이미 선점됐으면 업로드를 중단한다.
+            if (!assetRepository.existsActivePromotionClaim(assetIdRef, promotionToken, confirmedS3Key, LocalDateTime.now())
                     || (safetyHandle != null
                             && safetyHandle.confirmedSafetyOutboxId() != null
                             && safetyHandle.confirmedSafetyOutboxId() > 0
@@ -623,16 +640,29 @@ public class AssetsServiceImpl implements AssetsService {
         String prefix = (attemptSuffix != null && !attemptSuffix.isBlank())
                 ? shaPrefix + "-" + attemptSuffix
                 : shaPrefix;
-        int lastSlash = stagingS3Key.lastIndexOf('/');
-        String dir = lastSlash >= 0 ? stagingS3Key.substring(0, lastSlash) : "";
-        String leaf = lastSlash >= 0 ? stagingS3Key.substring(lastSlash + 1) : stagingS3Key;
-        int sep = leaf.indexOf('_');
+
+        String confirmedDir;
+        String safeLeaf;
+        java.util.regex.Matcher canonical = CANONICAL_STAGING_KEY_PATTERN.matcher(stagingS3Key);
+        if (canonical.matches()) {
+            // 파일명에 '/'가 포함되어 이미 발급된 staging 키(users/{u}/notes/{n}/assets/{uuid}_dir/file.png)도
+            // 노트 바로 아래 canonical /confirmed/{single-leaf} 경로로 정규화한다.
+            confirmedDir = canonical.group(1) + "/confirmed";
+            safeLeaf = sanitizeKeyLeaf(canonical.group(2));
+        } else {
+            int lastSlash = stagingS3Key.lastIndexOf('/');
+            String dir = lastSlash >= 0 ? stagingS3Key.substring(0, lastSlash) : "";
+            String leaf = lastSlash >= 0 ? stagingS3Key.substring(lastSlash + 1) : stagingS3Key;
+            confirmedDir = dir.endsWith("/assets")
+                    ? dir.substring(0, dir.length() - "/assets".length()) + "/confirmed"
+                    : (dir.isEmpty() ? "confirmed" : dir + "/confirmed");
+            safeLeaf = sanitizeKeyLeaf(leaf);
+        }
+
+        int sep = safeLeaf.indexOf('_');
         String confirmedLeaf = sep > 0
-                ? leaf.substring(0, sep) + "-" + prefix + leaf.substring(sep)
-                : prefix + "_" + leaf;
-        String confirmedDir = dir.endsWith("/assets")
-                ? dir.substring(0, dir.length() - "/assets".length()) + "/confirmed"
-                : (dir.isEmpty() ? "confirmed" : dir + "/confirmed");
+                ? safeLeaf.substring(0, sep) + "-" + prefix + safeLeaf.substring(sep)
+                : prefix + "_" + safeLeaf;
         String candidate = confirmedDir + "/" + confirmedLeaf;
         if (candidate.length() > 500) {
             int maxLeaf = Math.max(16, 500 - confirmedDir.length() - 1);
@@ -649,6 +679,10 @@ public class AssetsServiceImpl implements AssetsService {
         Asset current = assetRepository.findById(assetId)
                 .orElseThrow(() -> new BusinessException(ErrorCode.ASSET4091));
         if (current.getStatus() != AssetStatus.PENDING) {
+            throw new BusinessException(ErrorCode.ASSET4091);
+        }
+        if (isLegacyTokenlessPromotionIntent(current)) {
+            // 구버전(edb9ae0)이 토큰/lease 없이 진행 중인 승격 intent는 회수하지 않고 fail-closed로 거절한다.
             throw new BusinessException(ErrorCode.ASSET4091);
         }
         if (current.getPromotionClaimedUntil() != null && !current.getPromotionClaimedUntil().isBefore(now)) {
@@ -829,6 +863,7 @@ public class AssetsServiceImpl implements AssetsService {
         return assetRepository.findById(assetId)
                 .filter(a -> a.getStatus() == AssetStatus.PENDING)
                 .filter(a -> isPendingConfirmWindowExpired(a, now))
+                .filter(a -> !isLegacyTokenlessPromotionIntent(a))
                 .filter(a -> a.getPromotionClaimedUntil() == null || a.getPromotionClaimedUntil().isBefore(now))
                 .map(a -> {
                     List<StorageCleanupOutboxService.CleanupTarget> targets =
@@ -857,8 +892,13 @@ public class AssetsServiceImpl implements AssetsService {
                 }
                 continue;
             }
+            if (isLegacyTokenlessPromotionIntent(asset)) {
+                // 구버전(edb9ae0)이 토큰/lease 없이 영속화한 승격 intent는 진행 중일 수 있으므로
+                // 신버전 정리가 회수/삭제하지 않고 fail-closed로 보존한다.
+                continue;
+            }
             LocalDateTime now = LocalDateTime.now();
-            if (asset.getPromotionClaimedUntil() != null && asset.getPromotionClaimedUntil().isAfter(now)) {
+            if (asset.getPromotionClaimedUntil() == null || asset.getPromotionClaimedUntil().isAfter(now)) {
                 continue;
             }
             String reconcileToken = "reconcile-" + UUID.randomUUID();
