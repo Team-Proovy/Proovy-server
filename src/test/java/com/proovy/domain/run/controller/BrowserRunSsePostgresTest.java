@@ -1013,8 +1013,7 @@ class BrowserRunSsePostgresTest {
                         .build(),
                 HttpResponse.BodyHandlers.ofInputStream());
         UUID runId;
-        try (Sse postSse = new Sse(allowedPost.statusCode(),
-                allowedPost.headers().firstValue("Content-Type").orElse(""), null, allowedPost.body())) {
+        try (Sse postSse = Sse.open(allowedPost)) {
             assertThat(allowedPost.statusCode()).isEqualTo(200);
             assertThat(allowedPost.headers().firstValue("Access-Control-Allow-Origin")).contains(allowedOrigin);
             assertThat(allowedPost.headers().firstValue("Access-Control-Allow-Credentials")).contains("true");
@@ -1038,10 +1037,11 @@ class BrowserRunSsePostgresTest {
                         .GET()
                         .build(),
                 HttpResponse.BodyHandlers.ofInputStream());
-        try (InputStream getBody = allowedGet.body()) {
+        try (Sse getSse = Sse.open(allowedGet)) {
             assertThat(allowedGet.statusCode()).isEqualTo(200);
             assertThat(allowedGet.headers().firstValue("Access-Control-Allow-Origin")).contains(allowedOrigin);
             assertThat(allowedGet.headers().firstValue("Access-Control-Allow-Credentials")).contains("true");
+            assertThat(getSse.nextFrame().id).isEqualTo(runId + ":1");
         }
         awaitNoOpenStreams();
     }
@@ -1230,7 +1230,10 @@ class BrowserRunSsePostgresTest {
         }
 
         static Sse open(HttpClient client, HttpRequest request) throws Exception {
-            HttpResponse<InputStream> response = client.send(request, HttpResponse.BodyHandlers.ofInputStream());
+            return open(client.send(request, HttpResponse.BodyHandlers.ofInputStream()));
+        }
+
+        static Sse open(HttpResponse<InputStream> response) throws IOException {
             String contentType = response.headers().firstValue("Content-Type").orElse("");
             if (response.statusCode() != 200) {
                 String error;
