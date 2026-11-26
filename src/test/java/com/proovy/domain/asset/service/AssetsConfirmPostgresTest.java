@@ -1984,6 +1984,169 @@ class AssetsConfirmPostgresTest {
         verify(gcsService, times(1)).listObjectsPage("users/", "tok-after-slow", pageSize);
     }
 
+    @Test
+    void legacyTokenlessPromotionSurvivesValidationRejectionBeforeAndDuringStagingRead() throws Exception {
+        byte[] spoofedPdfBytes = createSimplePdf(1);
+
+        // 1) 이미 존재하는 미만료 구버전 무토큰/무lease 승격 행: 검증 실패할 staging 세대가 있어도
+        //    staging 읽기 및 cleanupRejectedUpload 전에 ASSET4091로 거절되어 표식·상태·버전·GCS가 모두 보존된다
+        String preExistingStaging = "users/1001/notes/2001/assets/uuid-legrej1_bad.png";
+        String preExistingLegacyConfirmed = "users/1001/notes/2001/confirmed/uuid-legrej1-0123456789abcdef_bad.png";
+        Asset existingLegacy = Asset.builder()
+                .userId(ALICE)
+                .noteId(ALICE_NOTE)
+                .fileName("bad.png")
+                .fileSize((long) spoofedPdfBytes.length)
+                .mimeType("image/png")
+                .objectKey(preExistingStaging)
+                .source(Asset.AssetSource.upload)
+                .status(AssetStatus.PENDING)
+                .uploadExpiresAt(LocalDateTime.now().plusMinutes(10))
+                .build();
+        existingLegacy.claimPromotionIntent(preExistingLegacyConfirmed, preExistingStaging, 990L, null, null);
+        existingLegacy = assetRepository.saveAndFlush(existingLegacy);
+        Long existingVersion = existingLegacy.getVersion();
+
+        // 2) 초기 조회 시점에는 무표식이었으나, staging 읽기/검증 도중 구버전(edb9ae0) 승격 intent가 동시 커밋되고
+        //    현재 신버전 읽기가 위장 파일(ASSET4001)로 검증 실패하는 경우에도 fresh-row 실패 전이가 구버전 intent를 지우지 않는다
+        String raceStaging = "users/1001/notes/2001/assets/uuid-legrej2_race.png";
+        String raceLegacyConfirmed = "users/1001/notes/2001/confirmed/uuid-legrej2-fedcba9876543210_race.png";
+        Asset concurrentTarget = assetRepository.saveAndFlush(Asset.builder()
+                .userId(ALICE)
+                .noteId(ALICE_NOTE)
+                .fileName("race.png")
+                .fileSize((long) spoofedPdfBytes.length)
+                .mimeType("image/png")
+                .objectKey(raceStaging)
+                .source(Asset.AssetSource.upload)
+                .status(AssetStatus.PENDING)
+                .uploadExpiresAt(LocalDateTime.now().plusMinutes(10))
+                .build());
+        Long raceAssetId = concurrentTarget.getId();
+        Long raceInitialVersion = concurrentTarget.getVersion();
+
+        when(gcsService.readFileBytesBoundedPinned(eq(raceStaging), anyLong(), eq(ErrorCode.ASSET4002)))
+                .thenAnswer(inv -> {
+                    // 구버전(edb9ae0)은 Note 잠금 없이 별도 트랜잭션으로 무토큰/무lease pending_confirmed_object_key를 기록한다
+                    TransactionTemplate legacyTx = new TransactionTemplate(transactionManager);
+                    legacyTx.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+                    legacyTx.executeWithoutResult(status -> jdbcTemplate.update(
+                            "UPDATE assets SET pending_confirmed_object_key = ?, staging_object_key = ?, " +
+                                    "staging_generation = ?, promotion_token = NULL, promotion_claimed_until = NULL " +
+                                    "WHERE id = ?",
+                            raceLegacyConfirmed, raceStaging, 991L, raceAssetId));
+                    // 신버전이 읽은 세대는 image/png로 위장된 PDF -> ASSET4001 검증 실패 -> cleanupRejectedUpload 진입
+                    return new GcsService.PinnedBlobBytes(spoofedPdfBytes, 992L);
+                });
+
+        try {
+            // Case 1 검증
+            Long existingId = existingLegacy.getId();
+            assertThatThrownBy(() -> assetsService.confirmUpload(ALICE, existingId))
+                    .isInstanceOf(BusinessException.class)
+                    .extracting(e -> ((BusinessException) e).getErrorCode())
+                    .isEqualTo(ErrorCode.ASSET4091);
+
+            verify(gcsService, never()).readFileBytesBoundedPinned(eq(preExistingStaging), anyLong(), any());
+            verify(gcsService, never()).deleteFile(preExistingStaging);
+            verify(gcsService, never()).deleteFile(preExistingStaging, 990L);
+            verify(gcsService, never()).deleteFile(preExistingLegacyConfirmed);
+            Asset afterCase1 = assetRepository.findById(existingId).orElseThrow();
+            assertThat(afterCase1.getStatus()).isEqualTo(AssetStatus.PENDING);
+            assertThat(afterCase1.getPendingConfirmedObjectKey()).isEqualTo(preExistingLegacyConfirmed);
+            assertThat(afterCase1.getVersion()).isEqualTo(existingVersion);
+
+            // Case 2 검증
+            assertThatThrownBy(() -> assetsService.confirmUpload(ALICE, raceAssetId))
+                    .isInstanceOf(BusinessException.class)
+                    .extracting(e -> ((BusinessException) e).getErrorCode())
+                    .isEqualTo(ErrorCode.ASSET4001);
+
+            verify(gcsService, never()).deleteFile(raceStaging);
+            verify(gcsService, never()).deleteFile(raceStaging, 992L);
+            verify(gcsService, never()).deleteFile(raceStaging, 991L);
+            verify(gcsService, never()).deleteFile(raceLegacyConfirmed);
+            Asset afterCase2 = assetRepository.findById(raceAssetId).orElseThrow();
+            assertThat(afterCase2.getStatus()).isEqualTo(AssetStatus.PENDING);
+            assertThat(afterCase2.getPendingConfirmedObjectKey()).isEqualTo(raceLegacyConfirmed);
+            assertThat(afterCase2.getVersion()).isEqualTo(raceInitialVersion);
+        } finally {
+            assetRepository.findById(existingLegacy.getId()).ifPresent(a -> assetRepository.deleteById(a.getId()));
+            assetRepository.findById(raceAssetId).ifPresent(a -> assetRepository.deleteById(a.getId()));
+        }
+    }
+
+    @Test
+    void preIssuedSlashKeyWithEmbeddedLineTerminatorsStaysCanonicalAndMatchesTrackedThumbnail() throws Exception {
+        storageCleanupOutboxService.resetReconcileCursor();
+        byte[] png = encodeTestPng(26, 26, Color.ORANGE);
+
+        // 실제 LF(\n)가 포함된 기존 발급 중첩 staging 키 (허용 파일명 정책 통과)
+        String preIssuedLfStaging = "users/1001/notes/2001/assets/uuid-lf_folder/report\nfinal.png";
+        Asset preIssuedLf = assetRepository.saveAndFlush(Asset.builder()
+                .userId(ALICE)
+                .noteId(ALICE_NOTE)
+                .fileName("folder/report\nfinal.png")
+                .fileSize((long) png.length)
+                .mimeType("image/png")
+                .objectKey(preIssuedLfStaging)
+                .source(Asset.AssetSource.upload)
+                .status(AssetStatus.PENDING)
+                .build());
+
+        when(gcsService.readFileBytesBoundedPinned(eq(preIssuedLfStaging), anyLong(), eq(ErrorCode.ASSET4002)))
+                .thenReturn(new GcsService.PinnedBlobBytes(png, 995L));
+
+        try {
+            var resp = assetsService.confirmUpload(ALICE, preIssuedLf.getId());
+            Asset confirmed = assetRepository.findById(resp.getAssetId()).orElseThrow();
+
+            assertThat(confirmed.getStatus()).isEqualTo(AssetStatus.ACTIVE);
+            assertThat(confirmed.getObjectKey())
+                    .startsWith("users/1001/notes/2001/confirmed/uuid-lf-")
+                    .endsWith("_folder_report_final.png")
+                    .doesNotContain("\n")
+                    .doesNotContain("\r");
+            assertThat(StorageCleanupOutboxService.isConfirmedObjectKey(confirmed.getObjectKey())).isTrue();
+            assertThat(StorageCleanupOutboxService.isContinuouslyReconcilableKey(confirmed.getObjectKey())).isTrue();
+
+            // 예약된 tracked 썸네일 키와 실제 동기 렌더링 업로드 키가 정확히 일치하며 fallback/레거시 누출이 없다
+            String expectedTrackedThumb = ThumbnailService.generateTrackedThumbnailS3Key(confirmed.getObjectKey(), null);
+            assertThat(confirmed.getThumbnailObjectKey())
+                    .isEqualTo(expectedTrackedThumb)
+                    .endsWith(ThumbnailService.TRACKED_THUMBNAIL_SUFFIX)
+                    .isNotEqualTo(confirmed.getObjectKey());
+            verify(gcsService).uploadFile(eq(expectedTrackedThumb), any(), anyLong(), eq("image/jpeg"));
+            verify(gcsService, never()).uploadFile(
+                    org.mockito.ArgumentMatchers.argThat(k -> k != null && k.endsWith("_thumb.jpg")
+                            && !k.endsWith(ThumbnailService.TRACKED_THUMBNAIL_SUFFIX)),
+                    any(), anyLong(), anyString());
+            assertThat(outboxRepository.findAll())
+                    .extracting("objectKey")
+                    .doesNotContain(confirmed.getObjectKey(), expectedTrackedThumb);
+
+            // CRLF(\r\n) 및 Unicode line separator(\u2028) 포함 기존 staging 키 역시 canonical /confirmed/ + scanner 대상
+            String crlfAndU2028Staging = "users/1001/notes/2001/assets/uuid-crlf_dir/a\r\nb\u2028c.png";
+            String lateOrphanConfirmed = AssetsServiceImpl.buildConfirmedS3Key(
+                    crlfAndU2028Staging, HashUtils.sha256(png), "1234abcd");
+            assertThat(lateOrphanConfirmed)
+                    .startsWith("users/1001/notes/2001/confirmed/uuid-crlf-")
+                    .endsWith("_dir_a__b_c.png");
+            assertThat(StorageCleanupOutboxService.isContinuouslyReconcilableKey(lateOrphanConfirmed)).isTrue();
+
+            when(gcsService.listObjectsPage("users/", null, StorageCleanupOutboxService.RECONCILE_PAGE_SIZE))
+                    .thenReturn(new GcsService.ListedBlobPage(java.util.List.of(
+                            new GcsService.ListedBlob(lateOrphanConfirmed, 996L, java.time.Instant.now())
+                    ), null));
+            assetsService.cleanupFailedUploadAssets();
+            verify(gcsService).deleteFile(lateOrphanConfirmed, 996L);
+        } finally {
+            assetRepository.findById(preIssuedLf.getId()).ifPresent(a -> assetRepository.deleteById(a.getId()));
+            jdbcTemplate.update("DELETE FROM storage_cleanup_outbox WHERE object_key LIKE ?",
+                    "users/1001/notes/2001/%uuid-lf%");
+        }
+    }
+
     private static byte[] encodeTestPng(int w, int h, Color color) throws Exception {
         BufferedImage img = new BufferedImage(w, h, BufferedImage.TYPE_INT_RGB);
         var g = img.createGraphics();

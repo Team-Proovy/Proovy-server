@@ -217,7 +217,8 @@ public class AssetsServiceImpl implements AssetsService {
     }
 
     private static final java.util.regex.Pattern CANONICAL_STAGING_KEY_PATTERN =
-            java.util.regex.Pattern.compile("^(users/[0-9]+/notes/[0-9]+)/assets/(.+)$");
+            java.util.regex.Pattern.compile("^(users/[0-9]+/notes/[0-9]+)/assets/(.+)\\z",
+                    java.util.regex.Pattern.DOTALL);
 
     private String generateS3Key(Long userId, Long noteId, String fileName) {
         String uuid = UUID.randomUUID().toString();
@@ -229,7 +230,19 @@ public class AssetsServiceImpl implements AssetsService {
         if (rawLeaf == null || rawLeaf.isBlank()) {
             return "file";
         }
-        return rawLeaf.replace('/', '_').replace('\\', '_');
+        StringBuilder sb = new StringBuilder(rawLeaf.length());
+        for (int i = 0; i < rawLeaf.length(); i++) {
+            char c = rawLeaf.charAt(i);
+            if (c == '/' || c == '\\' || c == '\r' || c == '\n'
+                    || Character.isISOControl(c)
+                    || Character.getType(c) == Character.LINE_SEPARATOR
+                    || Character.getType(c) == Character.PARAGRAPH_SEPARATOR) {
+                sb.append('_');
+            } else {
+                sb.append(c);
+            }
+        }
+        return sb.toString();
     }
 
     private static boolean isLegacyTokenlessPromotionIntent(Asset asset) {
@@ -310,6 +323,11 @@ public class AssetsServiceImpl implements AssetsService {
         final LocalDateTime confirmReferenceTime = LocalDateTime.now().truncatedTo(java.time.temporal.ChronoUnit.MICROS);
         if (isPendingConfirmWindowExpired(asset, confirmReferenceTime)) {
             throw new BusinessException(ErrorCode.ASSET4006);
+        }
+        if (isLegacyTokenlessPromotionIntent(asset)) {
+            // 구버전(edb9ae0)이 토큰/lease 없이 진행 중인 승격 행은 staging 검증/실패 정리 단계로
+            // 진입해 intent나 staging 세대를 지우지 않도록 즉시 fail-closed로 거절한다.
+            throw new BusinessException(ErrorCode.ASSET4091);
         }
 
         // 4. S3/GCS 메타데이터·바이트 스트림 상한(형식별 단일 한도)·시그니처·SHA-256 검증
@@ -997,8 +1015,13 @@ public class AssetsServiceImpl implements AssetsService {
     }
 
     private boolean markPendingAssetFailed(Long assetId, String stagingKey, Long stagingGeneration) {
+        LocalDateTime now = LocalDateTime.now();
         return assetRepository.findById(assetId)
                 .filter(pending -> pending.getStatus() == AssetStatus.PENDING)
+                // 검증 도중 동시 도착한 구버전 무토큰/무lease 승격 intent나 활성 신규 lease를 훼손하지 않는다.
+                .filter(pending -> !isLegacyTokenlessPromotionIntent(pending))
+                .filter(pending -> pending.getPromotionClaimedUntil() == null
+                        || pending.getPromotionClaimedUntil().isBefore(now))
                 .map(pending -> {
                     pending.markUploadFailed(stagingKey, stagingGeneration);
                     assetRepository.saveAndFlush(pending);

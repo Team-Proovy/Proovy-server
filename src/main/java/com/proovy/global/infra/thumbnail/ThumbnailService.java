@@ -505,13 +505,14 @@ public class ThumbnailService {
     }
 
     private static final java.util.regex.Pattern CANONICAL_ASSET_OR_CONFIRMED_KEY_PATTERN =
-            java.util.regex.Pattern.compile("^(users/[0-9]+/notes/[0-9]+)/(?:assets|confirmed)/(.+)$");
+            java.util.regex.Pattern.compile("^(users/[0-9]+/notes/[0-9]+)/(?:assets|confirmed)/(.+)\\z",
+                    java.util.regex.Pattern.DOTALL);
 
     private static String buildThumbnailS3Key(String originalS3Key, String attemptSuffix, String suffix) {
         java.util.regex.Matcher canonical = CANONICAL_ASSET_OR_CONFIRMED_KEY_PATTERN.matcher(originalS3Key);
         if (canonical.matches()) {
             String notePrefix = canonical.group(1);
-            String safeLeaf = canonical.group(2).replace('/', '_').replace('\\', '_');
+            String safeLeaf = sanitizeLeafSegment(canonical.group(2));
             String uuid = safeLeaf.split("_")[0];
             String leaf = (attemptSuffix != null && !attemptSuffix.isBlank())
                     ? uuid + "-" + attemptSuffix + suffix
@@ -525,7 +526,7 @@ public class ThumbnailService {
         }
 
         // UUID 추출 (파일명에서 첫 번째 '_' 앞부분)
-        String fileName = parts[parts.length - 1].replace('\\', '_');
+        String fileName = sanitizeLeafSegment(parts[parts.length - 1]);
         String uuid = fileName.split("_")[0];
         String leaf = (attemptSuffix != null && !attemptSuffix.isBlank())
                 ? uuid + "-" + attemptSuffix + suffix
@@ -534,6 +535,25 @@ public class ThumbnailService {
         // users/{userId}/notes/{noteId}/thumbnails/{uuid}[-attempt]{suffix}
         return String.format("%s/%s/%s/%s/thumbnails/%s",
                 parts[0], parts[1], parts[2], parts[3], leaf);
+    }
+
+    private static String sanitizeLeafSegment(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return "file";
+        }
+        StringBuilder sb = new StringBuilder(raw.length());
+        for (int i = 0; i < raw.length(); i++) {
+            char c = raw.charAt(i);
+            if (c == '/' || c == '\\' || c == '\r' || c == '\n'
+                    || Character.isISOControl(c)
+                    || Character.getType(c) == Character.LINE_SEPARATOR
+                    || Character.getType(c) == Character.PARAGRAPH_SEPARATOR) {
+                sb.append('_');
+            } else {
+                sb.append(c);
+            }
+        }
+        return sb.toString();
     }
 
     /**

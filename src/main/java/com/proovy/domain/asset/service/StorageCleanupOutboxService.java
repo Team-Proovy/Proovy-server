@@ -38,9 +38,11 @@ public class StorageCleanupOutboxService {
     static final int RECONCILE_MAX_PAGES_PER_RUN = 5;
     static final long RECONCILE_TIME_BUDGET_MS = 15_000L;
     private static final java.util.regex.Pattern CONFIRMED_OBJECT_KEY_PATTERN =
-            java.util.regex.Pattern.compile("^users/[0-9]+/notes/[0-9]+/confirmed/[^/]+$");
+            java.util.regex.Pattern.compile("^users/[0-9]+/notes/[0-9]+/confirmed/[^/]+\\z",
+                    java.util.regex.Pattern.DOTALL);
     private static final java.util.regex.Pattern TRACKED_THUMBNAIL_KEY_PATTERN =
-            java.util.regex.Pattern.compile("^users/[0-9]+/notes/[0-9]+/thumbnails/[^/]+_t2_thumb\\.jpg$");
+            java.util.regex.Pattern.compile("^users/[0-9]+/notes/[0-9]+/thumbnails/[^/]+_t2_thumb\\.jpg\\z",
+                    java.util.regex.Pattern.DOTALL);
 
     private final StorageCleanupOutboxRepository outboxRepository;
     private final AssetRepository assetRepository;
