@@ -193,14 +193,17 @@ jobs:
             SECRETS="${SECRETS},NAVER_CLIENT_ID=naver-client-id:latest,NAVER_CLIENT_SECRET=naver-client-secret:latest,NAVER_REDIRECT_URI=naver-redirect-uri:latest"
           fi
 
-          # Detect existing revision tags before any Cloud Run mutation.
+          # Detect missing/unknown traffic state or existing revision tags before any Cloud Run mutation.
           PRE_TRAFFIC_JSON="$(gcloud run services describe "${{ env.SERVICE_NAME }}" \
             --region="${{ env.GCP_REGION }}" \
             --project="${{ steps.config.outputs.project_id }}" \
             --format='json(status.traffic)')"
           python3 -c '
           import json, sys
-          traffic = json.loads(sys.argv[1]).get("status", {}).get("traffic", [])
+          traffic = json.loads(sys.argv[1]).get("status", {}).get("traffic")
+          if not isinstance(traffic, list) or not traffic:
+              print(f"Missing or empty pre-deploy status.traffic: {sys.argv[1]}", file=sys.stderr)
+              sys.exit(1)
           tagged = [t for t in traffic if t.get("tag")]
           if tagged:
               print(f"Existing revision tags detected before mutation; clear tags first: {tagged}", file=sys.stderr)
@@ -247,9 +250,10 @@ jobs:
           status = raw.get("status", {})
           conditions = status.get("conditions", [])
           ready = [c for c in conditions if c.get("type") == "Ready"]
-          ready_status = ready[0].get("status") if ready else "MISSING"
+          ready_status = ready[0].get("status") if len(ready) == 1 else f"COUNT={len(ready)}"
           observed_raw = (status.get("imageDigest") or "").strip()
           observed_digest = observed_raw.split("@")[-1] if "@" in observed_raw else observed_raw
+          display_digest = observed_raw or "MISSING"
           summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
           if summary_path:
               with open(summary_path, "a", encoding="utf-8") as fh:
@@ -257,15 +261,15 @@ jobs:
                       f"- revision: `{rev}`\n"
                       f"- ready: `{ready_status}`\n"
                       f"- pushed_digest: `{expected_digest}`\n"
-                      f"- observed_status_image_digest: `{observed_raw or \"MISSING\"}`\n"
+                      f"- observed_status_image_digest: `{display_digest}`\n"
                   )
-          if not ready or ready_status != "True":
-              print(f"Candidate revision {rev} is not Ready: {conditions}", file=sys.stderr)
+          if len(ready) != 1 or ready[0].get("status") != "True":
+              print(f"Candidate revision {rev} is not uniquely Ready=True: {conditions}", file=sys.stderr)
               sys.exit(1)
           if not observed_digest.startswith("sha256:") or observed_digest != expected_digest:
               print(
                   f"Candidate revision {rev} observed status.imageDigest mismatch or manifest difference "
-                  f"(spec.image not accepted): expected={expected_digest}, observed_status_imageDigest={observed_raw or \"MISSING\"}",
+                  f"(spec.image not accepted): expected={expected_digest}, observed_status_imageDigest={display_digest}",
                   file=sys.stderr,
               )
               sys.exit(1)
@@ -283,11 +287,13 @@ jobs:
           python3 -c '
           import json, sys
           rev = sys.argv[1]
-          traffic = json.loads(sys.argv[2]).get("status", {}).get("traffic", [])
+          traffic = json.loads(sys.argv[2]).get("status", {}).get("traffic")
+          if not isinstance(traffic, list) or not traffic:
+              print(f"Missing or empty post-promotion status.traffic: {sys.argv[2]}", file=sys.stderr)
+              sys.exit(1)
           tagged = [t for t in traffic if t.get("tag")]
-          target = [t for t in traffic if t.get("revisionName") == rev and t.get("percent") == 100 and not t.get("tag")]
-          others = [t for t in traffic if t.get("revisionName") != rev and t.get("percent", 0) > 0]
-          if tagged or len(target) != 1 or others:
+          positive = [t for t in traffic if t.get("percent", 0) > 0]
+          if tagged or len(positive) != 1 or positive[0].get("revisionName") != rev or positive[0].get("percent") != 100:
               print(f"Unexpected Cloud Run traffic or tag state for {rev}: {traffic}", file=sys.stderr)
               sys.exit(1)
           ' "${REV_NAME}" "${TRAFFIC_JSON}"
