@@ -4,11 +4,19 @@ import com.proovy.domain.run.cancel.RunCancelStore.LockedRun;
 import com.proovy.domain.run.contract.CancelOutcome;
 import com.proovy.domain.run.contract.PublicRunStatus;
 import com.proovy.domain.run.contract.RunCancelResult;
+import com.proovy.domain.run.dispatch.RunDispatchReservationStore;
+import com.proovy.domain.run.dispatch.RunDispatchReservationStore.ReservationFence;
+import com.proovy.domain.run.dispatch.RunDispatchUnavailableException;
+import com.proovy.domain.run.dispatch.RunWakeReservationCoordinator;
+import com.proovy.domain.run.dispatch.RunWakeReservationCoordinator.ProvenWake;
+import com.proovy.domain.run.entity.AiRunStatus;
 import com.proovy.domain.run.entity.RunCancelCause;
 import com.proovy.domain.run.stream.RunReadService;
 import com.proovy.global.exception.BusinessException;
 import com.proovy.global.response.ErrorCode;
 import java.util.UUID;
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 
 /**
@@ -28,14 +36,29 @@ public class RunCancelService {
     private final RunReadService reads;
     private final RunCancelStore store;
     private final RunCancelFinalizer finalizer;
+    private final RunWakeReservationCoordinator wakeCoordinator;
+    private final RunDispatchReservationStore reservationStore;
 
     public RunCancelService(RunReadService reads, RunCancelStore store, RunCancelFinalizer finalizer) {
+        this(reads, store, finalizer, null, null);
+    }
+
+    @Autowired
+    public RunCancelService(
+            RunReadService reads,
+            RunCancelStore store,
+            RunCancelFinalizer finalizer,
+            ObjectProvider<RunWakeReservationCoordinator> wakeCoordinator,
+            ObjectProvider<RunDispatchReservationStore> reservationStore) {
         this.reads = reads;
         this.store = store;
         this.finalizer = finalizer;
+        this.wakeCoordinator = wakeCoordinator == null ? null : wakeCoordinator.getIfAvailable();
+        this.reservationStore = reservationStore == null ? null : reservationStore.getIfAvailable();
     }
 
-    private record Decision(PublicRunStatus status, CancelOutcome outcome, boolean canceling) {
+    private record Decision(PublicRunStatus status, CancelOutcome outcome, boolean canceling,
+                            boolean needsWakeReservation) {
     }
 
     /**
@@ -50,28 +73,64 @@ public class RunCancelService {
             throw new BusinessException(ErrorCode.RUN4041);
         }
         UUID id = UUID.fromString(runId);
-        Decision decision = store.inTransactions(() -> {
+        boolean cloudTasks = wakeCoordinator != null && wakeCoordinator.isCloudTasksEnabled();
+        if (!cloudTasks) {
+            Decision decision = applyCancelTransaction(userId, id, null, false);
+            if (decision.canceling()) {
+                // commit 뒤: Brain 호출은 transaction 밖이다. 실패해도 주기 확인이 이어받는다.
+                finalizer.wake(id);
+            }
+            return new RunCancelResult(id.toString(), decision.status(), decision.outcome());
+        }
+
+        // cloud-tasks 모드: PENDING은 큐 없이 원자적 CANCELED 확정, RUNNING|RETRYING은 사전 CANCEL_RUN wake 예약 뒤 CANCELING 커밋.
+        Decision quick = applyCancelTransaction(userId, id, null, true);
+        if (!quick.needsWakeReservation()) {
+            return new RunCancelResult(id.toString(), quick.status(), quick.outcome());
+        }
+        ProvenWake proven = wakeCoordinator.reserveForCancel(userId, id);
+        ReservationFence fence = proven.alreadyCommitted() ? null : proven.fence();
+        try {
+            Decision decision = applyCancelTransaction(userId, id, fence, false);
+            if (decision.outcome() != CancelOutcome.ACCEPTED || decision.status() != PublicRunStatus.CANCELING) {
+                wakeCoordinator.releaseUncommitted(fence);
+            }
+            return new RunCancelResult(id.toString(), decision.status(), decision.outcome());
+        } catch (RuntimeException e) {
+            if (!(e instanceof RunDispatchUnavailableException)) {
+                wakeCoordinator.releaseUncommitted(fence);
+            }
+            throw e;
+        }
+    }
+
+    private Decision applyCancelTransaction(long userId, UUID id, ReservationFence cancelFence,
+                                            boolean deferRunningForWake) {
+        return store.inTransactions(() -> {
             // 사전 조회와 잠금 사이에 Note 삭제가 시작됐으면 없는 run과 같다
             LockedRun run = store.lock(id).filter(locked -> locked.userId() == userId && locked.noteActive())
                     .orElseThrow(() -> new BusinessException(ErrorCode.RUN4041));
             return switch (run.status()) {
                 case PENDING -> {
                     store.cancelPending(run, RunCancelCause.USER_REQUESTED);
-                    yield new Decision(PublicRunStatus.CANCELED, CancelOutcome.ACCEPTED, false);
+                    yield new Decision(PublicRunStatus.CANCELED, CancelOutcome.ACCEPTED, false, false);
                 }
                 case RUNNING, RETRYING -> {
+                    if (deferRunningForWake) {
+                        yield new Decision(PublicRunStatus.CANCELING, CancelOutcome.ACCEPTED, false, true);
+                    }
+                    if (cancelFence != null && (reservationStore == null
+                            || !reservationStore.commitInCurrentTransaction(cancelFence))) {
+                        throw new RunDispatchUnavailableException(
+                                "cancel wake reservation expired or closed before CANCELING commit");
+                    }
                     store.markCanceling(run, RunCancelCause.USER_REQUESTED);
-                    yield new Decision(PublicRunStatus.CANCELING, CancelOutcome.ACCEPTED, true);
+                    yield new Decision(PublicRunStatus.CANCELING, CancelOutcome.ACCEPTED, true, false);
                 }
-                case CANCELING -> new Decision(PublicRunStatus.CANCELING, CancelOutcome.ALREADY_CANCELING, true);
+                case CANCELING -> new Decision(PublicRunStatus.CANCELING, CancelOutcome.ALREADY_CANCELING, true, false);
                 case COMPLETED, FAILED, CANCELED ->
-                        new Decision(PublicRunStatus.from(run.status()), CancelOutcome.ALREADY_TERMINAL, false);
+                        new Decision(PublicRunStatus.from(run.status()), CancelOutcome.ALREADY_TERMINAL, false, false);
             };
         });
-        if (decision.canceling()) {
-            // commit 뒤: Brain 호출은 transaction 밖이다. 실패해도 주기 확인이 이어받는다.
-            finalizer.wake(id);
-        }
-        return new RunCancelResult(id.toString(), decision.status(), decision.outcome());
     }
 }

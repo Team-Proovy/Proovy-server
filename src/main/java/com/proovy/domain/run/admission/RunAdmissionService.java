@@ -6,11 +6,16 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.proovy.domain.run.contract.BrowserRequestFingerprint;
 import com.proovy.domain.run.contract.ConversationRunRequest;
 import com.proovy.domain.run.contract.ConversationRunRequestValidator;
+import com.proovy.domain.run.dispatch.RunDispatchReservationStore.ReservationFence;
+import com.proovy.domain.run.dispatch.RunWakeReservationCoordinator;
+import com.proovy.domain.run.dispatch.RunWakeReservationCoordinator.ProvenWake;
 import com.proovy.global.response.ErrorCode;
 import java.sql.SQLException;
 import java.util.Optional;
 import java.util.Set;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 
 /**
@@ -39,12 +44,21 @@ public class RunAdmissionService {
     private final RunAdmissionTransaction transaction;
     private final RunAdmissionProperties properties;
     private final ObjectMapper objectMapper;
+    private final RunWakeReservationCoordinator wakeCoordinator;
 
     public RunAdmissionService(RunAdmissionTransaction transaction, RunAdmissionProperties properties,
                                ObjectMapper objectMapper) {
+        this(transaction, properties, objectMapper, null);
+    }
+
+    @Autowired
+    public RunAdmissionService(RunAdmissionTransaction transaction, RunAdmissionProperties properties,
+                               ObjectMapper objectMapper,
+                               ObjectProvider<RunWakeReservationCoordinator> wakeCoordinator) {
         this.transaction = transaction;
         this.properties = properties;
         this.objectMapper = objectMapper;
+        this.wakeCoordinator = wakeCoordinator == null ? null : wakeCoordinator.getIfAvailable();
     }
 
     /**
@@ -61,10 +75,25 @@ public class RunAdmissionService {
         ConversationRunRequest request = bind(body);
         BrowserRequestFingerprint fingerprint = BrowserRequestFingerprint.of(request);
 
+        ReservationFence fence = null;
+        if (wakeCoordinator != null && wakeCoordinator.isCloudTasksEnabled()) {
+            Optional<RunAdmission> preflightReplay = transaction.preflightForReservation(userId, request, fingerprint);
+            if (preflightReplay.isPresent()) {
+                return preflightReplay.get();
+            }
+            ProvenWake proven = wakeCoordinator.reserveForAdmission(userId, request.requestId(), fingerprint.sha256());
+            if (!proven.alreadyCommitted()) {
+                fence = proven.fence();
+            }
+        }
+
         for (int attempt = 1; ; attempt++) {
             try {
-                return transaction.admit(userId, request, fingerprint);
+                return transaction.admit(userId, request, fingerprint, fence);
             } catch (RunAdmissionRejectedException e) {
+                if (wakeCoordinator != null && fence != null) {
+                    wakeCoordinator.releaseUncommitted(fence);
+                }
                 throw e;
             } catch (RuntimeException e) {
                 if (attempt >= properties.maxTransactions() || !isRetryable(e)) {

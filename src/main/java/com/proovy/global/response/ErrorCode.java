@@ -13,6 +13,7 @@ public enum ErrorCode {
     COMMON201("COMMON201", "생성되었습니다.", HttpStatus.CREATED),
     COMMON400("COMMON400", "잘못된 요청입니다.", HttpStatus.BAD_REQUEST),
     COMMON500("COMMON500", "서버 내부 오류가 발생했습니다.", HttpStatus.INTERNAL_SERVER_ERROR),
+    COMMON503("COMMON503", "일시적으로 요청을 처리할 수 없습니다. 잠시 후 다시 시도해 주세요.", HttpStatus.SERVICE_UNAVAILABLE),
 
     // Auth
     AUTH4001("AUTH4001", "Redirect URI가 일치하지 않습니다.", HttpStatus.BAD_REQUEST),

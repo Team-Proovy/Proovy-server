@@ -57,11 +57,24 @@ public class RunCoordinator implements SmartLifecycle {
     /** web server stop({@code DEFAULT_PHASE - 2048}) 뒤, cancel finalizer({@code DEFAULT_PHASE - 4096}) 앞. */
     public static final int LIFECYCLE_PHASE = SmartLifecycle.DEFAULT_PHASE - 3072;
 
+    /** cloud-tasks 워커 동기 실행 결과(task 2.38). */
+    public enum WakeExecutionOutcome {
+        /** 실행을 마쳤다(호출자는 DB 최종 상태가 terminal인지 재확인한다). */
+        COMPLETED_STEP,
+        /** 전역 DB 슬롯 또는 로컬 permit이 포화 상태다(HTTP 429). */
+        SATURATED,
+        /** 다른 워커(또는 이 인스턴스)가 활성 lease를 보유 중이다(HTTP 503). */
+        LIVE_LEASE,
+        /** 종료 중이거나 일시 오류·비terminal 잔존 상태다(HTTP 503). */
+        NONTERMINAL_RETRY
+    }
+
     private final RunCoordinatorProperties properties;
     private final RunClaimStore claims;
     private final RunTerminalService terminals;
     private final RunExecution.Dependencies dependencies;
     private final RunCoordinatorMetrics metrics;
+    private final boolean pollingEnabled;
     private final String owner;
     private final Semaphore slots;
     private final Map<UUID, RunExecution> executions = new ConcurrentHashMap<>();
@@ -76,11 +89,17 @@ public class RunCoordinator implements SmartLifecycle {
 
     RunCoordinator(RunCoordinatorProperties properties, RunClaimStore claims, RunTerminalService terminals,
             RunExecution.Dependencies dependencies, RunCoordinatorMetrics metrics) {
+        this(properties, claims, terminals, dependencies, metrics, true);
+    }
+
+    RunCoordinator(RunCoordinatorProperties properties, RunClaimStore claims, RunTerminalService terminals,
+            RunExecution.Dependencies dependencies, RunCoordinatorMetrics metrics, boolean pollingEnabled) {
         this.properties = properties;
         this.claims = claims;
         this.terminals = terminals;
         this.dependencies = dependencies;
         this.metrics = metrics;
+        this.pollingEnabled = pollingEnabled;
         this.owner = dependencies.owner();
         this.slots = new Semaphore(properties.maxConcurrentRuns());
         metrics.gauges(executions::size, properties.maxConcurrentRuns(), () -> leader.get() ? 1 : 0);
@@ -98,18 +117,20 @@ public class RunCoordinator implements SmartLifecycle {
         int max = properties.maxConcurrentRuns();
         control = Executors.newScheduledThreadPool(2, threads("runCoordinator-control-"));
         workers = workerPool(max);
-        log.info("run coordinator starting: owner={}, maxConcurrentRuns={}, brainCapacity={}", owner, max,
-                properties.brainCapacity().total());
+        log.info("run coordinator starting: owner={}, maxConcurrentRuns={}, brainCapacity={}, pollingEnabled={}",
+                owner, max, properties.brainCapacity().total(), pollingEnabled);
         control.scheduleWithFixedDelay(guarded("heartbeat", this::heartbeat), 0,
                 properties.heartbeatInterval().toMillis(), TimeUnit.MILLISECONDS);
-        control.scheduleWithFixedDelay(guarded("dispatch", this::dispatch), properties.pollInterval().toMillis(),
-                properties.pollInterval().toMillis(), TimeUnit.MILLISECONDS);
-        control.scheduleWithFixedDelay(guarded("deadline", this::sweepDeadlines),
-                properties.deadlineSweepInterval().toMillis(), properties.deadlineSweepInterval().toMillis(),
-                TimeUnit.MILLISECONDS);
-        control.scheduleWithFixedDelay(guarded("recovery", this::recoverStale),
-                properties.recovery().interval().toMillis(), properties.recovery().interval().toMillis(),
-                TimeUnit.MILLISECONDS);
+        if (pollingEnabled) {
+            control.scheduleWithFixedDelay(guarded("dispatch", this::dispatch), properties.pollInterval().toMillis(),
+                    properties.pollInterval().toMillis(), TimeUnit.MILLISECONDS);
+            control.scheduleWithFixedDelay(guarded("deadline", this::sweepDeadlines),
+                    properties.deadlineSweepInterval().toMillis(), properties.deadlineSweepInterval().toMillis(),
+                    TimeUnit.MILLISECONDS);
+            control.scheduleWithFixedDelay(guarded("recovery", this::recoverStale),
+                    properties.recovery().interval().toMillis(), properties.recovery().interval().toMillis(),
+                    TimeUnit.MILLISECONDS);
+        }
     }
 
     /**
@@ -134,10 +155,12 @@ public class RunCoordinator implements SmartLifecycle {
         } finally {
             // worker 대기보다 먼저 내놓는다. 슬롯 상한은 DB 실행 수가 지키므로 다음 인스턴스가 바로 인수해도 된다.
             leader.set(false);
-            try {
-                claims.releaseCoordinatorLease(owner);
-            } catch (RuntimeException e) {
-                log.warn("coordinator lease release failed: cause={}", e.getClass().getSimpleName());
+            if (pollingEnabled) {
+                try {
+                    claims.releaseCoordinatorLease(owner);
+                } catch (RuntimeException e) {
+                    log.warn("coordinator lease release failed: cause={}", e.getClass().getSimpleName());
+                }
             }
         }
         executions.values().forEach(execution -> execution.stop(StopReason.SHUTDOWN));
@@ -213,23 +236,25 @@ public class RunCoordinator implements SmartLifecycle {
     // 주기 작업
     // ------------------------------------------------------------------
 
-    /** coordinator lease 갱신 + 실행 중 run lease 갱신. lease를 잃은 run의 worker는 멈춘다. */
+    /** coordinator lease 갱신(폴링 모드) + 실행 중 run lease 갱신. lease를 잃은 run의 worker는 멈춘다. */
     void heartbeat() {
-        boolean held;
-        try {
-            held = claims.acquireCoordinatorLease(owner, properties.leaseTtl());
-        } catch (RuntimeException e) {
-            // 갱신을 확인하지 못했으면 claim을 멈춘다. run lease 갱신은 아래에서 따로 계속한다.
-            held = false;
-            metrics.error("coordinator_lease");
-            log.warn("coordinator lease renewal failed: cause={}", e.getClass().getSimpleName());
-        }
-        if (leader.getAndSet(held) != held) {
-            if (held) {
-                log.info("run coordinator lease acquired: owner={}", owner);
-            } else {
-                log.warn("run coordinator lease held by another instance; this instance stays passive: owner={}",
-                        owner);
+        if (pollingEnabled) {
+            boolean held;
+            try {
+                held = claims.acquireCoordinatorLease(owner, properties.leaseTtl());
+            } catch (RuntimeException e) {
+                // 갱신을 확인하지 못했으면 claim을 멈춘다. run lease 갱신은 아래에서 따로 계속한다.
+                held = false;
+                metrics.error("coordinator_lease");
+                log.warn("coordinator lease renewal failed: cause={}", e.getClass().getSimpleName());
+            }
+            if (leader.getAndSet(held) != held) {
+                if (held) {
+                    log.info("run coordinator lease acquired: owner={}", owner);
+                } else {
+                    log.warn("run coordinator lease held by another instance; this instance stays passive: owner={}",
+                            owner);
+                }
             }
         }
         for (RunExecution execution : executions.values()) {
@@ -410,6 +435,86 @@ public class RunCoordinator implements SmartLifecycle {
         }
     }
 
+    /**
+     * cloud-tasks 인증 워커 HTTP 요청 수명 안에서 단건 run을 동기 실행(신규 claim 또는 만료 lease 인수)한다.
+     * 기존 {@link RunClaimStore} 조건부 claim·전역 슬롯·fencing·heartbeat·{@link RunExecution} 엔진을 그대로 재사용한다.
+     */
+    public WakeExecutionOutcome executeSynchronouslyForWake(UUID runId) {
+        if (!running.get()) {
+            return WakeExecutionOutcome.NONTERMINAL_RETRY;
+        }
+        if (executions.containsKey(runId)) {
+            return WakeExecutionOutcome.LIVE_LEASE;
+        }
+        if (!slots.tryAcquire()) {
+            return WakeExecutionOutcome.SATURATED;
+        }
+        ClaimedRun claimed = null;
+        Mode mode = null;
+        boolean permitHandedOff = false;
+        try {
+            // 1) 전역 슬롯 여유가 있으면 PENDING 단건 claim 시도
+            if (claims.countActiveExecutions() < properties.maxConcurrentRuns()) {
+                Optional<ClaimedRun> pending = claims.claimById(runId, owner, newFence(),
+                        properties.leaseTtl(), properties.minDispatchRemaining());
+                if (pending.isPresent()) {
+                    claimed = pending.get();
+                    mode = Mode.DISPATCH;
+                    metrics.claimed();
+                    log.info("run claimed by wake worker: runId={}, attempt={}", claimed.runId(), claimed.attempt());
+                }
+            }
+            // 2) PENDING이 아니었으면 만료된 stale RUNNING|RETRYING 인수 시도(전역 슬롯은 이미 차지 중)
+            if (claimed == null) {
+                Optional<StaleRun> stale = claims.takeOverById(runId, owner, properties.leaseTtl());
+                if (stale.isPresent()) {
+                    claimed = stale.get().claim();
+                    mode = stale.get().recoveryCount() > properties.recovery().maxRecoveries()
+                            ? Mode.FINAL_CHECK : Mode.RECOVER;
+                    metrics.recovery(mode == Mode.RECOVER ? "TAKEN" : "LIMIT_EXCEEDED");
+                    log.info("stale run taken over by wake worker: runId={}, attempt={}, recoveryCount={}, mode={}",
+                            runId, claimed.attempt(), stale.get().recoveryCount(), mode);
+                }
+            }
+            if (claimed == null) {
+                // PENDING이지만 전역 슬롯 포화인지, 아니면 다른 워커의 활성 lease가 살아 있는지 구분한다.
+                if (claims.countActiveExecutions() >= properties.maxConcurrentRuns()) {
+                    return WakeExecutionOutcome.SATURATED;
+                }
+                return WakeExecutionOutcome.LIVE_LEASE;
+            }
+            if (!running.get()) {
+                try {
+                    claims.expireLease(claimed, owner);
+                } catch (RuntimeException e) {
+                    log.warn("lease expiry failed on stopping wake worker: runId={}, cause={}", runId,
+                            e.getClass().getSimpleName());
+                }
+                return WakeExecutionOutcome.NONTERMINAL_RETRY;
+            }
+            RunExecution execution = new RunExecution(claimed, mode, dependencies, this::finishedSync);
+            if (executions.putIfAbsent(claimed.runId(), execution) != null) {
+                return WakeExecutionOutcome.LIVE_LEASE;
+            }
+            permitHandedOff = true;
+            execution.run();
+            return execution.result() == RunExecution.Result.SETTLED
+                    ? WakeExecutionOutcome.COMPLETED_STEP : WakeExecutionOutcome.NONTERMINAL_RETRY;
+        } finally {
+            if (!permitHandedOff) {
+                slots.release();
+            }
+        }
+    }
+
+    private void finishedSync(RunExecution execution) {
+        executions.remove(execution.claim().runId(), execution);
+        slots.release();
+        if (execution.mode() != Mode.DISPATCH) {
+            metrics.recoveryFinished(execution.result());
+        }
+    }
+
     private void finished(RunExecution execution) {
         executions.remove(execution.claim().runId(), execution);
         slots.release();
@@ -417,7 +522,7 @@ public class RunCoordinator implements SmartLifecycle {
             metrics.recoveryFinished(execution.result());
         }
         // 반환한 슬롯을 다음 PENDING run이 poll 주기를 기다리지 않고 쓰게 한다.
-        if (running.get() && dispatchQueued.compareAndSet(false, true)) {
+        if (pollingEnabled && running.get() && dispatchQueued.compareAndSet(false, true)) {
             try {
                 control.execute(guarded("dispatch", this::dispatch));
             } catch (RejectedExecutionException ignored) {

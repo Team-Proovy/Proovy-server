@@ -1,5 +1,6 @@
 package com.proovy.domain.run.coordinator;
 
+import com.proovy.domain.run.dispatch.RunDispatchProperties;
 import com.proovy.domain.run.event.RunEventStore;
 import com.proovy.domain.run.repository.AiRunRepository;
 import com.proovy.domain.run.snapshot.RunAssetAccess;
@@ -46,7 +47,8 @@ public class RunCoordinatorConfig {
     @Bean
     public RunCoordinator runCoordinator(RunCoordinatorProperties properties, RunClaimStore claims,
             ObjectProvider<BrainRunClient> brain, RunEventStore events, RunTerminalService terminals,
-            AiRunRepository runs, RunAssetAccessProvider access, ObjectProvider<MeterRegistry> registry) {
+            AiRunRepository runs, RunAssetAccessProvider access, ObjectProvider<MeterRegistry> registry,
+            ObjectProvider<RunDispatchProperties> dispatchProperties) {
         BrainRunClient client = brain.getIfAvailable();
         if (client == null) {
             throw new IllegalStateException(
@@ -57,7 +59,9 @@ public class RunCoordinatorConfig {
                 ? defaultInstanceId() : properties.instanceId();
         RunExecution.Dependencies dependencies = new RunExecution.Dependencies(client, events, terminals, claims, runs,
                 access, properties, metrics, owner, Clock.systemUTC());
-        return new RunCoordinator(properties, claims, terminals, dependencies, metrics);
+        RunDispatchProperties dispatch = dispatchProperties.getIfAvailable();
+        boolean pollingEnabled = dispatch == null || !dispatch.isCloudTasks();
+        return new RunCoordinator(properties, claims, terminals, dependencies, metrics, pollingEnabled);
     }
 
     /** host 이름(허용 문자만, 60자) + 무작위 접미사. 재시작마다 달라 이전 프로세스의 lease와 구별된다. */

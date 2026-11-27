@@ -7,6 +7,7 @@ import com.proovy.domain.run.cancel.RunCancelStore.Canceled;
 import com.proovy.domain.run.coordinator.RunClaimStore;
 import com.proovy.domain.run.coordinator.RunCoordinator;
 import com.proovy.domain.run.coordinator.RunCoordinatorProperties;
+import com.proovy.domain.run.dispatch.RunDispatchProperties;
 import com.proovy.domain.run.entity.AiRunStatus;
 import com.proovy.domain.run.entity.RunCancelCause;
 import com.proovy.global.infra.brain.BrainCallException;
@@ -96,6 +97,7 @@ public class RunCancelFinalizer implements SmartLifecycle {
     private final ObjectProvider<RunCoordinatorProperties> coordinatorProperties;
     private final RunClaimStore claims;
     private final MeterRegistry metrics;
+    private final ObjectProvider<RunDispatchProperties> dispatchProperties;
     private final Set<UUID> inFlight = ConcurrentHashMap.newKeySet();
     /** 확인이 실패한 run → 주기 확인에 다시 넣을 시각(System.nanoTime). */
     private final Map<UUID, Long> backoff = new ConcurrentHashMap<>();
@@ -108,7 +110,8 @@ public class RunCancelFinalizer implements SmartLifecycle {
                               TransactionTemplate tx, ObjectProvider<BrainRunClient> brain,
                               ObjectProvider<RunCoordinator> coordinator,
                               ObjectProvider<RunCoordinatorProperties> coordinatorProperties,
-                              ObjectProvider<RunClaimStore> claims, ObjectProvider<MeterRegistry> metrics) {
+                              ObjectProvider<RunClaimStore> claims, ObjectProvider<MeterRegistry> metrics,
+                              ObjectProvider<RunDispatchProperties> dispatchProperties) {
         this.store = store;
         this.properties = properties;
         this.jdbc = jdbc;
@@ -118,6 +121,7 @@ public class RunCancelFinalizer implements SmartLifecycle {
         // coordinator가 꺼진 인스턴스에서도 같은 공개 hook(cleanup 예약 SQL)을 쓴다.
         this.claims = claims.getIfAvailable(() -> new RunClaimStore(jdbc, tx));
         this.metrics = metrics.getIfAvailable(SimpleMeterRegistry::new);
+        this.dispatchProperties = dispatchProperties;
     }
 
     // ------------------------------------------------------------------
@@ -137,12 +141,14 @@ public class RunCancelFinalizer implements SmartLifecycle {
         });
         pool.setRemoveOnCancelPolicy(true);
         stopSink = Sinks.empty();
-        if (properties.enabled()) {
+        RunDispatchProperties dispatch = dispatchProperties == null ? null : dispatchProperties.getIfAvailable();
+        boolean periodicSweep = properties.enabled() && (dispatch == null || !dispatch.isCloudTasks());
+        if (periodicSweep) {
             long period = properties.sweepInterval().toMillis();
             pool.scheduleWithFixedDelay(this::sweep, period, period, TimeUnit.MILLISECONDS);
         }
         executor = pool;
-        log.info("run cancel finalizer started: sweep={}, sweepInterval={}, cleanupTimeout={}", properties.enabled(),
+        log.info("run cancel finalizer started: sweep={}, sweepInterval={}, cleanupTimeout={}", periodicSweep,
                 properties.sweepInterval(), properties.cleanupTimeout());
     }
 
@@ -185,6 +191,24 @@ public class RunCancelFinalizer implements SmartLifecycle {
     /** 취소 API가 CANCELING을 commit한 직후(또는 이미 CANCELING인 run에 다시 취소가 왔을 때) 곧바로 한 번 확인한다. */
     public void wake(UUID runId) {
         submit(runId);
+    }
+
+    /**
+     * cloud-tasks 인증 워커용 동기 단건 취소 확인 진입점(task 2.38).
+     * {@code cancel_requested_at + cleanup-timeout(2m)} 안전 timeout을 그대로 적용한다.
+     */
+    public boolean checkRun(UUID runId) {
+        if (!inFlight.add(runId)) {
+            return false;
+        }
+        try {
+            return check(runId);
+        } catch (RuntimeException e) {
+            failed(runId, e);
+            return false;
+        } finally {
+            inFlight.remove(runId);
+        }
     }
 
     /** DB의 CANCELING run을 오래된 취소 요청부터 확인한다(run별 동시 확인 하나, backoff 중인 실패 행 제외). */

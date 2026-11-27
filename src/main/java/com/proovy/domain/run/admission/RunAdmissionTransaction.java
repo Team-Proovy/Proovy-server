@@ -14,6 +14,9 @@ import com.proovy.domain.run.contract.ConversationRunRequest;
 import com.proovy.domain.run.contract.PublicRunStatus;
 import com.proovy.domain.run.contract.RunCreatedPayload;
 import com.proovy.domain.run.contract.ServerFrameType;
+import com.proovy.domain.run.dispatch.RunDispatchReservationStore;
+import com.proovy.domain.run.dispatch.RunDispatchReservationStore.ReservationFence;
+import com.proovy.domain.run.dispatch.RunDispatchUnavailableException;
 import com.proovy.domain.run.entity.AiRun;
 import com.proovy.domain.run.entity.RunAssetDependency;
 import com.proovy.domain.run.entity.RunAssetDependencyKind;
@@ -44,6 +47,8 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -102,6 +107,7 @@ public class RunAdmissionTransaction {
     private final JdbcTemplate jdbc;
     private final EntityManager entityManager;
     private final TurnAttachmentStagingService turnAttachmentStagingService;
+    private final RunDispatchReservationStore reservationStore;
 
     public RunAdmissionTransaction(RunRequestBindingRepository bindingRepository,
                                    AiRunRepository aiRunRepository,
@@ -115,6 +121,25 @@ public class RunAdmissionTransaction {
                                    JdbcTemplate jdbc,
                                    EntityManager entityManager,
                                    TurnAttachmentStagingService turnAttachmentStagingService) {
+        this(bindingRepository, aiRunRepository, dependencyRepository, chatMessageRepository, snapshotFactory,
+                usageService, creditBalanceService, eventStore, properties, jdbc, entityManager,
+                turnAttachmentStagingService, null);
+    }
+
+    @Autowired
+    public RunAdmissionTransaction(RunRequestBindingRepository bindingRepository,
+                                   AiRunRepository aiRunRepository,
+                                   RunAssetDependencyRepository dependencyRepository,
+                                   ChatMessageRepository chatMessageRepository,
+                                   RunSnapshotFactory snapshotFactory,
+                                   RequestUsageService usageService,
+                                   CreditBalanceService creditBalanceService,
+                                   RunEventStore eventStore,
+                                   RunAdmissionProperties properties,
+                                   JdbcTemplate jdbc,
+                                   EntityManager entityManager,
+                                   TurnAttachmentStagingService turnAttachmentStagingService,
+                                   ObjectProvider<RunDispatchReservationStore> reservationStore) {
         this.bindingRepository = bindingRepository;
         this.aiRunRepository = aiRunRepository;
         this.dependencyRepository = dependencyRepository;
@@ -127,6 +152,38 @@ public class RunAdmissionTransaction {
         this.jdbc = jdbc;
         this.entityManager = entityManager;
         this.turnAttachmentStagingService = turnAttachmentStagingService;
+        this.reservationStore = reservationStore == null ? null : reservationStore.getIfAvailable();
+    }
+
+    /**
+     * Cloud Tasks 사전 커밋 wake 예약 전 권한·충돌·쿼터·잔액 사전 검사(큐 부작용 차단).
+     * 이미 커밋된 동일 requestId replay면 큐를 부르지 않고 기존 run을 즉시 반환한다.
+     */
+    public Optional<RunAdmission> preflightForReservation(
+            long userId, ConversationRunRequest request, BrowserRequestFingerprint fingerprint) {
+        Optional<RunAdmission> replay = existing(userId, request.requestId(), fingerprint);
+        if (replay.isPresent()) {
+            return replay;
+        }
+        Long requestedNoteId = request.noteId() == null ? null : Long.valueOf(request.noteId());
+        if (requestedNoteId != null) {
+            List<String> noteStatuses = jdbc.queryForList(
+                    "SELECT status FROM notes WHERE note_id = ? AND user_id = ?",
+                    String.class, requestedNoteId, userId);
+            if (noteStatuses.isEmpty() || !"ACTIVE".equals(noteStatuses.get(0))) {
+                throw RunAdmissionRejectedException.of(ErrorCode.RUN4041);
+            }
+            Optional<AiRun> active = aiRunRepository.findActiveByNoteId(requestedNoteId);
+            if (active.isPresent()) {
+                throw RunAdmissionRejectedException.activeRun(active.get().getId());
+            }
+        }
+        Instant now = Instant.now().truncatedTo(ChronoUnit.MICROS);
+        requireWithinRateLimit(userId, now);
+        if (creditBalanceService.getBalanceSnapshot(userId).totalAvailable() <= 0) {
+            throw RunAdmissionRejectedException.of(ErrorCode.RUN4021);
+        }
+        return Optional.empty();
     }
 
     /**
@@ -137,6 +194,12 @@ public class RunAdmissionTransaction {
      */
     @Transactional
     public RunAdmission admit(long userId, ConversationRunRequest request, BrowserRequestFingerprint fingerprint) {
+        return admit(userId, request, fingerprint, null);
+    }
+
+    @Transactional
+    public RunAdmission admit(long userId, ConversationRunRequest request, BrowserRequestFingerprint fingerprint,
+                              ReservationFence reservationFence) {
         Long requestedNoteId = request.noteId() == null ? null : Long.valueOf(request.noteId());
         // Note를 먼저 잠근다: 같은 Note의 동시 재전송이 잠금을 기다린 뒤 아래 requestId 조회에서 승자를 본다.
         // 소유자 조건을 잠금 쿼리에 넣어 남의 Note는 잠그지 않는다(없음·타인·삭제 중은 같은 RUN4041).
@@ -156,11 +219,17 @@ public class RunAdmissionTransaction {
         // 접수 시각은 잠금을 얻은 뒤에 읽는다: 대기 시간만큼 created_at·deadline·rate-limit 창이 과거로 밀리지 않게.
         Instant now = Instant.now().truncatedTo(ChronoUnit.MICROS);
 
+        if (reservationFence != null) {
+            if (reservationStore == null || !reservationStore.commitInCurrentTransaction(reservationFence)) {
+                throw new RunDispatchUnavailableException("wake reservation expired or closed before admission commit");
+            }
+        }
+
         Note note = requestedNoteId == null ? createNote(userId, request.text())
                 : entityManager.getReference(Note.class, requestedNoteId);
         long noteId = note.getId();
 
-        UUID runId = UUID.randomUUID();
+        UUID runId = reservationFence != null ? reservationFence.runId() : UUID.randomUUID();
         RunSnapshot snapshot;
         try {
             snapshot = snapshotFactory.create(runId, userId, noteId, request, now);

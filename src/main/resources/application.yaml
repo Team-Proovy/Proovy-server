@@ -146,6 +146,14 @@ proovy:
   # 브라우저 독립 run coordinator (task 1.83). 켜면 Brain client가 필요하다. 다중 인스턴스에서도
   # DB coordinator lease 보유자 하나만 claim한다. 전역 슬롯은 brain-capacity(인스턴스 × 인스턴스당 상한)를 넘을 수 없다.
   run:
+    dispatch:
+      mode: ${RUN_DISPATCH_MODE:local-poll}
+      queue-path: ${CLOUD_TASKS_RUN_QUEUE_PATH:}
+      worker-target-url: ${RUN_WORKER_TARGET_URL:}
+      worker-audience: ${RUN_WORKER_AUDIENCE:}
+      allowed-service-account-email: ${PROOVY_TASKS_SA_EMAIL:}
+      auth-mode: ${RUN_WORKER_AUTH_MODE:oidc}
+      shared-token: ${RUN_WORKER_SHARED_TOKEN:}
     coordinator:
       enabled: ${RUN_COORDINATOR_ENABLED:false}
       max-concurrent-runs: ${RUN_COORDINATOR_MAX_CONCURRENT_RUNS:4}
@@ -216,5 +224,7 @@ proovy:
     auth:
       mode: id-token
   run:
+    dispatch:
+      auth-mode: oidc
     coordinator:
       enabled: ${RUN_COORDINATOR_ENABLED:true}

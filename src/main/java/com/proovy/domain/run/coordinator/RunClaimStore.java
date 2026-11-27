@@ -120,6 +120,34 @@ public class RunClaimStore {
         });
     }
 
+    /**
+     * cloud-tasks 워커용 단건 조건부 claim: coordinator lease 없이 {@code run_id} 하나만 {@code PENDING ∧ attempt=0} 조건으로
+     * 인수한다(전역 슬롯과 단건 조건부 UPDATE가 단일 실행 소유권을 보장).
+     */
+    public Optional<ClaimedRun> claimById(UUID runId, String owner, String fenceToken, Duration leaseTtl,
+            Duration minRemaining) {
+        List<UUID> claimed = jdbc.queryForList("""
+                UPDATE ai_runs
+                SET status = 'RUNNING', attempt = 1, fence_token = ?, started_at = now(), lease_owner = ?,
+                    lease_expires_at = now() + make_interval(secs => ?), heartbeat_at = now()
+                WHERE run_id = ? AND status = 'PENDING' AND attempt = 0
+                  AND request_deadline_at > now() + make_interval(secs => ?)
+                RETURNING run_id
+                """, UUID.class, fenceToken, owner, seconds(leaseTtl), runId, seconds(minRemaining));
+        return claimed.stream().findFirst().map(id -> new ClaimedRun(id, 1, fenceToken));
+    }
+
+    /**
+     * cloud-tasks 워커용 단건 stale 인수: coordinator lease 없이 만료된 {@code RUNNING|RETRYING} run 하나만
+     * 같은 attempt·fence로 인수하고 {@code recovery_count}를 1 올린다.
+     */
+    public Optional<StaleRun> takeOverById(UUID runId, String owner, Duration leaseTtl) {
+        List<StaleRun> taken = jdbc.query(TAKE_OVER, (rs, i) -> new StaleRun(
+                new ClaimedRun(runId, rs.getInt("attempt"), rs.getString("fence_token")),
+                rs.getInt("recovery_count")), owner, seconds(leaseTtl), runId);
+        return taken.stream().findFirst();
+    }
+
     /** run lease·heartbeat 갱신. false면 이 attempt·fence·owner의 실행이 아니다(terminal·fence 교체·lease 인수). */
     public boolean heartbeat(ClaimedRun run, String owner, Duration leaseTtl) {
         return jdbc.update("""

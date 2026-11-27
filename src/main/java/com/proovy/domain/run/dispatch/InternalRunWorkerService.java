@@ -1,0 +1,174 @@
+package com.proovy.domain.run.dispatch;
+
+import com.proovy.domain.run.cancel.RunCancelFinalizer;
+import com.proovy.domain.run.coordinator.RunClaimStore;
+import com.proovy.domain.run.coordinator.RunCoordinator;
+import com.proovy.domain.run.coordinator.RunCoordinatorProperties;
+import com.proovy.domain.run.dispatch.RunDispatchReservationStore.WorkerInspection;
+import com.proovy.domain.run.dispatch.RunDispatchReservationStore.WorkerInspectionOutcome;
+import com.proovy.domain.run.entity.AiRunStatus;
+import com.proovy.domain.run.terminal.RunTerminalService;
+import com.proovy.domain.run.terminal.TerminalSettlement;
+import java.time.Duration;
+import java.util.Optional;
+import java.util.UUID;
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.http.HttpStatus;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.stereotype.Service;
+
+/**
+ * Cloud Tasks 지연 wake 수신 처리기(task 2.38).
+ * <p>
+ * 불변식:
+ * <ul>
+ *   <li>요청 본문은 불투명 {@link RunWakePayload}뿐이며 어떠한 사용자 권한도 부여하지 않는다. 실제 run과 상태는 DB에서만 읽는다.</li>
+ *   <li>예약이 아직 OPEN이고 commit window 안이면 503(재시도). 만료 후에는 원자적으로 CLOSED 전환 뒤 Brain 호출 없이 200 ACK.</li>
+ *   <li>예약이 COMMITTED이면 run이 <b>terminal(COMPLETED|FAILED|CANCELED)</b>에 도달할 때만 200 ACK한다.</li>
+ *   <li>비terminal 상태(진행 중 live lease, 슬롯 포화, 일시 오류, OBSOLETE, CANCELING 미확정)는 절대 200으로 삼키지 않고
+ *       429(슬롯 포화) 또는 503(재시도)으로 반환해 Cloud Tasks 책임을 유지한다.</li>
+ * </ul>
+ */
+@Slf4j
+@Service
+public class InternalRunWorkerService {
+
+    public record WakeHttpResult(HttpStatus status, String outcome, UUID runId) {
+    }
+
+    private record RunSnapshotRow(AiRunStatus status, int attempt, boolean deadlinePassed, boolean leaseExpired) {
+    }
+
+    private final RunDispatchReservationStore reservationStore;
+    private final JdbcTemplate jdbc;
+    private final ObjectProvider<RunCoordinator> coordinatorProvider;
+    private final ObjectProvider<RunCoordinatorProperties> coordinatorPropertiesProvider;
+    private final ObjectProvider<RunClaimStore> claimStoreProvider;
+    private final RunTerminalService terminalService;
+    private final RunCancelFinalizer cancelFinalizer;
+
+    public InternalRunWorkerService(
+            RunDispatchReservationStore reservationStore,
+            JdbcTemplate jdbc,
+            ObjectProvider<RunCoordinator> coordinatorProvider,
+            ObjectProvider<RunCoordinatorProperties> coordinatorPropertiesProvider,
+            ObjectProvider<RunClaimStore> claimStoreProvider,
+            RunTerminalService terminalService,
+            RunCancelFinalizer cancelFinalizer) {
+        this.reservationStore = reservationStore;
+        this.jdbc = jdbc;
+        this.coordinatorProvider = coordinatorProvider;
+        this.coordinatorPropertiesProvider = coordinatorPropertiesProvider;
+        this.claimStoreProvider = claimStoreProvider;
+        this.terminalService = terminalService;
+        this.cancelFinalizer = cancelFinalizer;
+    }
+
+    public WakeHttpResult handleWake(RunWakePayload payload) {
+        WorkerInspection inspection = reservationStore.inspectForWorker(payload);
+        if (inspection.outcome() == WorkerInspectionOutcome.CLOSED_OR_STALE_ACK) {
+            log.info("wake acknowledged without execution (closed or stale): reservationId={}, op={}, gen={}",
+                    payload.reservationId(), payload.operation(), payload.generation());
+            return new WakeHttpResult(HttpStatus.OK, "CLOSED_OR_STALE", inspection.runId());
+        }
+        if (inspection.outcome() == WorkerInspectionOutcome.STILL_OPEN_RETRY) {
+            log.info("wake deferred while reservation commit window is open: reservationId={}, op={}, gen={}",
+                    payload.reservationId(), payload.operation(), payload.generation());
+            return new WakeHttpResult(HttpStatus.SERVICE_UNAVAILABLE, "RESERVATION_OPEN", inspection.runId());
+        }
+
+        UUID runId = inspection.runId();
+        return switch (inspection.operation()) {
+            case ADMIT_RUN -> handleAdmitRun(runId);
+            case CANCEL_RUN -> handleCancelRun(runId);
+        };
+    }
+
+    private WakeHttpResult handleCancelRun(UUID runId) {
+        Optional<RunSnapshotRow> found = readRun(runId);
+        if (found.isEmpty() || found.get().status().isTerminal()) {
+            return new WakeHttpResult(HttpStatus.OK, "TERMINAL", runId);
+        }
+        if (found.get().status() == AiRunStatus.CANCELING) {
+            cancelFinalizer.checkRun(runId);
+            Optional<RunSnapshotRow> after = readRun(runId);
+            if (after.isEmpty() || after.get().status().isTerminal()) {
+                return new WakeHttpResult(HttpStatus.OK, "CANCELED", runId);
+            }
+            return new WakeHttpResult(HttpStatus.SERVICE_UNAVAILABLE, "CANCELING_PENDING", runId);
+        }
+        // 아직 CANCELING이 아니지만 비terminal이면 책임을 내려놓지 않고 재시도한다.
+        return new WakeHttpResult(HttpStatus.SERVICE_UNAVAILABLE, "NONTERMINAL_" + found.get().status(), runId);
+    }
+
+    private WakeHttpResult handleAdmitRun(UUID runId) {
+        Optional<RunSnapshotRow> found = readRun(runId);
+        if (found.isEmpty() || found.get().status().isTerminal()) {
+            return new WakeHttpResult(HttpStatus.OK, "TERMINAL", runId);
+        }
+        RunSnapshotRow row = found.get();
+
+        // CANCELING은 원래의 ADMIT_RUN wake도 끝까지 책임을 유지한다(자산 삭제 유발 취소 등 포함).
+        if (row.status() == AiRunStatus.CANCELING) {
+            return handleCancelRun(runId);
+        }
+
+        // 불변 3분 request_deadline_at 만료: 새 solve 없이 즉시 expireDeadline 확정 후 200 ACK.
+        if (row.deadlinePassed()) {
+            TerminalSettlement settlement = terminalService.expireDeadline(runId);
+            if (settlement.isSettled()) {
+                RunClaimStore claims = claimStoreProvider.getIfAvailable();
+                if (claims != null) {
+                    RunCoordinatorProperties props = coordinatorPropertiesProvider.getIfAvailable();
+                    Duration delay = props == null ? Duration.ZERO : props.runtimeCleanupDelay();
+                    claims.reserveRuntimeCleanup(runId, delay);
+                }
+            }
+            Optional<RunSnapshotRow> after = readRun(runId);
+            if (after.isEmpty() || after.get().status().isTerminal()) {
+                return new WakeHttpResult(HttpStatus.OK, "EXPIRED", runId);
+            }
+            return new WakeHttpResult(HttpStatus.SERVICE_UNAVAILABLE, "EXPIRE_RETRY", runId);
+        }
+
+        RunCoordinator coordinator = coordinatorProvider.getIfAvailable();
+        if (coordinator == null) {
+            return new WakeHttpResult(HttpStatus.SERVICE_UNAVAILABLE, "COORDINATOR_UNAVAILABLE", runId);
+        }
+
+        RunCoordinator.WakeExecutionOutcome outcome = coordinator.executeSynchronouslyForWake(runId);
+        // 실행 결과를 본 뒤 DB의 실제 최종 상태를 다시 확인한다 — 비terminal이면 절대 200을 반환하지 않는다.
+        Optional<RunSnapshotRow> after = readRun(runId);
+        if (after.isEmpty() || after.get().status().isTerminal()) {
+            return new WakeHttpResult(HttpStatus.OK, "SETTLED", runId);
+        }
+        if (after.get().status() == AiRunStatus.CANCELING) {
+            // 실행 도중 취소로 전환됐다면 즉시 한 번 확인하고 미확정이면 503으로 wake를 유지한다.
+            cancelFinalizer.checkRun(runId);
+            Optional<RunSnapshotRow> postCancel = readRun(runId);
+            if (postCancel.isEmpty() || postCancel.get().status().isTerminal()) {
+                return new WakeHttpResult(HttpStatus.OK, "CANCELED", runId);
+            }
+            return new WakeHttpResult(HttpStatus.SERVICE_UNAVAILABLE, "CANCELING_PENDING", runId);
+        }
+        if (outcome == RunCoordinator.WakeExecutionOutcome.SATURATED) {
+            return new WakeHttpResult(HttpStatus.TOO_MANY_REQUESTS, "SATURATED", runId);
+        }
+        return new WakeHttpResult(HttpStatus.SERVICE_UNAVAILABLE, outcome.name(), runId);
+    }
+
+    private Optional<RunSnapshotRow> readRun(UUID runId) {
+        return jdbc.query("""
+                SELECT status, attempt,
+                       request_deadline_at <= now(),
+                       lease_expires_at IS NULL OR lease_expires_at <= now()
+                FROM ai_runs
+                WHERE run_id = ?
+                """, (rs, rowNum) -> new RunSnapshotRow(
+                AiRunStatus.valueOf(rs.getString(1)),
+                rs.getInt(2),
+                rs.getBoolean(3),
+                rs.getBoolean(4)), runId).stream().findFirst();
+    }
+}
