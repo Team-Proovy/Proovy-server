@@ -1967,13 +1967,14 @@ class AssetsConfirmPostgresTest {
         when(gcsService.listObjectsPage("users/", "tok-after-slow", pageSize))
                 .thenReturn(new GcsService.ListedBlobPage(java.util.List.of(), null));
 
+        java.util.concurrent.atomic.AtomicLong fakeNanos = new java.util.concurrent.atomic.AtomicLong(1_000_000L);
         doAnswer(inv -> {
-            Thread.sleep(40L);
+            fakeNanos.addAndGet(java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(40L));
             return null;
         }).when(gcsService).deleteFile(orphanSlow1, 981L);
 
-        // 20ms 예산: 첫 객체 삭제(40ms) 후 시간 예산 초과로 두 번째 객체 삭제 및 tok-after-slow 진행을 보류한다
-        storageCleanupOutboxService.reconcileOrphanStorageObjects(20L);
+        // 20ms 예산: 첫 객체 삭제 시 모의 단조 시계가 40ms 전진해 시간 예산 초과로 두 번째 객체 삭제 및 tok-after-slow 진행을 보류한다
+        storageCleanupOutboxService.reconcileOrphanStorageObjects(20L, fakeNanos::get);
         verify(gcsService, times(1)).deleteFile(orphanSlow1, 981L);
         verify(gcsService, never()).deleteFile(orphanSlow2, 982L);
         verify(gcsService, never()).listObjectsPage("users/", "tok-after-slow", pageSize);

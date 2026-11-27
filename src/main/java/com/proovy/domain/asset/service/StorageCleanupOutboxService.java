@@ -276,12 +276,16 @@ public class StorageCleanupOutboxService {
     }
 
     void reconcileOrphanStorageObjects(long timeBudgetMs) {
+        reconcileOrphanStorageObjects(timeBudgetMs, System::nanoTime);
+    }
+
+    void reconcileOrphanStorageObjects(long timeBudgetMs, java.util.function.LongSupplier nanoTimeSupplier) {
         long boundedBudgetMs = Math.max(1L, timeBudgetMs);
-        long deadlineNanos = System.nanoTime() + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(boundedBudgetMs);
+        long deadlineNanos = nanoTimeSupplier.getAsLong() + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(boundedBudgetMs);
         String pageToken = reconcilePageToken.get();
         int pagesScanned = 0;
 
-        while (pagesScanned < RECONCILE_MAX_PAGES_PER_RUN && System.nanoTime() < deadlineNanos) {
+        while (pagesScanned < RECONCILE_MAX_PAGES_PER_RUN && nanoTimeSupplier.getAsLong() < deadlineNanos) {
             GcsService.ListedBlobPage page;
             try {
                 page = gcsService.listObjectsPage(RECONCILE_PREFIX, pageToken, RECONCILE_PAGE_SIZE);
@@ -309,7 +313,7 @@ public class StorageCleanupOutboxService {
             List<GcsService.ListedBlob> blobs = page.blobs();
             boolean pageCompleted = true;
             if (blobs != null && !blobs.isEmpty()) {
-                pageCompleted = reconcilePageBlobs(blobs, deadlineNanos);
+                pageCompleted = reconcilePageBlobs(blobs, deadlineNanos, nanoTimeSupplier);
             }
             if (!pageCompleted) {
                 // 현재 페이지 처리 중 시간 예산에 도달하면 커서를 넘기지 않아 다음 주기가 잔여 후보를 이어 처리한다.
@@ -331,7 +335,8 @@ public class StorageCleanupOutboxService {
         reconcilePageToken.set(null);
     }
 
-    private boolean reconcilePageBlobs(List<GcsService.ListedBlob> blobs, long deadlineNanos) {
+    private boolean reconcilePageBlobs(List<GcsService.ListedBlob> blobs, long deadlineNanos,
+                                       java.util.function.LongSupplier nanoTimeSupplier) {
         List<GcsService.ListedBlob> candidates = new ArrayList<>();
         java.util.Set<String> candidateKeys = new java.util.LinkedHashSet<>();
         for (GcsService.ListedBlob blob : blobs) {
@@ -357,7 +362,7 @@ public class StorageCleanupOutboxService {
             if (protectedKeys.contains(key)) {
                 continue;
             }
-            if (System.nanoTime() >= deadlineNanos) {
+            if (nanoTimeSupplier.getAsLong() >= deadlineNanos) {
                 log.info("[CleanupReconcile] 시간 예산 도달로 페이지 나머지 후보 수거를 다음 주기로 이월");
                 return false;
             }
