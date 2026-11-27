@@ -26,7 +26,6 @@ class GcsConfigLocalEmulatorTest {
         GcsProperties props = new GcsProperties(
                 "proovy-prod",
                 "proovy-assets",
-                null,
                 "http://127.0.0.1:9",
                 15,
                 LocalEmulator.disabled());
@@ -48,7 +47,6 @@ class GcsConfigLocalEmulatorTest {
         GcsProperties props = new GcsProperties(
                 "local-project",
                 "proovy-local-assets",
-                null,
                 "http://gcs:4443",
                 15,
                 new LocalEmulator(
@@ -74,17 +72,10 @@ class GcsConfigLocalEmulatorTest {
 
         // Missing endpoint
         assertThatThrownBy(() -> gcsConfig.gcsStorage(new GcsProperties(
-                "local", "bucket", null, "", 15,
+                "local", "bucket", "", 15,
                 new LocalEmulator(true, "https://host.ts.net", null, pem, null))))
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessageContaining("gcs.endpoint");
-
-        // Mixing prod credentials-json with local-emulator
-        assertThatThrownBy(() -> gcsConfig.gcsStorage(new GcsProperties(
-                "local", "bucket", "{\"type\":\"service_account\"}", "http://gcs:4443", 15,
-                new LocalEmulator(true, "https://host.ts.net", null, pem, null))))
-                .isInstanceOf(IllegalStateException.class)
-                .hasMessageContaining("credentials-json");
 
         // Non-HTTPS or non-443 or subpath public base URLs
         for (String badUrl : new String[] {
@@ -105,14 +96,14 @@ class GcsConfigLocalEmulatorTest {
 
         // Missing private key
         assertThatThrownBy(() -> gcsConfig.gcsLocalSigning(new GcsProperties(
-                "local", "bucket", null, "http://gcs:4443", 15,
+                "local", "bucket", "http://gcs:4443", 15,
                 new LocalEmulator(true, "https://host.ts.net", null, null, null))))
                 .isInstanceOf(IllegalStateException.class);
 
         // Weak (<2048 bit) RSA key rejected
         String weakPem = generatePkcs8Pem(1024);
         assertThatThrownBy(() -> gcsConfig.gcsLocalSigning(new GcsProperties(
-                "local", "bucket", null, "http://gcs:4443", 15,
+                "local", "bucket", "http://gcs:4443", 15,
                 new LocalEmulator(true, "https://host.ts.net", null, weakPem, null))))
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessageContaining("2048");
@@ -120,7 +111,7 @@ class GcsConfigLocalEmulatorTest {
         // Missing file fails cleanly
         Path missing = tempDir.resolve("missing.pem");
         assertThatThrownBy(() -> gcsConfig.gcsLocalSigning(new GcsProperties(
-                "local", "bucket", null, "http://gcs:4443", 15,
+                "local", "bucket", "http://gcs:4443", 15,
                 new LocalEmulator(true, "https://host.ts.net", missing.toString(), null, null))))
                 .isInstanceOf(Exception.class);
     }

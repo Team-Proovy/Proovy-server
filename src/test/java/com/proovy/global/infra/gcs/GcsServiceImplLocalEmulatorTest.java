@@ -24,7 +24,6 @@ class GcsServiceImplLocalEmulatorTest {
         GcsProperties props = new GcsProperties(
                 "local-project",
                 "proovy-local-assets",
-                null,
                 "http://gcs:4443",
                 15,
                 new LocalEmulator(

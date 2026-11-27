@@ -17,6 +17,7 @@ public enum ErrorCode {
     // Auth
     AUTH4001("AUTH4001", "Redirect URI가 일치하지 않습니다.", HttpStatus.BAD_REQUEST),
     AUTH4002("AUTH4002", "state 값이 일치하지 않습니다.", HttpStatus.UNAUTHORIZED),
+    AUTH4003("AUTH4003", "현재 비활성화된 소셜 로그인입니다.", HttpStatus.BAD_REQUEST),
     AUTH4010("AUTH4010", "인증 토큰이 필요합니다.", HttpStatus.UNAUTHORIZED),
     AUTH4011("AUTH4011", "유효하지 않은 인증 코드입니다.", HttpStatus.UNAUTHORIZED),
     AUTH4012("AUTH4012", "토큰이 만료되었습니다.", HttpStatus.UNAUTHORIZED),
