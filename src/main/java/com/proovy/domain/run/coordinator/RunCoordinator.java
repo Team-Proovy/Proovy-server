@@ -83,6 +83,7 @@ public class RunCoordinator implements SmartLifecycle {
     private final AtomicBoolean dispatchQueued = new AtomicBoolean();
     private final ReentrantLock dispatchLock = new ReentrantLock();
     private final AtomicBoolean redispatch = new AtomicBoolean();
+    private final Object executionFinishMonitor = new Object();
 
     private ScheduledExecutorService control;
     private ThreadPoolExecutor workers;
@@ -169,6 +170,17 @@ public class RunCoordinator implements SmartLifecycle {
             if (!workers.awaitTermination(remaining(deadline), TimeUnit.NANOSECONDS)) {
                 log.warn("run coordinator workers did not stop in time: remaining={}", executions.size());
                 workers.shutdownNow();
+            }
+            // cloud-tasks 워커는 HTTP 스레드에서 동기 실행되므로 lease 만료(finally)가 끝날 때까지 남은 예산 안에서 대기한다.
+            synchronized (executionFinishMonitor) {
+                while (!executions.isEmpty()) {
+                    long remMs = TimeUnit.NANOSECONDS.toMillis(remaining(deadline));
+                    if (remMs <= 0) {
+                        log.warn("sync wake executions did not finish in time: remaining={}", executions.size());
+                        break;
+                    }
+                    executionFinishMonitor.wait(Math.min(remMs, 50L));
+                }
             }
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
@@ -512,6 +524,9 @@ public class RunCoordinator implements SmartLifecycle {
         slots.release();
         if (execution.mode() != Mode.DISPATCH) {
             metrics.recoveryFinished(execution.result());
+        }
+        synchronized (executionFinishMonitor) {
+            executionFinishMonitor.notifyAll();
         }
     }
 

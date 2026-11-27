@@ -188,7 +188,7 @@ public class CloudTasksRunWakeQueue implements RunWakeQueue {
 
             ObjectNode httpRequest = objectMapper.createObjectNode();
             httpRequest.put("httpMethod", "POST");
-            httpRequest.put("url", workerTargetUrl.toString());
+            httpRequest.put("url", resolveOperationUrl(payload.operation()));
             httpRequest.set("headers", headers);
             httpRequest.put("body", base64Body);
             httpRequest.set("oidcToken", oidc);
@@ -205,6 +205,17 @@ public class CloudTasksRunWakeQueue implements RunWakeQueue {
         } catch (IOException e) {
             throw new IllegalStateException("failed to serialize wake payload", e);
         }
+    }
+
+    private String resolveOperationUrl(RunWakeOperation operation) {
+        String raw = workerTargetUrl.toString();
+        if (raw.endsWith("/internal/v1/worker/wakes")
+                || raw.endsWith("/internal/v1/worker/runs/execute")
+                || raw.endsWith("/internal/v1/worker/runs/cancel-finalize")) {
+            return raw;
+        }
+        String base = raw.endsWith("/") ? raw.substring(0, raw.length() - 1) : raw;
+        return base + operation.workerPath();
     }
 
     private boolean matchesExactTaskName(String json, String expectedName) {

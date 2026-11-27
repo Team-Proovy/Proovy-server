@@ -26,11 +26,17 @@ public enum RunWakeOperation {
         if (value == null) {
             throw new IllegalArgumentException("operation is required");
         }
-        for (RunWakeOperation op : values()) {
-            if (op.wireValue.equals(value) || op.name().equalsIgnoreCase(value)) {
-                return op;
-            }
-        }
-        throw new IllegalArgumentException("unknown wake operation: " + value);
+        String normalized = value.trim().toLowerCase();
+        return switch (normalized) {
+            case "admit_run", "execute_run" -> ADMIT_RUN;
+            case "cancel_run", "cancel_finalize" -> CANCEL_RUN;
+            default -> throw new IllegalArgumentException("unknown wake operation: " + value);
+        };
+    }
+
+    public String workerPath() {
+        return this == ADMIT_RUN
+                ? "/internal/v1/worker/runs/execute"
+                : "/internal/v1/worker/runs/cancel-finalize";
     }
 }

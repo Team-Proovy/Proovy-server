@@ -107,7 +107,7 @@ public class RunDispatchConfig {
         }
         String base = publicBaseUrl.endsWith("/")
                 ? publicBaseUrl.substring(0, publicBaseUrl.length() - 1) : publicBaseUrl;
-        return URI.create(base + WORKER_WAKE_PATH);
+        return URI.create(base);
     }
 
     private static String resolveAudience(String explicit, String publicBaseUrl) {

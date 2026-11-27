@@ -37,6 +37,9 @@ public class InternalRunWorkerService {
     public record WakeHttpResult(HttpStatus status, String outcome, UUID runId) {
     }
 
+    public record RepairSummary(int expiredDeadlines, int cancelingChecked, int closedOrphanReservations) {
+    }
+
     private record RunSnapshotRow(AiRunStatus status, int attempt, boolean deadlinePassed, boolean leaseExpired) {
     }
 
@@ -156,6 +159,53 @@ public class InternalRunWorkerService {
             return new WakeHttpResult(HttpStatus.TOO_MANY_REQUESTS, "SATURATED", runId);
         }
         return new WakeHttpResult(HttpStatus.SERVICE_UNAVAILABLE, outcome.name(), runId);
+    }
+
+    /**
+     * 큐·DB·플랫폼 장애 뒤 인증된 운영자/복구 호출({@code POST /internal/v1/worker/runs/repair}).
+     * 기한이 지난 적격 run을 {@code expireDeadline}으로 정산하고, 잔여 {@code CANCELING}을 확인하며,
+     * 만료된 미커밋 고아 예약을 닫는다(실행 예산 연장·신규 풀이 시작 금지).
+     */
+    public RepairSummary repairOverdueAndStuck(int limit) {
+        int bounded = Math.max(1, Math.min(limit, 100));
+        int expired = 0;
+        var overdue = jdbc.queryForList("""
+                SELECT run_id FROM ai_runs
+                WHERE status IN ('PENDING', 'RUNNING', 'RETRYING') AND request_deadline_at <= now()
+                ORDER BY request_deadline_at
+                LIMIT ?
+                """, UUID.class, bounded);
+        RunClaimStore claims = claimStoreProvider.getIfAvailable();
+        RunCoordinatorProperties props = coordinatorPropertiesProvider.getIfAvailable();
+        Duration delay = props == null ? Duration.ZERO : props.runtimeCleanupDelay();
+        for (UUID runId : overdue) {
+            TerminalSettlement settlement = terminalService.expireDeadline(runId);
+            if (settlement.isSettled()) {
+                expired++;
+                if (claims != null) {
+                    claims.reserveRuntimeCleanup(runId, delay);
+                }
+            }
+        }
+        int cancelingChecked = 0;
+        var canceling = jdbc.queryForList("""
+                SELECT run_id FROM ai_runs
+                WHERE status = 'CANCELING'
+                ORDER BY cancel_requested_at, run_id
+                LIMIT ?
+                """, UUID.class, bounded);
+        for (UUID runId : canceling) {
+            cancelFinalizer.checkRun(runId);
+            cancelingChecked++;
+        }
+        int closedOrphans = jdbc.update("""
+                UPDATE run_dispatch_reservations
+                SET state = 'CLOSED', updated_at = now()
+                WHERE state = 'OPEN' AND commit_expires_at <= now()
+                """);
+        log.info("internal repair completed: expired={}, cancelingChecked={}, closedOrphans={}",
+                expired, cancelingChecked, closedOrphans);
+        return new RepairSummary(expired, cancelingChecked, closedOrphans);
     }
 
     private Optional<RunSnapshotRow> readRun(UUID runId) {

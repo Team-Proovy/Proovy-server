@@ -562,19 +562,78 @@ class RunDurableDispatchPostgresTest {
             await(() -> "RUNNING".equals(runRow(admitted.runId()).get("status")));
 
             // Worker 1이 활성 lease를 보유 중일 때 중복 wake는 절대 200을 반환하지 않고 503을 반환한다
-            HttpResponse<String> duplicate = postWake(wake, WORKER_TOKEN);
+            HttpResponse<String> duplicate = postWake("/internal/v1/worker/runs/execute", wake, WORKER_TOKEN);
             assertThat(duplicate.statusCode()).isEqualTo(503);
             assertThat(runRow(admitted.runId()).get("status")).isEqualTo("RUNNING");
 
-            brain.releaseStream(requestId);
-            HttpResponse<String> completed = firstCall.get(15, TimeUnit.SECONDS);
-            assertThat(completed.statusCode()).isEqualTo(200);
-            assertThat(runRow(admitted.runId()).get("status")).isEqualTo("COMPLETED");
-            assertThat(runRow(admitted.runId()).get("attempt")).isEqualTo(1);
+            // Worker 1 크래시 시뮬레이션(coordinator.stop() → lease 즉시 만료, Brain은 terminal 저장)
+            coordinator.stop();
+            try {
+                assertThat(jdbc.queryForObject("SELECT lease_expires_at <= now() FROM ai_runs WHERE run_id = ?",
+                        Boolean.class, admitted.runId())).isTrue();
+            } finally {
+                brain.releaseStream(requestId);
+                coordinator.start();
+            }
+            HttpResponse<String> interrupted = firstCall.get(15, TimeUnit.SECONDS);
+            assertThat(interrupted.statusCode()).isEqualTo(503);
+
+            // 재전달 wake가 stale lease를 같은 attempt·fence로 인수(RECOVER)해 status로 저장 terminal을 확정하고 200 반환
+            HttpResponse<String> recovered = postWake("/internal/v1/worker/runs/execute", wake, WORKER_TOKEN);
+            assertThat(recovered.statusCode()).isEqualTo(200);
+            Map<String, Object> row = runRow(admitted.runId());
+            assertThat(row.get("status")).isEqualTo("COMPLETED");
+            assertThat(row.get("attempt")).isEqualTo(1);
+            assertThat(row.get("recovery_count")).isEqualTo(1);
         } finally {
             brain.releaseStream(requestId);
             pool.shutdownNow();
         }
+    }
+
+    @Test
+    @DisplayName("인증된 /internal/v1/worker/runs/repair는 장애 후 기한 경과 run·만료 고아 예약을 정산하고 무토큰 요청은 401 차단")
+    void authenticatedRepairSettlesOverdueRunsAndRejectsUnauthenticated() throws Exception {
+        HttpRequest unauth = HttpRequest.newBuilder()
+                .uri(URI.create("http://127.0.0.1:" + port + "/internal/v1/worker/runs/repair"))
+                .POST(HttpRequest.BodyPublishers.noBody())
+                .build();
+        assertThat(http.send(unauth, HttpResponse.BodyHandlers.ofString()).statusCode()).isEqualTo(401);
+
+        long user = newUser();
+        UUID overdueRunId = UUID.randomUUID();
+        String overdueReqId = UUID.randomUUID().toString();
+        tx.executeWithoutResult(status -> {
+            long noteId = jdbc.queryForObject("""
+                    INSERT INTO notes (user_id, title, created_at, updated_at) VALUES (?, 'repair', now(), now()) RETURNING note_id
+                    """, Long.class, user);
+            UUID uMsg = UUID.randomUUID();
+            UUID aMsg = UUID.randomUUID();
+            jdbc.update("""
+                    INSERT INTO chat_messages (message_id, note_id, role, status, user_input, plain_text, created_at)
+                    VALUES (?, ?, 'USER', 'COMPLETED', '{"text":"r"}', 'r', now()),
+                           (?, ?, 'ASSISTANT', 'PENDING', NULL, NULL, now() + interval '1 microsecond')
+                    """, uMsg, noteId, aMsg, noteId);
+            jdbc.update("""
+                    INSERT INTO ai_runs (run_id, request_id, user_id, note_id, user_message_id, assistant_message_id,
+                                         request_fingerprint, request_snapshot, policy_snapshot, budget_policy_version,
+                                         request_deadline_at, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, '{"input":{"text":"r"}}', '{"limits":{}}', 'budget-v1',
+                            now() - interval '1 second', now() - interval '4 minutes')
+                    """, overdueRunId, overdueReqId, user, noteId, uMsg, aMsg, "b".repeat(64));
+            usageService.chargeRequest(user, overdueReqId, overdueRunId);
+        });
+
+        HttpRequest authed = HttpRequest.newBuilder()
+                .uri(URI.create("http://127.0.0.1:" + port + "/internal/v1/worker/runs/repair"))
+                .header("Authorization", "Bearer " + WORKER_TOKEN)
+                .POST(HttpRequest.BodyPublishers.noBody())
+                .build();
+        HttpResponse<String> resp = http.send(authed, HttpResponse.BodyHandlers.ofString());
+        assertThat(resp.statusCode()).isEqualTo(200);
+        assertThat(runRow(overdueRunId).get("status")).isEqualTo("FAILED");
+        assertThat(runRow(overdueRunId).get("failure_code")).isEqualTo(RunFailureCode.TIMEOUT.wireValue());
+        assertThat(credits(user)).isEqualTo(DAILY_CREDITS);
     }
 
     @Test
@@ -669,17 +728,17 @@ class RunDurableDispatchPostgresTest {
             assertThat(cancelWake.operation()).isEqualTo(RunWakeOperation.CANCEL_RUN);
 
             // Brain이 아직 canceling이면 CANCEL_RUN wake도 503(책임 유지)
-            HttpResponse<String> stillCanceling = postWake(cancelWake, WORKER_TOKEN);
+            HttpResponse<String> stillCanceling = postWake("/internal/v1/worker/runs/cancel-finalize", cancelWake, WORKER_TOKEN);
             assertThat(stillCanceling.statusCode()).isEqualTo(503);
             assertThat(runRow(runningRun.runId()).get("status")).isEqualTo("CANCELING");
 
-            // Brain이 terminal(run.canceled)을 답하면 200 OK + CANCELED 확정
+            // Brain이 terminal(run.canceled)을 답하면 200 OK + CANCELED 확정 (confirm 시 coordinator.release로 worker도 종료)
             brain.cancelAckState(runningRun.runId().toString(), "terminal");
-            brain.releaseStream(req2);
-            HttpResponse<String> confirmed = postWake(cancelWake, WORKER_TOKEN);
+            HttpResponse<String> confirmed = postWake("/internal/v1/worker/runs/cancel-finalize", cancelWake, WORKER_TOKEN);
             assertThat(confirmed.statusCode()).isEqualTo(200);
             assertThat(runRow(runningRun.runId()).get("status")).isEqualTo("CANCELED");
-            runningWorker.get(15, TimeUnit.SECONDS);
+            brain.releaseStream(req2);
+            assertThat(runningWorker.get(15, TimeUnit.SECONDS).statusCode()).isEqualTo(200);
         } finally {
             brain.releaseStream(req2);
             pool.shutdownNow();
@@ -736,9 +795,13 @@ class RunDurableDispatchPostgresTest {
     // ------------------------------------------------------------------
 
     private HttpResponse<String> postWake(RunWakePayload payload, String bearerToken) throws Exception {
+        return postWake("/internal/v1/worker/runs/execute", payload, bearerToken);
+    }
+
+    private HttpResponse<String> postWake(String path, RunWakePayload payload, String bearerToken) throws Exception {
         String json = mapper.writeValueAsString(payload);
         HttpRequest.Builder builder = HttpRequest.newBuilder()
-                .uri(URI.create("http://127.0.0.1:" + port + "/internal/v1/worker/wakes"))
+                .uri(URI.create("http://127.0.0.1:" + port + path))
                 .header("Content-Type", "application/json")
                 .POST(HttpRequest.BodyPublishers.ofString(json, StandardCharsets.UTF_8));
         if (bearerToken != null) {
