@@ -6,6 +6,7 @@ import static org.mockito.Mockito.doThrow;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.proovy.domain.asset.service.StorageCleanupOutboxService;
 import com.proovy.domain.run.admission.RunAdmission;
 import com.proovy.domain.run.admission.RunAdmissionService;
 import com.proovy.domain.run.coordinator.FakeBrain.Delivery;
@@ -47,6 +48,7 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
+import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
 import org.springframework.transaction.CannotCreateTransactionException;
 import org.springframework.transaction.support.TransactionTemplate;
@@ -93,6 +95,9 @@ class RunCoordinatorPostgresTest {
 
     private static PostgresTestDatabase db;
     private static FakeBrain brain;
+
+    @MockitoBean
+    private StorageCleanupOutboxService storageCleanupOutboxService;
 
     @BeforeAll
     static void setUp() {
