@@ -21,7 +21,6 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.ApplicationContext;
 import org.springframework.dao.OptimisticLockingFailureException;
-import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
@@ -180,7 +179,7 @@ public class AssetsServiceImpl implements AssetsService {
         expireAbandonedPendingForNoteInCurrentTx(noteId, cutoff, now, excludeAssetId);
 
         Long uploadedSize = assetRepository.sumFileSizeByNoteIdAndStatus(noteId, AssetStatus.ACTIVE);
-        Long pendingSize = assetRepository.sumUnexpiredPendingFileSizeByNoteId(noteId, cutoff);
+        Long pendingSize = assetRepository.sumReservablePendingFileSizeByNoteId(noteId, cutoff, now);
         if (pendingSize == null) {
             pendingSize = assetRepository.sumFileSizeByNoteIdAndStatus(noteId, AssetStatus.PENDING);
         }
@@ -521,6 +520,11 @@ public class AssetsServiceImpl implements AssetsService {
 
         final boolean hasSeparateStaging = !confirmedS3Key.equals(stagingS3Key);
         final boolean asyncPdfThumb = mimeType.equals("application/pdf");
+        if (asyncPdfThumb) {
+            // confirmUpload와 동일 트랜잭션에 비동기 PDF 썸네일 영속 작업을 기록해
+            // 커밋 직후 SIGTERM/scale-to-zero 시에도 유지보수 Job이 생성을 재개할 수 있게 한다.
+            thumbnailService.enqueuePdfThumbnailJobInCurrentTx(savedAssetId);
+        }
         if (txSyncActive) {
             TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
                 @Override
@@ -627,7 +631,6 @@ public class AssetsServiceImpl implements AssetsService {
 
     @Override
     @Transactional
-    @Scheduled(fixedRate = 300000) // 5분마다 실행
     public void markTimedOutOcrAsFailed() {
         LocalDateTime timeoutThreshold = LocalDateTime.now().minusMinutes(OCR_TIMEOUT_MINUTES);
 
@@ -873,8 +876,14 @@ public class AssetsServiceImpl implements AssetsService {
     }
 
     @Override
-    @Scheduled(fixedRate = 300000)
     public void cleanupFailedUploadAssets() {
+        cleanupFailedUploadAssets(
+                StorageCleanupOutboxService.RECONCILE_MAX_PAGES_PER_RUN,
+                StorageCleanupOutboxService.RECONCILE_TIME_BUDGET_MS);
+    }
+
+    @Override
+    public void cleanupFailedUploadAssets(int reconcileMaxPages, long reconcileTimeBudgetMs) {
         reconcilePendingPromotions();
         reconcileExpiredPendingAssets();
         reconcileFailedAssets();
@@ -886,7 +895,7 @@ public class AssetsServiceImpl implements AssetsService {
             staging.cleanupExpiredUnboundAttachments(storageCleanupOutboxService);
         }
         storageCleanupOutboxService.processDueOutboxItems();
-        storageCleanupOutboxService.reconcileOrphanStorageObjects();
+        storageCleanupOutboxService.reconcileOrphanStorageObjects(reconcileMaxPages, reconcileTimeBudgetMs);
     }
 
     private void reconcileExpiredPendingAssets() {

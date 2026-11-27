@@ -68,4 +68,9 @@ public interface AssetsService {
      * GCS 정리가 남아 있는 FAILED 업로드 자산을 재시도해 정리한다.
      */
     void cleanupFailedUploadAssets();
+
+    /**
+     * 지정된 bounded 페이지/시간 예산 내에서 FAILED·만료 PENDING·staging·outbox·고아 GCS 대조를 수행한다.
+     */
+    void cleanupFailedUploadAssets(int reconcileMaxPages, long reconcileTimeBudgetMs);
 }

@@ -1,0 +1,55 @@
+# ==============================================================================
+# Cloud Run Job 전용 유지보수 프로파일 (--spring.profiles.active=prod,maintenance-job)
+# - 웹 서버를 띄우지 않고(web-application-type=none) 단일 배치 실행 후 즉시 Exit 0 종료
+# - 공개 Server를 깨우거나 인프로세스 @Scheduled·RunCoordinator를 구동하지 않음
+# ==============================================================================
+spring:
+  main:
+    web-application-type: none
+  datasource:
+    hikari:
+      maximum-pool-size: ${MAINTENANCE_DB_MAX_POOL_SIZE:3}
+      minimum-idle: ${MAINTENANCE_DB_MIN_IDLE:1}
+  data:
+    redis:
+      ssl:
+        enabled: ${REDIS_SSL_ENABLED:false}
+
+springdoc:
+  api-docs:
+    enabled: false
+  swagger-ui:
+    enabled: false
+
+oauth:
+  kakao:
+    client-id: ${KAKAO_CLIENT_ID:disabled-in-maintenance-job}
+    client-secret: ${KAKAO_CLIENT_SECRET:disabled-in-maintenance-job}
+  naver:
+    enabled: false
+
+jwt:
+  secret: ${JWT_SECRET:disabled-in-maintenance-job-not-used-0123456789}
+
+openrouter:
+  api:
+    key: ${OPENROUTER_API_KEY:disabled-in-maintenance-job}
+
+proovy:
+  in-process-schedulers-enabled: false
+  run:
+    coordinator:
+      enabled: false
+  maintenance:
+    job:
+      enabled: true
+      total-time-budget-ms: ${MAINTENANCE_JOB_TIME_BUDGET_MS:120000}
+      reconcile-max-pages: ${MAINTENANCE_RECONCILE_MAX_PAGES:10}
+      reconcile-time-budget-ms: ${MAINTENANCE_RECONCILE_TIME_BUDGET_MS:30000}
+      thumbnail-max-jobs: ${MAINTENANCE_THUMBNAIL_MAX_JOBS:20}
+      thumbnail-time-budget-ms: ${MAINTENANCE_THUMBNAIL_TIME_BUDGET_MS:30000}
+      subscription-time-budget-ms: ${MAINTENANCE_SUBSCRIPTION_TIME_BUDGET_MS:20000}
+      subscription-max-batches: ${MAINTENANCE_SUBSCRIPTION_MAX_BATCHES:10}
+      daily-credit-sweep-time-budget-ms: ${MAINTENANCE_DAILY_CREDIT_SWEEP_TIME_BUDGET_MS:15000}
+      auto-close-context: ${MAINTENANCE_JOB_AUTO_CLOSE_CONTEXT:true}
+      exit-jvm-on-complete: ${MAINTENANCE_JOB_EXIT_JVM_ON_COMPLETE:true}

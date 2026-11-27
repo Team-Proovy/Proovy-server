@@ -3,8 +3,10 @@ package com.proovy.domain.asset.service;
 import com.proovy.domain.asset.entity.Asset;
 import com.proovy.domain.asset.entity.AssetStatus;
 import com.proovy.domain.asset.entity.StorageCleanupOutbox;
+import com.proovy.domain.asset.entity.StorageReconcileState;
 import com.proovy.domain.asset.repository.AssetRepository;
 import com.proovy.domain.asset.repository.StorageCleanupOutboxRepository;
+import com.proovy.domain.asset.repository.StorageReconcileStateRepository;
 import com.proovy.domain.conversation.repository.TurnAttachmentRepository;
 import com.proovy.global.infra.gcs.GcsService;
 import lombok.extern.slf4j.Slf4j;
@@ -33,6 +35,7 @@ public class StorageCleanupOutboxService {
 
     private static final int CLAIM_SECONDS = 120;
     private static final int RETRY_DELAY_SECONDS = 60;
+    static final String ORPHAN_RECONCILER_NAME = "orphan_storage_reconciler";
     private static final String RECONCILE_PREFIX = "users/";
     static final int RECONCILE_PAGE_SIZE = 200;
     static final int RECONCILE_MAX_PAGES_PER_RUN = 5;
@@ -47,29 +50,38 @@ public class StorageCleanupOutboxService {
     private final StorageCleanupOutboxRepository outboxRepository;
     private final AssetRepository assetRepository;
     private final TurnAttachmentRepository turnAttachmentRepository;
+    private final StorageReconcileStateRepository reconcileStateRepository;
     private final GcsService gcsService;
     private final PlatformTransactionManager transactionManager;
-    private final java.util.concurrent.atomic.AtomicReference<String> reconcilePageToken =
-            new java.util.concurrent.atomic.AtomicReference<>(null);
 
     @Autowired
     public StorageCleanupOutboxService(StorageCleanupOutboxRepository outboxRepository,
                                        AssetRepository assetRepository,
                                        TurnAttachmentRepository turnAttachmentRepository,
+                                       StorageReconcileStateRepository reconcileStateRepository,
                                        GcsService gcsService,
                                        PlatformTransactionManager transactionManager) {
         this.outboxRepository = outboxRepository;
         this.assetRepository = assetRepository;
         this.turnAttachmentRepository = turnAttachmentRepository;
+        this.reconcileStateRepository = reconcileStateRepository;
         this.gcsService = gcsService;
         this.transactionManager = transactionManager;
     }
 
     public StorageCleanupOutboxService(StorageCleanupOutboxRepository outboxRepository,
                                        AssetRepository assetRepository,
+                                       TurnAttachmentRepository turnAttachmentRepository,
                                        GcsService gcsService,
                                        PlatformTransactionManager transactionManager) {
-        this(outboxRepository, assetRepository, null, gcsService, transactionManager);
+        this(outboxRepository, assetRepository, turnAttachmentRepository, null, gcsService, transactionManager);
+    }
+
+    public StorageCleanupOutboxService(StorageCleanupOutboxRepository outboxRepository,
+                                       AssetRepository assetRepository,
+                                       GcsService gcsService,
+                                       PlatformTransactionManager transactionManager) {
+        this(outboxRepository, assetRepository, null, null, gcsService, transactionManager);
     }
 
     public record CleanupTarget(String objectKey, Long generation, LocalDateTime notBefore) {
@@ -258,6 +270,21 @@ public class StorageCleanupOutboxService {
         }
     }
 
+    public int processDueOutboxItems(long timeBudgetMs) {
+        return processDueOutboxItems(timeBudgetMs, System::nanoTime);
+    }
+
+    int processDueOutboxItems(long timeBudgetMs, java.util.function.LongSupplier nanoTimeSupplier) {
+        long boundedBudgetMs = Math.max(1L, timeBudgetMs);
+        long deadlineNanos = nanoTimeSupplier.getAsLong() + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(boundedBudgetMs);
+        LocalDateTime now = LocalDateTime.now();
+        List<StorageCleanupOutbox> due = outboxRepository.findDueItems(now);
+        if (due.isEmpty()) {
+            return 0;
+        }
+        return processItems(due, deadlineNanos, nanoTimeSupplier);
+    }
+
     private record PageSnapshotResult(
             java.util.Set<String> protectedKeys,
             java.util.Set<String> abandonedActivePendingThumbKeys) {
@@ -268,24 +295,37 @@ public class StorageCleanupOutboxService {
      * 마지막 outbox sweep 이후 뒤늦게 도착한 신규 tracked 승격 원본(/confirmed/)·tracked 썸네일(_t2_thumb.jpg)
      * 고아 객체를 generation-match 삭제로 발견·수거한다.
      *
+     * 페이지 커서는 {@code storage_reconcile_state} 테이블에 영속화되어 인스턴스 재기동·scale-to-zero 이후에도
+     * 첫 페이지만 반복 스캔하지 않고 마지막 완료 페이지 다음부터 이어 스캔한다.
+     *
      * 구 배포본 바이너리가 DB 선행 기록 없이 쓰는 레거시 썸네일(_thumb.jpg)과 클라이언트 staging(/assets/)은
      * 스캔 범위에서 원천 제외(fail-closed)하므로 구/신 바이너리 혼재 롤링 배포에서도 오삭제하지 않는다.
      */
     public void reconcileOrphanStorageObjects() {
-        reconcileOrphanStorageObjects(RECONCILE_TIME_BUDGET_MS);
+        reconcileOrphanStorageObjects(RECONCILE_MAX_PAGES_PER_RUN, RECONCILE_TIME_BUDGET_MS, System::nanoTime);
+    }
+
+    public void reconcileOrphanStorageObjects(int maxPages, long timeBudgetMs) {
+        reconcileOrphanStorageObjects(maxPages, timeBudgetMs, System::nanoTime);
     }
 
     void reconcileOrphanStorageObjects(long timeBudgetMs) {
-        reconcileOrphanStorageObjects(timeBudgetMs, System::nanoTime);
+        reconcileOrphanStorageObjects(RECONCILE_MAX_PAGES_PER_RUN, timeBudgetMs, System::nanoTime);
     }
 
     void reconcileOrphanStorageObjects(long timeBudgetMs, java.util.function.LongSupplier nanoTimeSupplier) {
+        reconcileOrphanStorageObjects(RECONCILE_MAX_PAGES_PER_RUN, timeBudgetMs, nanoTimeSupplier);
+    }
+
+    void reconcileOrphanStorageObjects(int maxPages, long timeBudgetMs,
+                                       java.util.function.LongSupplier nanoTimeSupplier) {
+        int boundedMaxPages = Math.max(1, maxPages);
         long boundedBudgetMs = Math.max(1L, timeBudgetMs);
         long deadlineNanos = nanoTimeSupplier.getAsLong() + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(boundedBudgetMs);
-        String pageToken = reconcilePageToken.get();
+        String pageToken = loadReconcileCursor();
         int pagesScanned = 0;
 
-        while (pagesScanned < RECONCILE_MAX_PAGES_PER_RUN && nanoTimeSupplier.getAsLong() < deadlineNanos) {
+        while (pagesScanned < boundedMaxPages && nanoTimeSupplier.getAsLong() < deadlineNanos) {
             GcsService.ListedBlobPage page;
             try {
                 page = gcsService.listObjectsPage(RECONCILE_PREFIX, pageToken, RECONCILE_PAGE_SIZE);
@@ -294,15 +334,15 @@ public class StorageCleanupOutboxService {
                         List<GcsService.ListedBlob> fallback = gcsService.listObjects(RECONCILE_PREFIX);
                         page = new GcsService.ListedBlobPage(fallback != null ? fallback : List.of(), null);
                     } else {
-                        reconcilePageToken.set(null);
+                        saveReconcileCursor(null, true);
                         break;
                     }
                 }
             } catch (Exception e) {
                 if (pageToken != null) {
-                    log.warn("[CleanupReconcile] GCS 페이지 커서 조회 실패 - 다음 주기에서 처음부터 재스캔하도록 커서 초기화: {}",
+                    log.warn("[CleanupReconcile] GCS 페이지 커서 조회 실패 - 다음 주기에서 처음부터 재스캔하도록 DB 커서 초기화: {}",
                             e.getMessage());
-                    reconcilePageToken.set(null);
+                    saveReconcileCursor(null, false);
                 } else {
                     log.warn("[CleanupReconcile] GCS 페이지 목록 조회 실패 (다음 주기 재시도): {}", e.getMessage());
                 }
@@ -316,14 +356,14 @@ public class StorageCleanupOutboxService {
                 pageCompleted = reconcilePageBlobs(blobs, deadlineNanos, nanoTimeSupplier);
             }
             if (!pageCompleted) {
-                // 현재 페이지 처리 중 시간 예산에 도달하면 커서를 넘기지 않아 다음 주기가 잔여 후보를 이어 처리한다.
+                // 현재 페이지 처리 중 시간 예산에 도달하면 DB 커서를 넘기지 않아 다음 주기가 잔여 후보를 이어 처리한다.
                 break;
             }
 
             String nextToken = (page.nextPageToken() != null && !page.nextPageToken().isBlank())
                     ? page.nextPageToken()
                     : null;
-            reconcilePageToken.set(nextToken);
+            saveReconcileCursor(nextToken, nextToken == null);
             if (nextToken == null) {
                 break;
             }
@@ -331,8 +371,38 @@ public class StorageCleanupOutboxService {
         }
     }
 
+    public String currentReconcileCursor() {
+        return loadReconcileCursor();
+    }
+
     void resetReconcileCursor() {
-        reconcilePageToken.set(null);
+        if (reconcileStateRepository == null) {
+            return;
+        }
+        executeRequiresNew(() -> reconcileStateRepository.resetCursor(
+                ORPHAN_RECONCILER_NAME, RECONCILE_PREFIX, LocalDateTime.now()));
+    }
+
+    private String loadReconcileCursor() {
+        if (reconcileStateRepository == null) {
+            return null;
+        }
+        return executeRequiresNew(() -> reconcileStateRepository.findById(ORPHAN_RECONCILER_NAME)
+                .filter(state -> RECONCILE_PREFIX.equals(state.getPrefix()))
+                .map(StorageReconcileState::getPageToken)
+                .filter(token -> !token.isBlank())
+                .orElse(null));
+    }
+
+    private void saveReconcileCursor(String nextToken, boolean completed) {
+        if (reconcileStateRepository == null) {
+            return;
+        }
+        String normalized = (nextToken != null && !nextToken.isBlank()) ? nextToken : null;
+        LocalDateTime now = LocalDateTime.now();
+        LocalDateTime completedAt = completed ? now : null;
+        executeRequiresNew(() -> reconcileStateRepository.upsertCursor(
+                ORPHAN_RECONCILER_NAME, RECONCILE_PREFIX, normalized, now, completedAt));
     }
 
     private boolean reconcilePageBlobs(List<GcsService.ListedBlob> blobs, long deadlineNanos,
@@ -459,7 +529,17 @@ public class StorageCleanupOutboxService {
     }
 
     private void processItems(List<StorageCleanupOutbox> items) {
+        processItems(items, Long.MAX_VALUE, null);
+    }
+
+    private int processItems(List<StorageCleanupOutbox> items, long deadlineNanos,
+                             java.util.function.LongSupplier nanoTimeSupplier) {
+        int processed = 0;
         for (StorageCleanupOutbox item : items) {
+            if (nanoTimeSupplier != null && nanoTimeSupplier.getAsLong() >= deadlineNanos) {
+                log.info("[CleanupOutbox] 시간 예산 도달로 잔여 outbox 정리를 다음 주기로 이월 - processed: {}", processed);
+                break;
+            }
             Long id = item.getId();
             if (id == null) {
                 continue;
@@ -482,6 +562,7 @@ public class StorageCleanupOutboxService {
             if (!Boolean.TRUE.equals(claimed)) {
                 continue;
             }
+            processed++;
             try {
                 if (item.getGeneration() != null) {
                     gcsService.deleteFile(item.getObjectKey(), item.getGeneration());
@@ -509,6 +590,7 @@ public class StorageCleanupOutboxService {
                 });
             }
         }
+        return processed;
     }
 
     private <T> T executeRequiresNew(java.util.function.Supplier<T> work) {
