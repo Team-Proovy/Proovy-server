@@ -11,6 +11,11 @@ on:
         options:
           - staging
           - production
+      drain_confirmed:
+        description: "Operator confirmed old-writer admission freeze & drain (or initial skeleton with no old app writers) before Flyway/startup"
+        required: true
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -24,7 +29,6 @@ concurrency:
 
 jobs:
   deploy:
-    if: ${{ inputs.environment == 'staging' || github.ref == 'refs/heads/dev' }}
     runs-on: ubuntu-latest
     environment: ${{ inputs.environment }}
     env:
@@ -33,6 +37,25 @@ jobs:
       SERVICE_NAME: proovy-server-api
       BRAIN_SERVICE_NAME: proovy-brain-api
     steps:
+      # Fail before any build, auth, or deploy on non-dev refs (matches WIF refs/heads/dev policy).
+      - name: Enforce protected dev ref before auth or deploy
+        if: ${{ github.ref != 'refs/heads/dev' }}
+        run: |
+          echo "::error::Deployments are restricted to refs/heads/dev (got ${GITHUB_REF})."
+          exit 1
+
+      # Maintenance & drain precondition: a boolean input does NOT drain traffic by itself.
+      # Before Flyway (V10/V11) or candidate startup on an existing service, operators must freeze
+      # live/tag admissions, drain active requests/uploads/runs, and record digest/routing/schema baseline
+      # (or verify the service is still the initial skeleton with no old app writers).
+      # After mixed/candidate writes, traffic switching is NOT a valid DB rollback; keep admission closed
+      # and use a forward fix or planned schema/data restore.
+      - name: Verify operator drain confirmation before build/deploy
+        if: ${{ inputs.drain_confirmed != true }}
+        run: |
+          echo "::error::drain_confirmed must be true after freezing/draining old writers (or verifying initial skeleton)."
+          exit 1
+
       - name: Checkout
         uses: actions/checkout@v4
 
@@ -52,6 +75,7 @@ jobs:
       - name: Resolve environment configuration
         id: config
         run: |
+          set -euo pipefail
           PROJECT_ID="${{ vars.GCP_PROJECT_ID || secrets.GCP_PROJECT_ID }}"
           PROJECT_NUMBER="${{ vars.GCP_PROJECT_NUMBER || secrets.GCP_PROJECT_NUMBER }}"
           GCS_BUCKET="${{ vars.GCS_BUCKET || secrets.GCS_BUCKET }}"
@@ -113,6 +137,7 @@ jobs:
       - name: Resolve and verify Cloud Run service URLs
         id: urls
         run: |
+          set -euo pipefail
           ACTUAL_BRAIN_URL="$(gcloud run services describe "${{ env.BRAIN_SERVICE_NAME }}" \
             --region="${{ env.GCP_REGION }}" \
             --project="${{ steps.config.outputs.project_id }}" \
@@ -147,18 +172,40 @@ jobs:
 
       - name: Build and push Docker image
         run: |
+          set -euo pipefail
           SHA="${{ github.sha }}"
           IMAGE="${{ env.GCP_REGION }}-docker.pkg.dev/${{ steps.config.outputs.project_id }}/${{ env.AR_REPO }}/${{ env.SERVICE_NAME }}:${SHA}"
           echo "IMAGE=$IMAGE" >> "$GITHUB_ENV"
           docker build -t "$IMAGE" .
           docker push "$IMAGE"
+          PUSHED_DIGEST="$(docker inspect --format='{{index .RepoDigests 0}}' "$IMAGE" | awk -F@ '{print $2}')"
+          if [[ -z "$PUSHED_DIGEST" ]]; then
+            echo "::error::Failed to resolve pushed image digest for $IMAGE."
+            exit 1
+          fi
+          echo "PUSHED_DIGEST=$PUSHED_DIGEST" >> "$GITHUB_ENV"
 
       - name: Deploy to Cloud Run
         run: |
+          set -euo pipefail
           SECRETS="DB_HOST=db-host:latest,DB_PORT=db-port:latest,DB_NAME=db-name:latest,DB_USERNAME=db-username:latest,DB_PASSWORD=db-password:latest,REDIS_HOST=redis-host:latest,REDIS_PORT=redis-port:latest,REDIS_PASSWORD=redis-password:latest,JWT_SECRET=jwt-secret:latest,KAKAO_CLIENT_ID=kakao-client-id:latest,KAKAO_CLIENT_SECRET=kakao-client-secret:latest,KAKAO_REDIRECT_URI=kakao-redirect-uri:latest,OPENROUTER_API_KEY=openrouter-api-key:latest"
           if [[ "${{ inputs.environment }}" == "production" ]]; then
             SECRETS="${SECRETS},NAVER_CLIENT_ID=naver-client-id:latest,NAVER_CLIENT_SECRET=naver-client-secret:latest,NAVER_REDIRECT_URI=naver-redirect-uri:latest"
           fi
+
+          # Detect existing revision tags before any Cloud Run mutation.
+          PRE_TRAFFIC_JSON="$(gcloud run services describe "${{ env.SERVICE_NAME }}" \
+            --region="${{ env.GCP_REGION }}" \
+            --project="${{ steps.config.outputs.project_id }}" \
+            --format='json(status.traffic)')"
+          python3 -c '
+          import json, sys
+          traffic = json.loads(sys.argv[1]).get("status", {}).get("traffic", [])
+          tagged = [t for t in traffic if t.get("tag")]
+          if tagged:
+              print(f"Existing revision tags detected before mutation; clear tags first: {tagged}", file=sys.stderr)
+              sys.exit(1)
+          ' "${PRE_TRAFFIC_JSON}"
 
           REV_SUFFIX="${{ github.run_id }}-${{ github.run_attempt }}"
           REV_NAME="${{ env.SERVICE_NAME }}-${REV_SUFFIX}"
@@ -166,11 +213,12 @@ jobs:
           # IAM (public access) is managed by 04-cloud-run-and-hosting.sh;
           # proovyCloudRunDeployer omits run.services.setIamPolicy, so omit IAM flags here.
           # --no-cpu-throttling keeps background CPU allocated for the browser-independent RunCoordinator.
-          # Service-level --max=1 (plus revision-level --max-instances=1) and explicit
-          # --to-revisions="${REV_NAME}=100" enforce the Plan 09 single-coordinator invariant.
+          # Service-level --max=1 (plus revision-level --max-instances=1), --no-traffic, pre-promotion
+          # Ready+digest verification, and --to-revisions="${REV_NAME}=100" enforce Plan 09 single-coordinator.
           gcloud run deploy "${{ env.SERVICE_NAME }}" \
-            --image "${{ env.IMAGE }}" \
+            --image "${{ env.IMAGE }}@${{ env.PUSHED_DIGEST }}" \
             --revision-suffix "${REV_SUFFIX}" \
+            --no-traffic \
             --region "${{ env.GCP_REGION }}" \
             --platform managed \
             --service-account "${{ steps.config.outputs.server_sa_email }}" \
@@ -187,24 +235,46 @@ jobs:
             --set-secrets "${SECRETS}" \
             --project "${{ steps.config.outputs.project_id }}"
 
+          # Confirm candidate Ready == True and observed status.imageDigest (never spec.containers[0].image)
+          # matches pushed digest BEFORE 100% promotion. Fail closed on missing/contradicting status or manifest mismatch.
+          REV_JSON="$(gcloud run revisions describe "${REV_NAME}" \
+            --region "${{ env.GCP_REGION }}" \
+            --project "${{ steps.config.outputs.project_id }}" \
+            --format='json(status.conditions,status.imageDigest)')"
+          python3 -c '
+          import json, os, sys
+          rev, expected_digest, raw = sys.argv[1], sys.argv[2].strip(), json.loads(sys.argv[3])
+          status = raw.get("status", {})
+          conditions = status.get("conditions", [])
+          ready = [c for c in conditions if c.get("type") == "Ready"]
+          ready_status = ready[0].get("status") if ready else "MISSING"
+          observed_raw = (status.get("imageDigest") or "").strip()
+          observed_digest = observed_raw.split("@")[-1] if "@" in observed_raw else observed_raw
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary_path:
+              with open(summary_path, "a", encoding="utf-8") as fh:
+                  fh.write(
+                      f"- revision: `{rev}`\n"
+                      f"- ready: `{ready_status}`\n"
+                      f"- pushed_digest: `{expected_digest}`\n"
+                      f"- observed_status_image_digest: `{observed_raw or \"MISSING\"}`\n"
+                  )
+          if not ready or ready_status != "True":
+              print(f"Candidate revision {rev} is not Ready: {conditions}", file=sys.stderr)
+              sys.exit(1)
+          if not observed_digest.startswith("sha256:") or observed_digest != expected_digest:
+              print(
+                  f"Candidate revision {rev} observed status.imageDigest mismatch or manifest difference "
+                  f"(spec.image not accepted): expected={expected_digest}, observed_status_imageDigest={observed_raw or \"MISSING\"}",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+          ' "${REV_NAME}" "${{ env.PUSHED_DIGEST }}" "${REV_JSON}"
+
           gcloud run services update-traffic "${{ env.SERVICE_NAME }}" \
             --region "${{ env.GCP_REGION }}" \
             --project "${{ steps.config.outputs.project_id }}" \
             --to-revisions "${REV_NAME}=100"
-
-          CONDITIONS_JSON="$(gcloud run revisions describe "${REV_NAME}" \
-            --region "${{ env.GCP_REGION }}" \
-            --project "${{ steps.config.outputs.project_id }}" \
-            --format='json(status.conditions)')"
-          python3 -c '
-          import json, sys
-          rev = sys.argv[1]
-          conditions = json.loads(sys.argv[2]).get("status", {}).get("conditions", [])
-          ready = [c for c in conditions if c.get("type") == "Ready"]
-          if not ready or ready[0].get("status") != "True":
-              print(f"Deployed revision {rev} is not Ready: {conditions}", file=sys.stderr)
-              sys.exit(1)
-          ' "${REV_NAME}" "${CONDITIONS_JSON}"
 
           TRAFFIC_JSON="$(gcloud run services describe "${{ env.SERVICE_NAME }}" \
             --region "${{ env.GCP_REGION }}" \

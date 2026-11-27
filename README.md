@@ -211,3 +211,10 @@ provider·Cloud Run identity는 이 테스트가 인증하지 않는다(S14).
 ## API 문서
 
 - **Swagger UI**: https://api.proovy.ai.kr/swagger-ui/index.html#/
+
+## Cloud Run 배포·유지보수·롤백 경계
+
+- `.github/workflows/deploy.yml`은 `refs/heads/dev`에서만 실행할 수 있으며, `drain_confirmed=true`는 **운영자가 사전에 수행한 차단/배수 확인 게이트**입니다(불리언 입력 자체가 트래픽을 배수하지 않음).
+- 기존 앱 서비스에 Flyway(V10/V11)를 포함한 새 리비전을 올리기 전에는 라이브 경로 및 tag 경로의 신규 접수를 중지하고, 진행 중인 요청·업로드·비종료 run이 모두 끝날 때까지 대기한 뒤 현재 이미지 digest·트래픽·스키마 기준선을 기록해야 합니다(초기 skeleton 서비스는 기존 앱 writer가 없음을 명시 확인).
+- 배포 시 기존 revision tag 유무를 먼저 검사하고, `--no-traffic`으로 리비전을 생성해 `Ready=True`와 `imageDigest` 일치를 확인한 뒤에만 `--to-revisions <REV>=100`으로 전환합니다.
+- 후보 전용/혼합 쓰기(V10 `purpose`·outbox, V11 `turn_attachment` staging)가 발생한 뒤에는 **트래픽 전환만으로는 DB 롤백이 성립하지 않으므로**, 신규 접수를 닫은 상태에서 forward fix 또는 별도 계획된 스키마/데이터 복구를 사용하고 Brain·Front 버전 호환성을 함께 맞춥니다.
