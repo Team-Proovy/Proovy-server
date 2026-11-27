@@ -54,6 +54,8 @@ import org.springframework.context.SmartLifecycle;
 public class RunCoordinator implements SmartLifecycle {
 
     private static final int DEADLINE_BATCH = 50;
+    /** web server stop({@code DEFAULT_PHASE - 2048}) 뒤, cancel finalizer({@code DEFAULT_PHASE - 4096}) 앞. */
+    public static final int LIFECYCLE_PHASE = SmartLifecycle.DEFAULT_PHASE - 3072;
 
     private final RunCoordinatorProperties properties;
     private final RunClaimStore claims;
@@ -159,6 +161,11 @@ public class RunCoordinator implements SmartLifecycle {
     @Override
     public boolean isRunning() {
         return running.get();
+    }
+
+    @Override
+    public int getPhase() {
+        return LIFECYCLE_PHASE;
     }
 
     // ------------------------------------------------------------------

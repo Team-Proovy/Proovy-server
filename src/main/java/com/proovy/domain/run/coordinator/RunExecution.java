@@ -34,6 +34,7 @@ import org.springframework.dao.DataAccessResourceFailureException;
 import org.springframework.dao.RecoverableDataAccessException;
 import org.springframework.dao.TransientDataAccessException;
 import org.springframework.transaction.CannotCreateTransactionException;
+import reactor.core.publisher.Mono;
 import reactor.core.publisher.Sinks;
 
 /**
@@ -357,15 +358,27 @@ final class RunExecution implements Runnable {
             if (stopped()) {
                 return Result.STOPPED;
             }
-            if (!now().isBefore(deadline)) {
+            if (deadline != null && !now().isBefore(deadline)) {
                 return expire();
             }
             RunStatusResponse status;
             try {
-                status = deps.brain().status(RunStatusQuery.of(claim.runId().toString(), claim.attempt(),
-                        claim.fenceToken())).block();
+                RunStatusQuery query = RunStatusQuery.of(claim.runId().toString(), claim.attempt(),
+                        claim.fenceToken());
+                // 첫 status 조회는 cold Brain 기동 여유(first-status-timeout, 고정 deadline 이하)를 쓰고,
+                // 후속 재조회는 일반 request-timeout(고정 deadline 이하)을 쓴다.
+                Mono<RunStatusResponse> lookup = check == 1
+                        ? deps.brain().firstStatus(query, deadline)
+                        : deps.brain().status(query, deadline);
+                status = lookup.takeUntilOther(stopSink.asMono()).block();
             } catch (BrainCallException failure) {
                 deps.metrics().statusCheck("FAILED_" + failure.kind().name());
+                if (stopped()) {
+                    return Result.STOPPED;
+                }
+                if (deadline != null && !now().isBefore(deadline)) {
+                    return expire();
+                }
                 if (check >= maxChecks) {
                     return exhausted(deadline, "status_" + failure.kind().name());
                 }
@@ -373,6 +386,9 @@ final class RunExecution implements Runnable {
                     return Result.STOPPED;
                 }
                 continue;
+            }
+            if (stopped()) {
+                return Result.STOPPED;
             }
             if (status == null) {
                 throw new IllegalStateException("status returned no response");

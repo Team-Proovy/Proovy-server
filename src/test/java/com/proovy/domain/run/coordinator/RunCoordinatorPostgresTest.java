@@ -73,7 +73,10 @@ import org.springframework.transaction.support.TransactionTemplate;
         "proovy.subscription.auto-renew-fixed-delay-ms=3600000",
         "proovy.brain.auth.mode=shared-token",
         "proovy.brain.auth.shared-token=t183-shared-token",
-        "proovy.brain.stream-idle-timeout=3s",
+        "proovy.brain.request-timeout=700ms",
+        "proovy.brain.first-status-timeout=2500ms",
+        "proovy.brain.stream-first-frame-timeout=3s",
+        "proovy.brain.stream-idle-timeout=1500ms",
         "proovy.run.coordinator.enabled=true",
         "proovy.run.coordinator.instance-id=t183-coordinator",
         "proovy.run.coordinator.max-concurrent-runs=2",
@@ -348,6 +351,48 @@ class RunCoordinatorPostgresTest {
     }
 
     @Test
+    void coldBrainFirstFrameLongerThanIdleTimeoutSucceedsOnFirstDelivery() {
+        String requestId = UUID.randomUUID().toString();
+        // 첫 frame이 stream-idle-timeout(1500ms)보다 길지만 stream-first-frame-timeout(3s) 안이다
+        brain.delayFirstFrame(requestId, Duration.ofMillis(1900));
+        RunAdmission run = admit(newUser(), requestId, null, Step.COMPLETE);
+
+        awaitStatus(run.runId(), "COMPLETED");
+
+        assertThat(brain.deliveries(requestId)).singleElement().satisfies(d -> {
+            assertThat(d.attempt()).isEqualTo(1);
+            assertThat(d.requestId()).isEqualTo(requestId);
+        });
+        assertThat(brain.statusCalls(run.runId().toString())).isZero();
+    }
+
+    @Test
+    void stalledFirstFrameReconcilesWithFirstStatusStartupBudgetAndPreservesIdsAndDeadline() {
+        String requestId = UUID.randomUUID().toString();
+        // 첫 stream은 헤더 없이 stall → stream-first-frame-timeout(3s) 후 reconcile 진입
+        // 첫 status 조회는 일반 request-timeout(700ms)보다 길지만 first-status-timeout(2500ms) 안이다
+        brain.delayFirstStatus(requestId, Duration.ofMillis(1100));
+        RunAdmission run = admit(newUser(), requestId, StatusMode.ABSENT,
+                Step.STALL_BEFORE_FIRST_FRAME, Step.COMPLETE);
+        try {
+            awaitStatus(run.runId(), "COMPLETED");
+        } finally {
+            brain.release(requestId);
+        }
+
+        assertThat(brain.statusCalls(run.runId().toString())).isEqualTo(1);
+        List<Delivery> sent = brain.deliveries(requestId);
+        assertThat(sent).hasSize(2);
+        assertThat(sent).extracting(Delivery::runId).containsOnly(run.runId().toString());
+        assertThat(sent).extracting(Delivery::requestId).containsOnly(requestId);
+        assertThat(sent).extracting(Delivery::attempt).containsOnly(1);
+        assertThat(sent).extracting(Delivery::fenceToken).containsOnly(sent.get(0).fenceToken());
+        assertThat(sent).extracting(Delivery::fingerprint).containsOnly(sent.get(0).fingerprint());
+        assertThat(sent).extracting(Delivery::deadline).containsOnly(sent.get(0).deadline());
+        assertThat(runRow(run.runId()).get("attempt")).isEqualTo(1);
+    }
+
+    @Test
     void transactionAcquisitionFailureDuringStreamReconcilesInsteadOfAbandoningTheRun() {
         String requestId = UUID.randomUUID().toString();
         // 첫 Activity 저장에서 transaction을 열지 못한다(연결 획득 실패). 다음 시도부터는 실제 저장소
@@ -467,6 +512,35 @@ class RunCoordinatorPostgresTest {
         // 회수 주기 전에 테스트가 먼저 끝내도 결과는 terminal 하나다.
         Map<String, Object> row = runRow(run.runId());
         terminals.failByServer(run.runId(), 1, (String) row.get("fence_token"), RunFailureCode.INTERNAL_ERROR, true);
+        awaitStatus(run.runId(), "FAILED");
+        await(coordinator::isLeader);
+    }
+
+    @Test
+    void shutdownCancelsStalledColdBrainWaitQuicklyAndExpiresLeaseWithoutCancelingBrain() {
+        String requestId = UUID.randomUUID().toString();
+        RunAdmission run = admit(newUser(), requestId, StatusMode.ABSENT, Step.STALL_BEFORE_FIRST_FRAME);
+        await(() -> !brain.deliveries(requestId).isEmpty());
+
+        long started = System.nanoTime();
+        coordinator.stop();
+        Duration stopElapsed = Duration.ofNanos(System.nanoTime() - started);
+        try {
+            // stalled first-frame(3s)을 기다리지 않고 shutdown 신호로 즉시 정리된다
+            assertThat(stopElapsed).isLessThan(Duration.ofSeconds(2));
+            Map<String, Object> row = runRow(run.runId());
+            assertThat(row.get("status")).isEqualTo("RUNNING");
+            assertThat(row.get("completed_at")).isNull();
+            assertThat(jdbc.queryForObject("SELECT lease_expires_at <= now() FROM ai_runs WHERE run_id = ?",
+                    Boolean.class, run.runId())).isTrue();
+            assertThat(coordinator.slotsInUse()).isZero();
+            assertThat(coordinator.isExecuting(run.runId())).isFalse();
+        } finally {
+            brain.release(requestId);
+            Map<String, Object> row = runRow(run.runId());
+            terminals.failByServer(run.runId(), 1, (String) row.get("fence_token"), RunFailureCode.INTERNAL_ERROR, true);
+            coordinator.start();
+        }
         awaitStatus(run.runId(), "FAILED");
         await(coordinator::isLeader);
     }

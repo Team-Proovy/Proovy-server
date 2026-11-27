@@ -97,6 +97,8 @@ public class BrainRunClient {
     /**
      * 실행을 등록(또는 같은 fingerprint면 기존 실행에 합류·저장 terminal 재전달)하고 source event를 받는다.
      * 같은 run의 재전달은 {@link InternalRunRequest#forRetry}로 만든 요청으로만 한다.
+     * 첫 응답/frame 대기는 {@code stream-first-frame-timeout}, 첫 frame 이후 공백은 {@code stream-idle-timeout}을 적용하며
+     * 둘 다 요청의 고정 {@code request_deadline_at + stream-deadline-grace}를 넘지 않는다.
      */
     public Flux<SourceEvent> stream(InternalRunRequest request) {
         RunOperation operation = RunOperation.STREAM;
@@ -108,17 +110,25 @@ public class BrainRunClient {
                 return Flux.error(BrainCallException.of(operation, BrainFailureKind.DEADLINE_EXCEEDED));
             }
             AtomicBoolean terminal = new AtomicBoolean();
+            AtomicBoolean boundCapped = new AtomicBoolean();
             return bearer(operation)
-                    .flatMapMany(token -> webClient.post()
-                            .uri(RUNS + "/stream", request.runId())
-                            .headers(headers -> serviceHeaders(headers, token, MediaType.TEXT_EVENT_STREAM))
-                            .contentType(MediaType.APPLICATION_JSON)
-                            .bodyValue(body)
-                            .exchangeToFlux(response -> response.statusCode().value() == 200
-                                    ? sseBody(response)
-                                    : BrainRunClient.<ServerSentEvent<String>>failure(operation, response).flux())
-                            .timeout(Mono.defer(() -> idleOrDeadline(bound)), frame -> idleOrDeadline(bound))
-                            .onErrorMap(error -> mapError(operation, error, bound)))
+                    .flatMapMany(token -> {
+                        if (!clock.instant().isBefore(bound)) {
+                            return Flux.error(BrainCallException.of(operation, BrainFailureKind.DEADLINE_EXCEEDED));
+                        }
+                        return webClient.post()
+                                .uri(RUNS + "/stream", request.runId())
+                                .headers(headers -> serviceHeaders(headers, token, MediaType.TEXT_EVENT_STREAM))
+                                .contentType(MediaType.APPLICATION_JSON)
+                                .bodyValue(body)
+                                .exchangeToFlux(response -> response.statusCode().value() == 200
+                                        ? sseBody(response)
+                                        : BrainRunClient.<ServerSentEvent<String>>failure(operation, response).flux())
+                                .timeout(Mono.defer(() -> timeoutOrDeadline(properties.streamFirstFrameTimeout(),
+                                                bound, boundCapped)),
+                                        frame -> timeoutOrDeadline(properties.streamIdleTimeout(), bound, boundCapped))
+                                .onErrorMap(error -> mapError(operation, error, bound, boundCapped.get()));
+                    })
                     .concatMap(frame -> parseFrame(frame, request.runId()))
                     .takeUntil(SourceEvent::isTerminal)
                     .doOnNext(event -> {
@@ -133,20 +143,50 @@ public class BrainRunClient {
         });
     }
 
-    /** record 상태와 저장 terminal 조회. 관찰 전용이다. */
+    /** record 상태와 저장 terminal 조회. 관찰 전용이다(일반 {@code request-timeout} 적용). */
     public Mono<RunStatusResponse> status(RunStatusQuery query) {
+        return status(query, properties.requestTimeout(), null);
+    }
+
+    /** 고정 deadline 상한 안에서 일반 status 조회({@code request-timeout})를 수행한다. */
+    public Mono<RunStatusResponse> status(RunStatusQuery query, Instant deadline) {
+        return status(query, properties.requestTimeout(), deadline);
+    }
+
+    /** cold Brain 기동 여유({@code first-status-timeout})를 적용한 첫 status 조회. 관찰 전용이다. */
+    public Mono<RunStatusResponse> firstStatus(RunStatusQuery query) {
+        return status(query, properties.firstStatusTimeout(), null);
+    }
+
+    /** cold Brain 기동 여유({@code first-status-timeout})를 적용하되 고정 deadline을 넘지 않는 첫 status 조회. */
+    public Mono<RunStatusResponse> firstStatus(RunStatusQuery query, Instant deadline) {
+        return status(query, properties.firstStatusTimeout(), deadline);
+    }
+
+    private Mono<RunStatusResponse> status(RunStatusQuery query, Duration timeout, Instant deadline) {
         RunOperation operation = RunOperation.STATUS;
-        return bearer(operation)
-                .flatMap(token -> webClient.get()
-                        .uri(builder -> builder.path(RUNS)
-                                .queryParam("attempt", query.attempt())
-                                .queryParam("fence_token", "{fence}")
-                                .build(query.runId(), query.fenceToken()))
-                        .headers(headers -> serviceHeaders(headers, token, MediaType.APPLICATION_JSON))
-                        .exchangeToMono(response -> json(operation, response, RunStatusResponse.class))
-                        .timeout(properties.requestTimeout())
-                        .onErrorMap(error -> mapError(operation, error, null)))
-                .flatMap(response -> sameRun(operation, response.runId(), query.runId(), response));
+        return Mono.defer(() -> {
+            if (deadline != null && !clock.instant().isBefore(deadline)) {
+                return Mono.error(BrainCallException.of(operation, BrainFailureKind.DEADLINE_EXCEEDED));
+            }
+            AtomicBoolean boundCapped = new AtomicBoolean();
+            return bearer(operation)
+                    .flatMap(token -> {
+                        if (deadline != null && !clock.instant().isBefore(deadline)) {
+                            return Mono.error(BrainCallException.of(operation, BrainFailureKind.DEADLINE_EXCEEDED));
+                        }
+                        return webClient.get()
+                                .uri(builder -> builder.path(RUNS)
+                                        .queryParam("attempt", query.attempt())
+                                        .queryParam("fence_token", "{fence}")
+                                        .build(query.runId(), query.fenceToken()))
+                                .headers(headers -> serviceHeaders(headers, token, MediaType.APPLICATION_JSON))
+                                .exchangeToMono(response -> json(operation, response, RunStatusResponse.class))
+                                .timeout(Mono.defer(() -> timeoutOrDeadline(timeout, deadline, boundCapped)))
+                                .onErrorMap(error -> mapError(operation, error, deadline, boundCapped.get()));
+                    })
+                    .flatMap(response -> sameRun(operation, response.runId(), query.runId(), response));
+        });
     }
 
     /** 현재 fence의 명시적 취소. 정리는 Brain에서 계속되고 결과는 {@link #status}로 확인한다. */
@@ -198,10 +238,22 @@ public class BrainRunClient {
         return response.bodyToFlux(SSE);
     }
 
-    private Mono<Long> idleOrDeadline(Instant bound) {
+    private Mono<Long> timeoutOrDeadline(Duration timeout, Instant bound, AtomicBoolean boundCapped) {
+        if (bound == null) {
+            boundCapped.set(false);
+            return Mono.delay(timeout);
+        }
         Duration remaining = Duration.between(clock.instant(), bound);
-        Duration idle = properties.streamIdleTimeout();
-        return Mono.delay(remaining.isNegative() ? Duration.ZERO : remaining.compareTo(idle) < 0 ? remaining : idle);
+        if (remaining.isZero() || remaining.isNegative()) {
+            boundCapped.set(true);
+            return Mono.delay(Duration.ZERO);
+        }
+        if (remaining.compareTo(timeout) < 0) {
+            boundCapped.set(true);
+            return Mono.delay(remaining);
+        }
+        boundCapped.set(false);
+        return Mono.delay(timeout);
     }
 
     /** keep-alive comment는 idle 상한만 갱신하고 버린다. 그 밖의 frame은 event 이름과 data가 모두 있어야 한다. */
@@ -280,13 +332,17 @@ public class BrainRunClient {
         };
     }
 
-    Throwable mapError(RunOperation operation, Throwable error, Instant streamBound) {
+    Throwable mapError(RunOperation operation, Throwable error, Instant bound) {
+        return mapError(operation, error, bound, false);
+    }
+
+    private Throwable mapError(RunOperation operation, Throwable error, Instant bound, boolean boundCapped) {
         if (error instanceof BrainCallException) {
             return error;
         }
         Function<BrainFailureKind, Throwable> as = kind -> BrainCallException.of(operation, kind);
         if (error instanceof TimeoutException) {
-            return as.apply(streamBound != null && !clock.instant().isBefore(streamBound)
+            return as.apply(bound != null && (boundCapped || !clock.instant().isBefore(bound))
                     ? BrainFailureKind.DEADLINE_EXCEEDED : BrainFailureKind.TIMEOUT);
         }
         if (error instanceof DataBufferLimitException || error.getCause() instanceof DataBufferLimitException

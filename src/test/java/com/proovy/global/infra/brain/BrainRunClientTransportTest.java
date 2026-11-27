@@ -209,14 +209,14 @@ class BrainRunClientTransportTest {
             return TOKEN;
         };
         BrainClientProperties shortIdle = new BrainClientProperties(brain.baseUrl(), sharedAuth(),
-                Duration.ofSeconds(2), Duration.ofSeconds(3), Duration.ofMillis(300), Duration.ofMinutes(3),
-                DataSize.ofMegabytes(4));
+                Duration.ofSeconds(2), Duration.ofSeconds(3), Duration.ofSeconds(5), Duration.ofMillis(300),
+                Duration.ofMillis(300), Duration.ofMinutes(3), DataSize.ofMegabytes(4));
         assertThat(new BrainRunClient(shortIdle, slow, BEFORE_DEADLINE).stream(request).collectList().block(WAIT))
                 .hasSize(1);
 
         BrainClientProperties shortRequest = new BrainClientProperties(brain.baseUrl(), sharedAuth(),
-                Duration.ofSeconds(2), Duration.ofMillis(200), Duration.ofSeconds(30), Duration.ofMinutes(3),
-                DataSize.ofMegabytes(4));
+                Duration.ofSeconds(2), Duration.ofMillis(200), Duration.ofSeconds(5), Duration.ofSeconds(30),
+                Duration.ofSeconds(30), Duration.ofMinutes(3), DataSize.ofMegabytes(4));
         int before = brain.received().size();
         assertThatThrownBy(() -> new BrainRunClient(shortRequest, slow, BEFORE_DEADLINE).stream(request)
                 .blockLast(WAIT))
@@ -333,11 +333,201 @@ class BrainRunClientTransportTest {
         }
         brain.handle(exchange -> Thread.sleep(2_000));
         BrainRunClient slow = new BrainRunClient(new BrainClientProperties(brain.baseUrl(), sharedAuth(),
-                Duration.ofSeconds(5), Duration.ofMillis(300), Duration.ofSeconds(30), Duration.ofMinutes(3),
-                DataSize.ofMegabytes(4)), new SharedTokenCredentials(TOKEN), BEFORE_DEADLINE);
+                Duration.ofSeconds(5), Duration.ofMillis(300), Duration.ofSeconds(5), Duration.ofSeconds(30),
+                Duration.ofSeconds(30), Duration.ofMinutes(3), DataSize.ofMegabytes(4)),
+                new SharedTokenCredentials(TOKEN), BEFORE_DEADLINE);
         assertThatThrownBy(() -> slow.status(query).block(WAIT))
                 .isInstanceOfSatisfying(BrainCallException.class,
                         error -> assertThat(error.kind()).isEqualTo(BrainFailureKind.TIMEOUT));
+    }
+
+    @Test
+    @DisplayName("stream: 첫 frame 대기는 stream-first-frame-timeout, 첫 frame 이후 공백은 stream-idle-timeout으로 분리된다")
+    void firstFrameBudgetIsSeparateFromSubsequentIdleTimeout() throws Exception {
+        // 첫 frame이 regular idle(300ms)보다 느린 600ms 뒤에 와도 first-frame(2s) 안이면 성공한다
+        brain.handle(exchange -> {
+            Thread.sleep(600);
+            OutputStream out = openSse(exchange);
+            write(out, frame(activity("activity.started", "r0:started")));
+            write(out, frame(storedTerminal("status-terminal")));
+        });
+        BrainRunClient split = new BrainRunClient(new BrainClientProperties(brain.baseUrl(), sharedAuth(),
+                Duration.ofSeconds(2), Duration.ofSeconds(5), Duration.ofSeconds(5), Duration.ofSeconds(2),
+                Duration.ofMillis(300), Duration.ofMinutes(3), DataSize.ofMegabytes(4)),
+                new SharedTokenCredentials(TOKEN), BEFORE_DEADLINE);
+        List<SourceEvent> events = split.stream(request).collectList().block(WAIT);
+        assertThat(events).extracting(SourceEvent::type)
+                .containsExactly(SourceEventType.ACTIVITY_STARTED, SourceEventType.RUN_COMPLETED);
+
+        // 반대로 첫 frame(keep-alive 또는 event)을 받은 뒤 다음 frame 공백은 regular idle(300ms)에서 끊긴다
+        for (String firstFrame : List.of(": keep-alive\n\n", frame(activity("activity.started", "r0:started")))) {
+            brain.handle(exchange -> {
+                Thread.sleep(500);
+                OutputStream out = openSse(exchange);
+                write(out, firstFrame);
+                Thread.sleep(3_000);
+            });
+            long started = System.nanoTime();
+            assertThatThrownBy(() -> split.stream(request).blockLast(WAIT))
+                    .isInstanceOfSatisfying(BrainCallException.class, error -> {
+                        assertThat(error.kind()).isEqualTo(BrainFailureKind.TIMEOUT);
+                        assertThat(error.kind().isRecoverableByStatusQuery()).isTrue();
+                    });
+            // 첫 frame 500ms + idle 300ms 부근에서 끊겨야 한다(first-frame 2s를 다시 쓰지 않는다)
+            assertThat(Duration.ofNanos(System.nanoTime() - started)).isLessThan(Duration.ofMillis(1_600));
+        }
+    }
+
+    @Test
+    @DisplayName("stalled connection(TCP 수락 뒤 응답 없음): stream은 first-frame, firstStatus는 first-status, 일반 status는 request 상한에서 끊고 소켓을 닫는다")
+    void stalledConnectionRespectsSeparateBudgetsAndClosesSocket() throws Exception {
+        RunStatusQuery query = RunStatusQuery.of("run-441", 1, "fence-a1b2");
+
+        // 1) stream stalled before HTTP response headers → stream-first-frame-timeout (500ms) < idle (3s)
+        try (ServerSocket raw = new ServerSocket(0, 4, InetAddress.getLoopbackAddress())) {
+            CountDownLatch accepted = new CountDownLatch(1);
+            CountDownLatch peerClosed = new CountDownLatch(1);
+            Thread server = Thread.ofVirtual().start(() -> {
+                try (Socket socket = raw.accept()) {
+                    accepted.countDown();
+                    byte[] buf = new byte[4096];
+                    // 클라이언트가 취소해 소켓을 닫으면 read가 -1을 반환한다
+                    while (socket.getInputStream().read(buf) != -1) {
+                        // 응답 헤더를 전혀 보내지 않고 연결만 붙잡는다
+                    }
+                    peerClosed.countDown();
+                } catch (IOException e) {
+                    peerClosed.countDown();
+                }
+            });
+            BrainClientProperties props = new BrainClientProperties(
+                    URI.create("http://127.0.0.1:" + raw.getLocalPort()), sharedAuth(),
+                    Duration.ofSeconds(2), Duration.ofSeconds(3), Duration.ofSeconds(3),
+                    Duration.ofMillis(450), Duration.ofSeconds(3), Duration.ofMinutes(3), DataSize.ofMegabytes(4));
+            BrainRunClient stalledClient = new BrainRunClient(props, new SharedTokenCredentials(TOKEN), BEFORE_DEADLINE);
+
+            long started = System.nanoTime();
+            assertThatThrownBy(() -> stalledClient.stream(request).blockLast(WAIT))
+                    .isInstanceOfSatisfying(BrainCallException.class, error -> {
+                        assertThat(error.operation()).isEqualTo(RunOperation.STREAM);
+                        assertThat(error.kind()).isEqualTo(BrainFailureKind.TIMEOUT);
+                        assertThat(error.kind().isRecoverableByStatusQuery()).isTrue();
+                        assertThat(error.kind().isSafeToResend()).isFalse();
+                    });
+            assertThat(accepted.await(2, TimeUnit.SECONDS)).isTrue();
+            assertThat(Duration.ofNanos(System.nanoTime() - started))
+                    .isGreaterThanOrEqualTo(Duration.ofMillis(350))
+                    .isLessThan(Duration.ofSeconds(2));
+            assertThat(peerClosed.await(3, TimeUnit.SECONDS)).isTrue();
+            server.join(1_000);
+        }
+
+        // 2) firstStatus stalled vs normal status stalled on raw socket
+        try (ServerSocket raw = new ServerSocket(0, 4, InetAddress.getLoopbackAddress())) {
+            CountDownLatch firstClosed = new CountDownLatch(1);
+            CountDownLatch normalClosed = new CountDownLatch(1);
+            Thread server = Thread.ofVirtual().start(() -> {
+                for (CountDownLatch latch : List.of(firstClosed, normalClosed)) {
+                    try (Socket socket = raw.accept()) {
+                        byte[] buf = new byte[4096];
+                        while (socket.getInputStream().read(buf) != -1) {
+                            // stalled: no response
+                        }
+                        latch.countDown();
+                    } catch (IOException e) {
+                        latch.countDown();
+                    }
+                }
+            });
+            BrainClientProperties props = new BrainClientProperties(
+                    URI.create("http://127.0.0.1:" + raw.getLocalPort()), sharedAuth(),
+                    Duration.ofSeconds(2), Duration.ofMillis(250), Duration.ofMillis(700),
+                    Duration.ofSeconds(5), Duration.ofSeconds(5), Duration.ofMinutes(3), DataSize.ofMegabytes(4));
+            BrainRunClient stalledClient = new BrainRunClient(props, new SharedTokenCredentials(TOKEN), BEFORE_DEADLINE);
+
+            long firstStart = System.nanoTime();
+            assertThatThrownBy(() -> stalledClient.firstStatus(query).block(WAIT))
+                    .isInstanceOfSatisfying(BrainCallException.class, error -> {
+                        assertThat(error.operation()).isEqualTo(RunOperation.STATUS);
+                        assertThat(error.kind()).isEqualTo(BrainFailureKind.TIMEOUT);
+                    });
+            assertThat(Duration.ofNanos(System.nanoTime() - firstStart))
+                    .isGreaterThanOrEqualTo(Duration.ofMillis(550))
+                    .isLessThan(Duration.ofSeconds(2));
+            assertThat(firstClosed.await(3, TimeUnit.SECONDS)).isTrue();
+
+            long normalStart = System.nanoTime();
+            assertThatThrownBy(() -> stalledClient.status(query).block(WAIT))
+                    .isInstanceOfSatisfying(BrainCallException.class, error -> {
+                        assertThat(error.operation()).isEqualTo(RunOperation.STATUS);
+                        assertThat(error.kind()).isEqualTo(BrainFailureKind.TIMEOUT);
+                    });
+            assertThat(Duration.ofNanos(System.nanoTime() - normalStart))
+                    .isLessThan(Duration.ofMillis(600));
+            assertThat(normalClosed.await(3, TimeUnit.SECONDS)).isTrue();
+            server.join(1_000);
+        }
+    }
+
+    @Test
+    @DisplayName("firstStatus는 cold Brain 지연을 허용하고, 일반 status·cancel·cleanup은 request-timeout을 유지하며, 모두 고정 deadline을 넘지 않는다")
+    void firstStatusBudgetSeparatesFromNormalCallsAndPreservesImmutableDeadline() throws Exception {
+        RunStatusQuery query = RunStatusQuery.of("run-441", 1, "fence-a1b2");
+        String absent = InternalRunFixtures.load("operations/status-absent.json").get("response").toString();
+
+        brain.handle(exchange -> {
+            Thread.sleep(500);
+            respond(exchange, 200, absent);
+        });
+        BrainClientProperties props = new BrainClientProperties(brain.baseUrl(), sharedAuth(),
+                Duration.ofSeconds(2), Duration.ofMillis(250), Duration.ofSeconds(2),
+                Duration.ofSeconds(5), Duration.ofSeconds(3), Duration.ofMinutes(3), DataSize.ofMegabytes(4));
+        BrainRunClient split = new BrainRunClient(props, new SharedTokenCredentials(TOKEN), BEFORE_DEADLINE);
+
+        // firstStatus(2s)는 500ms 지연을 통과한다
+        assertThat(split.firstStatus(query).block(WAIT).state()).isEqualTo(RunRecordState.ABSENT);
+        // 일반 status·cancel·cleanup은 request-timeout(250ms)을 유지한다
+        assertThatThrownBy(() -> split.status(query).block(WAIT))
+                .isInstanceOfSatisfying(BrainCallException.class,
+                        error -> assertThat(error.kind()).isEqualTo(BrainFailureKind.TIMEOUT));
+        assertThatThrownBy(() -> split.cancel(RunCancelRequest.of("run-441", 1, "fence-a1b2",
+                RunCancelCause.USER_REQUESTED)).block(WAIT))
+                .isInstanceOfSatisfying(BrainCallException.class,
+                        error -> assertThat(error.kind()).isEqualTo(BrainFailureKind.TIMEOUT));
+        assertThatThrownBy(() -> split.cleanup(RuntimeCleanupRequest.of("run-441")).block(WAIT))
+                .isInstanceOfSatisfying(BrainCallException.class,
+                        error -> assertThat(error.kind()).isEqualTo(BrainFailureKind.TIMEOUT));
+
+        // 고정 deadline이 firstStatusTimeout(2s)보다 짧으면 deadline에서 DEADLINE_EXCEEDED로 끊긴다
+        brain.handle(exchange -> Thread.sleep(3_000));
+        Clock live = Clock.systemUTC();
+        BrainRunClient liveClient = new BrainRunClient(props, new SharedTokenCredentials(TOKEN), live);
+        long statusStart = System.nanoTime();
+        assertThatThrownBy(() -> liveClient.firstStatus(query, live.instant().plusMillis(300)).block(WAIT))
+                .isInstanceOfSatisfying(BrainCallException.class,
+                        error -> assertThat(error.kind()).isEqualTo(BrainFailureKind.DEADLINE_EXCEEDED));
+        assertThat(Duration.ofNanos(System.nanoTime() - statusStart)).isLessThan(Duration.ofMillis(1_200));
+
+        // deadline이 이미 지났으면 firstStatus도 HTTP 요청을 보내지 않고 DEADLINE_EXCEEDED
+        int before = brain.received().size();
+        assertThatThrownBy(() -> liveClient.firstStatus(query, live.instant().minusSeconds(1)).block(WAIT))
+                .isInstanceOfSatisfying(BrainCallException.class,
+                        error -> assertThat(error.kind()).isEqualTo(BrainFailureKind.DEADLINE_EXCEEDED));
+        assertThat(brain.received()).hasSize(before);
+
+        // stream 첫 frame 대기도 고정 deadline + grace보다 길면 deadline + grace에서 DEADLINE_EXCEEDED로 끊긴다
+        Instant deadline = request.executionOptions().requestDeadlineAt().toInstant();
+        Clock nearDeadline = Clock.offset(Clock.systemUTC(),
+                Duration.between(Instant.now(), deadline.minusMillis(150)));
+        BrainClientProperties longFirstFrame = new BrainClientProperties(brain.baseUrl(), sharedAuth(),
+                Duration.ofSeconds(2), Duration.ofSeconds(5), Duration.ofSeconds(5),
+                Duration.ofSeconds(10), Duration.ofSeconds(3), Duration.ofMillis(250), DataSize.ofMegabytes(4));
+        long streamStart = System.nanoTime();
+        assertThatThrownBy(() -> new BrainRunClient(longFirstFrame, new SharedTokenCredentials(TOKEN), nearDeadline)
+                .stream(request).blockLast(WAIT))
+                .isInstanceOfSatisfying(BrainCallException.class,
+                        error -> assertThat(error.kind()).isEqualTo(BrainFailureKind.DEADLINE_EXCEEDED));
+        assertThat(Duration.ofNanos(System.nanoTime() - streamStart)).isLessThan(Duration.ofSeconds(2));
     }
 
     @Test
@@ -418,8 +608,8 @@ class BrainRunClientTransportTest {
     }
 
     private static BrainClientProperties properties(URI baseUrl, Duration idle, Duration grace) {
-        return new BrainClientProperties(baseUrl, sharedAuth(), Duration.ofSeconds(2), Duration.ofSeconds(5), idle,
-                grace, DataSize.ofMegabytes(4));
+        return new BrainClientProperties(baseUrl, sharedAuth(), Duration.ofSeconds(2), Duration.ofSeconds(5),
+                Duration.ofSeconds(5), idle, idle, grace, DataSize.ofMegabytes(4));
     }
 
     private static BrainClientProperties.Auth sharedAuth() {

@@ -32,6 +32,7 @@ import org.springframework.context.SmartLifecycle;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.support.TransactionTemplate;
+import reactor.core.publisher.Sinks;
 
 /**
  * CANCELING run의 CANCELED 확정(task 1.84, docs/plan/05·11). 취소 API commit 직후 한 번, 그 뒤 {@code sweep-interval}마다
@@ -67,7 +68,7 @@ public class RunCancelFinalizer implements SmartLifecycle {
 
     private static final int THREADS = 2;
     /** web server start/stop(Boot {@code DEFAULT_PHASE - 2048})·graceful shutdown(−1024)보다 앞. */
-    private static final int PHASE = SmartLifecycle.DEFAULT_PHASE - 4096;
+    public static final int LIFECYCLE_PHASE = SmartLifecycle.DEFAULT_PHASE - 4096;
 
     enum BrainView {
         TERMINAL,
@@ -101,6 +102,7 @@ public class RunCancelFinalizer implements SmartLifecycle {
     private final AtomicBoolean sweepFailing = new AtomicBoolean();
 
     private volatile ScheduledThreadPoolExecutor executor;
+    private volatile Sinks.Empty<Void> stopSink = Sinks.empty();
 
     public RunCancelFinalizer(RunCancelStore store, RunCancelProperties properties, JdbcTemplate jdbc,
                               TransactionTemplate tx, ObjectProvider<BrainRunClient> brain,
@@ -134,6 +136,7 @@ public class RunCancelFinalizer implements SmartLifecycle {
             return thread;
         });
         pool.setRemoveOnCancelPolicy(true);
+        stopSink = Sinks.empty();
         if (properties.enabled()) {
             long period = properties.sweepInterval().toMillis();
             pool.scheduleWithFixedDelay(this::sweep, period, period, TimeUnit.MILLISECONDS);
@@ -143,7 +146,7 @@ public class RunCancelFinalizer implements SmartLifecycle {
                 properties.sweepInterval(), properties.cleanupTimeout());
     }
 
-    /** 확인 중인 Brain 호출은 request-timeout 안에 끝난다. 남은 CANCELING run은 다음 인스턴스의 sweep이 이어받는다. */
+    /** 확인 중인 Brain 호출은 shutdown 신호로 즉시 취소하고 남은 CANCELING run은 다음 인스턴스의 sweep이 이어받는다. */
     @Override
     public synchronized void stop() {
         ScheduledThreadPoolExecutor pool = executor;
@@ -151,12 +154,13 @@ public class RunCancelFinalizer implements SmartLifecycle {
             return;
         }
         executor = null;
+        stopSink.tryEmitEmpty();
         pool.shutdownNow();
         // shutdownNow가 버린 queue 작업은 finally를 돌지 않는다 — 다시 start하면 그 run이 영구히 거부되지 않게 비운다
         inFlight.clear();
         backoff.clear();
         try {
-            if (!pool.awaitTermination(5, TimeUnit.SECONDS)) {
+            if (!pool.awaitTermination(properties.shutdownTimeout().toMillis(), TimeUnit.MILLISECONDS)) {
                 log.warn("run cancel finalizer did not stop in time: inFlight={}", inFlight.size());
             }
         } catch (InterruptedException e) {
@@ -171,7 +175,7 @@ public class RunCancelFinalizer implements SmartLifecycle {
 
     @Override
     public int getPhase() {
-        return PHASE;
+        return LIFECYCLE_PHASE;
     }
 
     // ------------------------------------------------------------------
@@ -286,9 +290,11 @@ public class RunCancelFinalizer implements SmartLifecycle {
             return BrainView.UNKNOWN;
         }
         try {
-            // client request-timeout 안에서, timeout까지 남은 시간보다 오래 기다리지 않는다
+            // client request-timeout 안에서, timeout까지 남은 시간보다 오래 기다리지 않고 종료 신호 시 즉시 취소한다
             RunCancelAck ack = client.cancel(RunCancelRequest.of(run.runId().toString(), run.attempt(),
-                    run.fenceToken(), run.cause())).block(wait);
+                    run.fenceToken(), run.cause()))
+                    .takeUntilOther(stopSink.asMono())
+                    .block(wait);
             if (ack == null) {
                 return BrainView.UNKNOWN;
             }

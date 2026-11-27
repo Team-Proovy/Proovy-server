@@ -10,6 +10,9 @@ spring:
     username: ${DB_USERNAME:proovy}
     password: ${DB_PASSWORD:proovy123}
     driver-class-name: org.postgresql.Driver
+    hikari:
+      minimum-idle: ${DB_HIKARI_MINIMUM_IDLE:1}
+      maximum-pool-size: ${DB_HIKARI_MAXIMUM_POOL_SIZE:5}
 
   jpa:
     open-in-view: false
@@ -36,7 +39,12 @@ spring:
         pool:
           max-active: 8
           max-idle: 8
-          min-idle: 2
+          min-idle: ${REDIS_POOL_MIN_IDLE:0}
+
+  # Cloud Run 10초 SIGTERM 유예 안에 단계별 합계가 끝나도록 정렬한다:
+  # Tomcat graceful(2.5s) + RunCoordinator(3.5s) + RunCancelFinalizer(1.5s) + @Async(1.5s) = 9.0s (+ pool close 1.0s)
+  lifecycle:
+    timeout-per-shutdown-phase: 2500ms
 
   mvc:
     async:
@@ -44,6 +52,10 @@ spring:
       request-timeout: -1
 
   task:
+    execution:
+      shutdown:
+        await-termination: true
+        await-termination-period: 1500ms
     scheduling:
       time-zone: Asia/Seoul
       pool:
@@ -58,6 +70,7 @@ springdoc:
 
 server:
   port: 8080
+  shutdown: graceful
   forward-headers-strategy: framework
 
 # ===============================
