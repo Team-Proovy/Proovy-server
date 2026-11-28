@@ -1291,6 +1291,96 @@ class MaintenanceJobPostgresTest {
         }
     }
 
+    @Test
+    void thumbnailClaimIntentAndLinkEnforceRemainingDbLockTimeoutWithout250msFloor() throws Exception {
+        byte[] pdfBytes = createSimplePdf(1);
+        String key = "users/1001/notes/2001/confirmed/uuid-locktimeout_doc.pdf";
+        Asset pdf = assetRepository.saveAndFlush(Asset.builder()
+                .userId(ALICE).noteId(ALICE_NOTE).fileName("locktimeout.pdf").fileSize((long) pdfBytes.length)
+                .mimeType("application/pdf").objectKey(key)
+                .source(Asset.AssetSource.upload).status(AssetStatus.ACTIVE).build());
+
+        java.util.concurrent.ExecutorService executor = java.util.concurrent.Executors.newSingleThreadExecutor();
+        try {
+            thumbnailService.enqueuePdfThumbnailJobInCurrentTx(pdf.getId());
+            AssetThumbnailJob seeded = thumbnailJobRepository.findByAssetId(pdf.getId()).orElseThrow();
+
+            // 1) claimThumbnailJobById: 행 잠금이 1,200ms 점유 중일 때 100ms 예산은 250ms 하한 없이 즉시 lock_timeout 실패
+            java.util.concurrent.CountDownLatch claimLockHeld = new java.util.concurrent.CountDownLatch(1);
+            var claimBlocker = executor.submit(() -> holdJobRowLock(seeded.getId(), claimLockHeld, 1_200L));
+            assertThat(claimLockHeld.await(5, TimeUnit.SECONDS)).isTrue();
+
+            long t1 = System.nanoTime();
+            assertThatThrownBy(() -> thumbnailService.claimThumbnailJobById(seeded.getId(), 100L))
+                    .isInstanceOf(RuntimeException.class);
+            long elapsed1 = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - t1);
+            assertThat(elapsed1).isLessThan(900L);
+            claimBlocker.get(5, TimeUnit.SECONDS);
+
+            // 정상 선점 후 intent·link 잠금 타임아웃 검증
+            ThumbnailService.ClaimedThumbnailJob claimed = thumbnailService.claimThumbnailJobById(seeded.getId(), 5_000L);
+            assertThat(claimed).isNotNull();
+
+            // 2) claimAsyncThumbnailSafetyHandle: 행 잠금 점유 중 100ms 예산으로 즉시 lock_timeout 실패
+            java.util.concurrent.CountDownLatch intentLockHeld = new java.util.concurrent.CountDownLatch(1);
+            var intentBlocker = executor.submit(() -> holdJobRowLock(seeded.getId(), intentLockHeld, 1_200L));
+            assertThat(intentLockHeld.await(5, TimeUnit.SECONDS)).isTrue();
+
+            String attemptKey = ThumbnailService.generateTrackedThumbnailS3Key(key, "lt111111");
+            long t2 = System.nanoTime();
+            assertThatThrownBy(() -> thumbnailService.claimAsyncThumbnailSafetyHandle(
+                    pdf.getId(), attemptKey, claimed, 100L))
+                    .isInstanceOf(RuntimeException.class);
+            long elapsed2 = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - t2);
+            assertThat(elapsed2).isLessThan(900L);
+            intentBlocker.get(5, TimeUnit.SECONDS);
+
+            // 정상 intent 획득 후 link 잠금 타임아웃 검증
+            var handle = thumbnailService.claimAsyncThumbnailSafetyHandle(pdf.getId(), attemptKey, claimed, 5_000L);
+            assertThat(handle).isNotNull();
+
+            // 3) updateAssetThumbnail: 행 잠금 점유 중 100ms 예산으로 즉시 lock_timeout 실패
+            java.util.concurrent.CountDownLatch linkLockHeld = new java.util.concurrent.CountDownLatch(1);
+            var linkBlocker = executor.submit(() -> holdJobRowLock(seeded.getId(), linkLockHeld, 1_200L));
+            assertThat(linkLockHeld.await(5, TimeUnit.SECONDS)).isTrue();
+
+            long t3 = System.nanoTime();
+            assertThatThrownBy(() -> thumbnailService.updateAssetThumbnail(
+                    pdf.getId(), attemptKey, handle.primaryOutboxId(), handle.followUpOutboxId(), claimed, 100L))
+                    .isInstanceOf(RuntimeException.class);
+            long elapsed3 = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - t3);
+            assertThat(elapsed3).isLessThan(900L);
+            linkBlocker.get(5, TimeUnit.SECONDS);
+
+            // 4) RunDispatchReservationRetentionService: 테이블 존재 조회 자체도 deadline 예산 내에서 검사됨
+            AtomicLong expiredClock = new AtomicLong(1_000_000L);
+            var expiredRes = reservationRetentionService.pruneExpiredReservations(
+                    Duration.ofHours(24), Duration.ofHours(24), 10, 1, 10L,
+                    () -> expiredClock.addAndGet(TimeUnit.MILLISECONDS.toNanos(50L)));
+            assertThat(expiredRes.deferred()).isTrue();
+            assertThat(expiredRes.deleted()).isZero();
+        } finally {
+            executor.shutdownNow();
+            jdbcTemplate.update("DELETE FROM storage_cleanup_outbox WHERE object_key LIKE ?",
+                    "users/1001/notes/2001/%uuid-locktimeout%");
+            assetRepository.findById(pdf.getId()).ifPresent(a -> assetRepository.deleteById(a.getId()));
+        }
+    }
+
+    private void holdJobRowLock(Long jobId, java.util.concurrent.CountDownLatch lockHeld, long holdMs) {
+        var tx = new org.springframework.transaction.support.TransactionTemplate(transactionManager);
+        tx.setPropagationBehavior(org.springframework.transaction.TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+        tx.executeWithoutResult(status -> {
+            thumbnailJobRepository.findByIdForUpdate(jobId).orElseThrow();
+            lockHeld.countDown();
+            try {
+                Thread.sleep(holdMs);
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+            }
+        });
+    }
+
     private void insertReservationRow(UUID reservationId, String operation, String bindingKey, UUID runId,
                                       String state, Timestamp commitExpiresAt, Timestamp updatedAt) {
         jdbcTemplate.update("""

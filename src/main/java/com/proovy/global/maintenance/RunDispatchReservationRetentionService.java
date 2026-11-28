@@ -104,17 +104,25 @@ public class RunDispatchReservationRetentionService {
             int maxBatches,
             long timeBudgetMs,
             LongSupplier nanoTimeSupplier) {
-        boolean present = Boolean.TRUE.equals(jdbcTemplate.queryForObject(TABLE_CHECK_SQL, Boolean.class));
-        if (!present) {
-            log.info("[ReservationRetention] run_dispatch_reservations 테이블 미존재(pre-V12)로 보존 정리를 건너뜀");
-            return new RetentionPruneResult(0, false, false);
-        }
-
         int boundedBatchSize = Math.max(1, batchSize);
         int boundedMaxBatches = Math.max(1, maxBatches);
         long boundedBudgetMs = Math.max(1L, timeBudgetMs);
         LongSupplier monoClock = nanoTimeSupplier != null ? nanoTimeSupplier : System::nanoTime;
         long deadlineNanos = monoClock.getAsLong() + TimeUnit.MILLISECONDS.toNanos(boundedBudgetMs);
+
+        long checkRemainingNanos = deadlineNanos - monoClock.getAsLong();
+        if (checkRemainingNanos <= 0L) {
+            return new RetentionPruneResult(0, false, true);
+        }
+        boolean present = isReservationTablePresentRequiresNew(
+                Math.max(1L, TimeUnit.NANOSECONDS.toMillis(checkRemainingNanos)));
+        if (!present) {
+            log.info("[ReservationRetention] run_dispatch_reservations 테이블 미존재(pre-V12)로 보존 정리를 건너뜀");
+            return new RetentionPruneResult(0, false, false);
+        }
+        if (monoClock.getAsLong() >= deadlineNanos) {
+            return new RetentionPruneResult(0, true, true);
+        }
 
         Instant now = clock.instant();
         Duration safeClosedRetention = closedRetention != null && !closedRetention.isNegative()
@@ -159,9 +167,24 @@ public class RunDispatchReservationRetentionService {
         return new RetentionPruneResult(totalDeleted, true, deferred);
     }
 
+    private boolean isReservationTablePresentRequiresNew(long remainingBudgetMs) {
+        long timeoutMs = Math.max(1L, Math.min(Math.max(1L, remainingBudgetMs), 30_000L));
+        TransactionTemplate tx = new TransactionTemplate(transactionManager);
+        tx.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+        tx.setReadOnly(true);
+        Boolean present = tx.execute(status -> {
+            jdbcTemplate.queryForObject(
+                    "SELECT set_config('lock_timeout', ?, true)", String.class, timeoutMs + "ms");
+            jdbcTemplate.queryForObject(
+                    "SELECT set_config('statement_timeout', ?, true)", String.class, timeoutMs + "ms");
+            return jdbcTemplate.queryForObject(TABLE_CHECK_SQL, Boolean.class);
+        });
+        return Boolean.TRUE.equals(present);
+    }
+
     private int deleteOneBatchRequiresNew(Timestamp closedCutoff, Timestamp committedCutoff,
                                           int batchSize, long remainingBudgetMs) {
-        long timeoutMs = Math.max(250L, Math.min(remainingBudgetMs, 30_000L));
+        long timeoutMs = Math.max(1L, Math.min(Math.max(1L, remainingBudgetMs), 30_000L));
         TransactionTemplate tx = new TransactionTemplate(transactionManager);
         tx.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
         Integer count = tx.execute(status -> {

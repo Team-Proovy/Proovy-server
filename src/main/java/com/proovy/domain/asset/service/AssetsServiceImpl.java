@@ -711,10 +711,10 @@ public class AssetsServiceImpl implements AssetsService {
     }
 
     private void applyLocalStatementTimeouts(long remainingBudgetMs) {
-        if (entityManager == null) {
+        if (entityManager == null || remainingBudgetMs <= 0L) {
             return;
         }
-        long timeoutMs = Math.max(250L, Math.min(remainingBudgetMs, 30_000L));
+        long timeoutMs = Math.max(1L, Math.min(remainingBudgetMs, 30_000L));
         entityManager.createNativeQuery("SELECT set_config('lock_timeout', :val, true)")
                 .setParameter("val", timeoutMs + "ms")
                 .getSingleResult();
@@ -1045,13 +1045,14 @@ public class AssetsServiceImpl implements AssetsService {
         int processed = 0;
         boolean deferred = hasMore;
         for (Asset candidate : expired) {
-            if (clock.getAsLong() >= deadlineNanos) {
+            long remainingMs = remainingBudgetMs(deadlineNanos, clock);
+            if (remainingMs <= 0L) {
                 deferred = true;
                 break;
             }
             try {
                 if (Boolean.TRUE.equals(executeRequiresNew(
-                        () -> expireSinglePendingAsset(candidate.getNoteId(), candidate.getId())))) {
+                        () -> expireSinglePendingAsset(candidate.getNoteId(), candidate.getId()), remainingMs))) {
                     processed++;
                 }
             } catch (Exception e) {
@@ -1096,7 +1097,8 @@ public class AssetsServiceImpl implements AssetsService {
         int processed = 0;
         boolean deferred = hasMore;
         for (Asset asset : pendingPromotions) {
-            if (clock.getAsLong() >= deadlineNanos) {
+            long remainingMs = remainingBudgetMs(deadlineNanos, clock);
+            if (remainingMs <= 0L) {
                 deferred = true;
                 break;
             }
@@ -1106,7 +1108,8 @@ public class AssetsServiceImpl implements AssetsService {
             }
             if (asset.getStatus() == AssetStatus.ACTIVE && pendingKey.equals(asset.getObjectKey())) {
                 try {
-                    if (Boolean.TRUE.equals(executeRequiresNew(() -> clearPendingConfirmedKey(asset.getId(), pendingKey)))) {
+                    if (Boolean.TRUE.equals(executeRequiresNew(
+                            () -> clearPendingConfirmedKey(asset.getId(), pendingKey), remainingMs))) {
                         processed++;
                     }
                 } catch (Exception e) {
@@ -1127,11 +1130,11 @@ public class AssetsServiceImpl implements AssetsService {
             String reconcileToken = "reconcile-" + UUID.randomUUID();
             LocalDateTime reconcileUntil = now.plusMinutes(PROMOTION_CLAIM_MINUTES);
             Boolean claimed = executeRequiresNew(() -> assetRepository.claimExpiredPromotionForCleanup(
-                    asset.getId(), pendingKey, reconcileToken, now, reconcileUntil) > 0);
+                    asset.getId(), pendingKey, reconcileToken, now, reconcileUntil) > 0, remainingMs);
             if (!Boolean.TRUE.equals(claimed)) {
                 continue;
             }
-            try {
+            try (var gcsScope = com.proovy.global.infra.gcs.GcsDeadlineContext.scope(deadlineNanos, clock)) {
                 s3Service.deleteFile(pendingKey);
                 String pendingThumb = asset.getPendingThumbnailObjectKey();
                 if (pendingThumb != null && !pendingThumb.equals(pendingKey)
@@ -1139,7 +1142,7 @@ public class AssetsServiceImpl implements AssetsService {
                     s3Service.deleteFile(pendingThumb);
                 }
                 executeRequiresNew(() -> assetRepository.clearPendingPromotionIfTokenMatches(
-                        asset.getId(), reconcileToken) > 0);
+                        asset.getId(), reconcileToken) > 0, remainingBudgetMs(deadlineNanos, clock));
                 processed++;
             } catch (Exception e) {
                 log.warn("[Asset] 고아 confirmed 객체 정리 실패 - assetId: {}, key: {}, error: {}",
@@ -1170,15 +1173,17 @@ public class AssetsServiceImpl implements AssetsService {
             }
             String key = failed.getStagingObjectKey() != null ? failed.getStagingObjectKey() : failed.getObjectKey();
             Long generation = failed.getStagingGeneration();
-            try {
+            try (var gcsScope = com.proovy.global.infra.gcs.GcsDeadlineContext.scope(deadlineNanos, clock)) {
                 if (generation != null) {
                     s3Service.deleteFile(key, generation);
-                    executeRequiresNew(() -> clearStagingGeneration(failed.getId(), generation));
+                    executeRequiresNew(() -> clearStagingGeneration(failed.getId(), generation),
+                            remainingBudgetMs(deadlineNanos, clock));
                     processed++;
                 }
-                if (isUploadWriteWindowExpired(failed)) {
+                if (isUploadWriteWindowExpired(failed) && clock.getAsLong() < deadlineNanos) {
                     s3Service.deleteFile(key);
-                    executeRequiresNew(() -> deleteFailedAssetById(failed.getId()));
+                    executeRequiresNew(() -> deleteFailedAssetById(failed.getId()),
+                            remainingBudgetMs(deadlineNanos, clock));
                     processed++;
                     log.info("[Asset] FAILED 업로드 GCS/DB 지연 정리 완료 - assetId: {}", failed.getId());
                 }
@@ -1217,15 +1222,17 @@ public class AssetsServiceImpl implements AssetsService {
             if (key == null) {
                 continue;
             }
-            try {
+            try (var gcsScope = com.proovy.global.infra.gcs.GcsDeadlineContext.scope(deadlineNanos, clock)) {
                 if (generation != null) {
                     s3Service.deleteFile(key, generation);
-                    executeRequiresNew(() -> clearStagingGeneration(asset.getId(), generation));
+                    executeRequiresNew(() -> clearStagingGeneration(asset.getId(), generation),
+                            remainingBudgetMs(deadlineNanos, clock));
                     processed++;
                 }
-                if (isUploadWriteWindowExpired(asset)) {
+                if (isUploadWriteWindowExpired(asset) && clock.getAsLong() < deadlineNanos) {
                     s3Service.deleteFile(key);
-                    executeRequiresNew(() -> clearStagingTracking(asset.getId(), key));
+                    executeRequiresNew(() -> clearStagingTracking(asset.getId(), key),
+                            remainingBudgetMs(deadlineNanos, clock));
                     processed++;
                     log.info("[Asset] ACTIVE 만료 staging GCS 정리 완료 - assetId: {}", asset.getId());
                 }
@@ -1235,6 +1242,14 @@ public class AssetsServiceImpl implements AssetsService {
             }
         }
         return new BoundedMaintenanceResult(processed, deferred);
+    }
+
+    private static long remainingBudgetMs(long deadlineNanos, java.util.function.LongSupplier clock) {
+        long rem = deadlineNanos - clock.getAsLong();
+        if (rem <= 0L) {
+            return 0L;
+        }
+        return Math.max(1L, java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(rem));
     }
 
     private static boolean isUploadWriteWindowExpired(Asset asset) {
@@ -1251,10 +1266,17 @@ public class AssetsServiceImpl implements AssetsService {
     }
 
     private <T> T executeRequiresNew(Supplier<T> work) {
+        return executeRequiresNew(work, 0L);
+    }
+
+    private <T> T executeRequiresNew(Supplier<T> work, long remainingBudgetMs) {
         if (transactionManager != null) {
             TransactionTemplate requiresNew = new TransactionTemplate(transactionManager);
             requiresNew.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
-            return requiresNew.execute(status -> work.get());
+            return requiresNew.execute(status -> {
+                applyLocalStatementTimeouts(remainingBudgetMs);
+                return work.get();
+            });
         }
         return work.get();
     }
