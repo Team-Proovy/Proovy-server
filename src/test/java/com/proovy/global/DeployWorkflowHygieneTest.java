@@ -136,6 +136,77 @@ class DeployWorkflowHygieneTest {
     }
 
     @Test
+    @DisplayName("deploy.yml R2 회귀: 후보 --min 생략·승격 후 바닥 변경·승인 환경 floor-recovery·Scheduler/Job drain·v1 스키마·비호환 자동복구 금지")
+    void deployWorkflowEnforcesR2FloorOrderSchedulerDrainV1JobAndRecoveryBoundaries() throws IOException {
+        Path deployYml = Path.of(".github/workflows/deploy.yml");
+        String content = Files.readString(deployYml);
+
+        // 1. Safe step ordering: config -> 2.39 prereq -> preflight -> bootJar -> candidate --no-traffic -> Job update -> traffic promote.
+        int idxConfig = content.indexOf("name: Resolve environment configuration");
+        int idx239 = content.indexOf("name: Verify Task 2.39 maintenance-job profile and scheduler-disable prerequisites");
+        int idxPreflight = content.indexOf("name: Preflight zero-scale queue, Maintenance Job, and baseline state");
+        int idxBootJar = content.indexOf("name: Build (bootJar, skip tests)");
+        int idxCandidate = content.indexOf("name: Deploy candidate Server revision (no traffic)");
+        int idxJobUpdate = content.indexOf("name: Update maintenance Cloud Run Job");
+        int idxPromote = content.indexOf("name: Promote Server revision to 100% traffic and verify routing");
+        assertThat(idxConfig).isPositive();
+        assertThat(idxConfig).isLessThan(idx239);
+        assertThat(idx239).isLessThan(idxPreflight);
+        assertThat(idxPreflight).isLessThan(idxBootJar);
+        assertThat(idxBootJar).isLessThan(idxCandidate);
+        assertThat(idxCandidate).isLessThan(idxJobUpdate);
+        assertThat(idxJobUpdate).isLessThan(idxPromote);
+
+        // 2. Candidate --no-traffic deploy must NOT mutate service-level --min; service-level --min runs ONLY AFTER --to-revisions.
+        String candidateSection = content.substring(idxCandidate, idxJobUpdate);
+        assertThat(candidateSection)
+                .contains("--no-traffic")
+                .contains("--min-instances \"${{ steps.config.outputs.min_instances }}\"")
+                .doesNotContain("--min \"${{ steps.config.outputs.min_instances }}\"");
+
+        String promoteSection = content.substring(idxPromote);
+        assertThat(promoteSection.indexOf("--to-revisions"))
+                .isPositive()
+                .isLessThan(promoteSection.indexOf("--min \"${{ steps.config.outputs.min_instances }}\""));
+        assertThat(promoteSection)
+                .contains("gcloud run revisions describe \"${REV_NAME}\"")
+                .contains("handle_promotion_failure")
+                .contains("Refusing blind Job/traffic rollback");
+
+        // 3. Separate approved-environment-only floor-recovery path (no build/traffic/Job mutations).
+        int idxFloorRecovery = content.indexOf("  floor-recovery:");
+        int idxDeployJob = content.indexOf("  deploy:");
+        assertThat(idxFloorRecovery).isPositive().isLessThan(idxDeployJob);
+        String floorSection = content.substring(idxFloorRecovery, idxDeployJob);
+        assertThat(floorSection)
+                .contains("inputs.operation == 'floor-recovery-min1'")
+                .contains("environment: ${{ inputs.environment }}")
+                .contains("github.ref != 'refs/heads/dev'")
+                .contains("--min 1")
+                .contains("--max 1")
+                .doesNotContain("bootJar")
+                .doesNotContain("docker ")
+                .doesNotContain("update-traffic")
+                .doesNotContain("run jobs");
+
+        // 4. Exact approved queue/Tasks SA, Scheduler pause & Job drain preconditions, v1 Job schema, and forbidden blind rollback.
+        assertThat(content)
+                .contains("RUN_DISPATCH_QUEUE_NAME: proovy-run-dispatch")
+                .contains("TASKS_SA_NAME: proovy-tasks-sa")
+                .contains("EXPECTED_QUEUE_PATH=")
+                .contains("EXPECTED_TASKS_SA_EMAIL=")
+                .contains("BRAIN_SA_EMAIL")
+                .contains("SCHEDULER_SA_EMAIL")
+                .contains("scheduler_paused_and_job_drained:")
+                .contains("prev_job_schema_compatible:")
+                .contains("latestCreatedExecution")
+                .contains("gcloud scheduler jobs describe")
+                .contains("FORBIDDEN because prev_job_schema_compatible != true")
+                .contains("restored_and_verified_previous_template")
+                .doesNotContain("json(template.template.containers)");
+    }
+
+    @Test
     @DisplayName("application.yaml에 구형 도메인·GCS 키 JSON·미사용 OAUTH_KAKAO_ENABLED가 없다")
     void applicationYamlHasNoLegacyApiDomainOrGcsCredentialsJson() throws IOException {
         Path appYaml = Path.of("src/main/resources/application.yaml");
