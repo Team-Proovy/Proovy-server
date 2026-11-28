@@ -115,6 +115,10 @@ public class GcsServiceImpl implements GcsService {
                     bucketName,
                     options.toArray(Storage.BlobListOption[]::new));
             if (page == null) {
+                if (pageToken != null && !pageToken.isBlank()) {
+                    log.warn("[GCS] pageToken 요청에 null 페이지 응답 수신 (커서 보존 후 실패 전파) - prefix={}", prefix);
+                    throw new BusinessException(ErrorCode.COMMON500);
+                }
                 return new ListedBlobPage(List.of(), null);
             }
             List<ListedBlob> result = new ArrayList<>();
@@ -126,10 +130,40 @@ public class GcsServiceImpl implements GcsService {
             }
             String nextToken = page.getNextPageToken();
             return new ListedBlobPage(result, (nextToken != null && !nextToken.isBlank()) ? nextToken : null);
+        } catch (BusinessException e) {
+            throw e;
         } catch (StorageException e) {
-            log.error("[GCS] 페이지 객체 목록 조회 실패: prefix={}, message={}", prefix, e.getMessage(), e);
+            if (pageToken != null && !pageToken.isBlank() && isInvalidPageTokenError(e)) {
+                log.warn("[GCS] 무효/만료 pageToken 확정: prefix={}, code={}, reason={}, location={}, message={}",
+                        prefix, e.getCode(), e.getReason(), e.getLocation(), e.getMessage());
+                throw new GcsService.InvalidPageTokenException(
+                        "Invalid/expired GCS pageToken (code=" + e.getCode() + ", reason=" + e.getReason() + ")", e);
+            }
+            log.error("[GCS] 페이지 객체 목록 조회 실패: prefix={}, code={}, reason={}, message={}",
+                    prefix, e.getCode(), e.getReason(), e.getMessage(), e);
             throw new BusinessException(ErrorCode.COMMON500);
         }
+    }
+
+    /**
+     * HTTP 400 중에서도 오류 location 또는 메시지가 pageToken(page_token/continuation token)을
+     * 명시적으로 지목한 경우에만 커서 무효로 판정한다.
+     * 버킷/prefix/권한/일반 파라미터 400({@code invalid}/{@code invalidArgument}/{@code invalid value})은
+     * 커서를 지우지 않고 일반 실패({@code COMMON500})로 보존한다.
+     */
+    static boolean isInvalidPageTokenError(StorageException e) {
+        if (e == null || e.getCode() != 400) {
+            return false;
+        }
+        String location = e.getLocation() != null ? e.getLocation().toLowerCase(java.util.Locale.ROOT) : "";
+        if ("pagetoken".equals(location) || "page_token".equals(location)) {
+            return true;
+        }
+        String msg = e.getMessage() != null ? e.getMessage().toLowerCase(java.util.Locale.ROOT) : "";
+        return msg.contains("pagetoken")
+                || msg.contains("page_token")
+                || msg.contains("page token")
+                || msg.contains("continuation token");
     }
 
     private static ListedBlob toListedBlob(Blob blob) {

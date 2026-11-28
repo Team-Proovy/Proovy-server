@@ -12,7 +12,8 @@ import java.time.LocalDateTime;
 
 /**
  * GCS 고아 객체 대조 스캐너의 페이지 커서 영속 상태.
- * 인스턴스 재기동·scale-to-zero 이후에도 첫 페이지부터 반복 스캔하지 않고 마지막 완료 페이지 다음부터 이어 스캔한다.
+ * 배타적 DB lease({@code lease_token}/{@code lease_until})와 단조 증가 {@code cursor_version} CAS로
+ * 중복 Job·공개 Server 스케줄러 경합 시 커서 역행이나 유실을 방지한다.
  */
 @Entity
 @Table(name = "storage_reconcile_state")
@@ -30,6 +31,15 @@ public class StorageReconcileState {
     @Column(name = "page_token", columnDefinition = "TEXT")
     private String pageToken;
 
+    @Column(name = "cursor_version", nullable = false)
+    private long cursorVersion;
+
+    @Column(name = "lease_token", length = 64)
+    private String leaseToken;
+
+    @Column(name = "lease_until")
+    private LocalDateTime leaseUntil;
+
     @Column(name = "last_run_at")
     private LocalDateTime lastRunAt;
 
@@ -40,10 +50,14 @@ public class StorageReconcileState {
     private LocalDateTime updatedAt;
 
     public StorageReconcileState(String reconcilerName, String prefix, String pageToken,
+                                 long cursorVersion, String leaseToken, LocalDateTime leaseUntil,
                                  LocalDateTime lastRunAt, LocalDateTime lastCompletedAt, LocalDateTime updatedAt) {
         this.reconcilerName = reconcilerName;
         this.prefix = prefix;
         this.pageToken = pageToken;
+        this.cursorVersion = cursorVersion;
+        this.leaseToken = leaseToken;
+        this.leaseUntil = leaseUntil;
         this.lastRunAt = lastRunAt;
         this.lastCompletedAt = lastCompletedAt;
         this.updatedAt = updatedAt != null ? updatedAt : LocalDateTime.now();
