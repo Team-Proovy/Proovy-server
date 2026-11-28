@@ -16,6 +16,20 @@ on:
         required: true
         type: boolean
         default: false
+      min_instances_override:
+        description: "Emergency scaling override ('default' uses environment setting / 0; select '1' for immediate min=1 rollback without code changes)"
+        required: false
+        type: choice
+        default: "default"
+        options:
+          - default
+          - "0"
+          - "1"
+      sync_maintenance_job:
+        description: "Also update proovy-server-maintenance-job to the same pushed image digest when deploying in cloud-tasks mode"
+        required: false
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -36,6 +50,7 @@ jobs:
       AR_REPO: proovy
       SERVICE_NAME: proovy-server-api
       BRAIN_SERVICE_NAME: proovy-brain-api
+      MAINTENANCE_JOB_NAME: proovy-server-maintenance-job
     steps:
       # Fail before any build, auth, or deploy on non-dev refs (matches WIF refs/heads/dev policy).
       - name: Enforce protected dev ref before auth or deploy
@@ -45,11 +60,12 @@ jobs:
           exit 1
 
       # Maintenance & drain precondition: a boolean input does NOT drain traffic by itself.
-      # Before Flyway (V10/V11) or candidate startup on an existing service, operators must freeze
+      # Before Flyway (V10–V13) or candidate startup on an existing service, operators must freeze
       # live/tag admissions, drain active requests/uploads/runs, and record digest/routing/schema baseline
       # (or verify the service is still the initial skeleton with no old app writers).
       # After mixed/candidate writes, traffic switching is NOT a valid DB rollback; keep admission closed
-      # and use a forward fix or planned schema/data restore.
+      # and use a forward fix or planned schema/data restore. For emergency latency/scale mitigation without
+      # code changes, re-run with min_instances_override=1.
       - name: Verify operator drain confirmation before build/deploy
         if: ${{ inputs.drain_confirmed != true }}
         run: |
@@ -80,18 +96,32 @@ jobs:
           PROJECT_NUMBER="${{ vars.GCP_PROJECT_NUMBER || secrets.GCP_PROJECT_NUMBER }}"
           GCS_BUCKET="${{ vars.GCS_BUCKET || secrets.GCS_BUCKET }}"
           CORS_ORIGIN="${{ vars.CORS_ALLOWED_ORIGIN || secrets.CORS_ALLOWED_ORIGIN }}"
+          ENV_MIN_INSTANCES="${{ vars.SERVER_MIN_INSTANCES || '' }}"
+          MIN_OVERRIDE="${{ inputs.min_instances_override || 'default' }}"
+          RUN_DISPATCH_MODE="${{ vars.RUN_DISPATCH_MODE || 'cloud-tasks' }}"
+          CLOUD_TASKS_RUN_QUEUE_PATH="${{ vars.CLOUD_TASKS_RUN_QUEUE_PATH || secrets.CLOUD_TASKS_RUN_QUEUE_PATH }}"
+          PROOVY_TASKS_SA_EMAIL="${{ vars.PROOVY_TASKS_SA_EMAIL || secrets.PROOVY_TASKS_SA_EMAIL }}"
 
           if [[ -z "$PROJECT_ID" || -z "$PROJECT_NUMBER" || -z "$GCS_BUCKET" ]]; then
             echo "::error::GCP_PROJECT_ID, GCP_PROJECT_NUMBER, and GCS_BUCKET must be configured in the '${{ inputs.environment }}' GitHub environment."
             exit 1
           fi
+          if [[ ! "$PROJECT_ID" =~ ^[a-z][a-z0-9-]{4,28}[a-z0-9]$ ]]; then
+            echo "::error::GCP_PROJECT_ID must be a canonical GCP project ID: $PROJECT_ID"
+            exit 1
+          fi
+          if [[ ! "$PROJECT_NUMBER" =~ ^[0-9]+$ ]]; then
+            echo "::error::GCP_PROJECT_NUMBER must be numeric: $PROJECT_NUMBER"
+            exit 1
+          fi
 
-          # Plan 09 single-coordinator invariant: Server must always run at most 1 instance
-          # (no multi-instance split or traffic splitting across revisions).
+          # Plan 09 + Task 2.40 single-coordinator / bounded-instance cap: Server must always run at most 1 instance
+          # (no multi-instance split or traffic splitting across revisions); DB RunClaimStore claim/slot/fencing
+          # enforces single execution ownership even across revision transitions.
           MAX_INSTANCES="1"
           if [[ "${{ inputs.environment }}" == "production" ]]; then
             CORS_ORIGIN="${CORS_ORIGIN:-https://proovy.ai.kr}"
-            MIN_INSTANCES="1"
+            DEFAULT_MIN_INSTANCES="0"
             MEMORY="2Gi"
             OAUTH_NAVER_ENABLED="true"
           else
@@ -99,9 +129,87 @@ jobs:
               echo "::error::CORS_ALLOWED_ORIGIN must be configured for staging."
               exit 1
             fi
-            MIN_INSTANCES="0"
+            DEFAULT_MIN_INSTANCES="0"
             MEMORY="1Gi"
             OAUTH_NAVER_ENABLED="false"
+          fi
+
+          if [[ "$MIN_OVERRIDE" == "0" || "$MIN_OVERRIDE" == "1" ]]; then
+            MIN_INSTANCES="$MIN_OVERRIDE"
+          elif [[ "$MIN_OVERRIDE" == "default" ]]; then
+            MIN_INSTANCES="${ENV_MIN_INSTANCES:-$DEFAULT_MIN_INSTANCES}"
+          else
+            echo "::error::Unsupported min_instances_override: $MIN_OVERRIDE (allowed: default, 0, 1)."
+            exit 1
+          fi
+
+          if [[ "$MIN_INSTANCES" != "0" && "$MIN_INSTANCES" != "1" ]]; then
+            echo "::error::Resolved MIN_INSTANCES must be 0 or 1 (got '$MIN_INSTANCES')."
+            exit 1
+          fi
+
+          if [[ "$RUN_DISPATCH_MODE" != "cloud-tasks" && "$RUN_DISPATCH_MODE" != "local-poll" ]]; then
+            echo "::error::RUN_DISPATCH_MODE must be 'cloud-tasks' or 'local-poll' (got '$RUN_DISPATCH_MODE')."
+            exit 1
+          fi
+
+          # Fail-closed zero-scale gate (Task 2.40): BOTH staging and production min=0 require cloud-tasks mode.
+          if [[ "$MIN_INSTANCES" == "0" && "$RUN_DISPATCH_MODE" != "cloud-tasks" ]]; then
+            echo "::error::MIN_INSTANCES=0 in '${{ inputs.environment }}' requires RUN_DISPATCH_MODE=cloud-tasks (got '$RUN_DISPATCH_MODE'). Use min_instances_override=1 for emergency min=1 rollback."
+            exit 1
+          fi
+
+          SERVER_SA_EMAIL="proovy-server-sa@${PROJECT_ID}.iam.gserviceaccount.com"
+          DEPLOY_SA_DEFAULT="proovy-deploy-sa@${PROJECT_ID}.iam.gserviceaccount.com"
+          DEPLOY_SA_CONFIGURED="${{ vars.DEPLOY_SA_EMAIL || secrets.DEPLOY_SA_EMAIL || '' }}"
+          RUN_WORKER_AUTH_MODE="${{ vars.RUN_WORKER_AUTH_MODE || 'oidc' }}"
+          if [[ "$RUN_WORKER_AUTH_MODE" != "oidc" ]]; then
+            echo "::error::RUN_WORKER_AUTH_MODE must be 'oidc' in '${{ inputs.environment }}' (got '$RUN_WORKER_AUTH_MODE')."
+            exit 1
+          fi
+
+          if [[ "$RUN_DISPATCH_MODE" == "cloud-tasks" ]]; then
+            if [[ -z "$CLOUD_TASKS_RUN_QUEUE_PATH" ]]; then
+              echo "::error::CLOUD_TASKS_RUN_QUEUE_PATH must be configured when RUN_DISPATCH_MODE=cloud-tasks."
+              exit 1
+            fi
+            if [[ ! "$CLOUD_TASKS_RUN_QUEUE_PATH" =~ ^projects/([a-z][a-z0-9-]{4,28}[a-z0-9])/locations/([a-z0-9-]+)/queues/([A-Za-z0-9-]+)$ ]]; then
+              echo "::error::CLOUD_TASKS_RUN_QUEUE_PATH must match projects/{project}/locations/{region}/queues/{queue}: $CLOUD_TASKS_RUN_QUEUE_PATH"
+              exit 1
+            fi
+            QUEUE_PROJECT="${BASH_REMATCH[1]}"
+            QUEUE_REGION="${BASH_REMATCH[2]}"
+            if [[ "$QUEUE_PROJECT" != "$PROJECT_ID" ]]; then
+              echo "::error::CLOUD_TASKS_RUN_QUEUE_PATH project ($QUEUE_PROJECT) must match GCP_PROJECT_ID ($PROJECT_ID)."
+              exit 1
+            fi
+            if [[ "$QUEUE_REGION" != "${{ env.GCP_REGION }}" ]]; then
+              echo "::error::CLOUD_TASKS_RUN_QUEUE_PATH region ($QUEUE_REGION) must match GCP_REGION (${{ env.GCP_REGION }})."
+              exit 1
+            fi
+
+            if [[ -z "$PROOVY_TASKS_SA_EMAIL" ]]; then
+              echo "::error::PROOVY_TASKS_SA_EMAIL must be configured when RUN_DISPATCH_MODE=cloud-tasks."
+              exit 1
+            fi
+            if [[ ! "$PROOVY_TASKS_SA_EMAIL" =~ ^[a-z][a-z0-9-]{4,28}[a-z0-9]@([a-z][a-z0-9-]{4,28}[a-z0-9])\.iam\.gserviceaccount\.com$ ]]; then
+              echo "::error::PROOVY_TASKS_SA_EMAIL must be a valid project service account email: $PROOVY_TASKS_SA_EMAIL"
+              exit 1
+            fi
+            TASKS_SA_PROJECT="${BASH_REMATCH[1]}"
+            if [[ "$TASKS_SA_PROJECT" != "$PROJECT_ID" ]]; then
+              echo "::error::PROOVY_TASKS_SA_EMAIL project ($TASKS_SA_PROJECT) must match GCP_PROJECT_ID ($PROJECT_ID)."
+              exit 1
+            fi
+            if [[ "$PROOVY_TASKS_SA_EMAIL" == "$SERVER_SA_EMAIL" || "$PROOVY_TASKS_SA_EMAIL" == "$DEPLOY_SA_DEFAULT" || ( -n "$DEPLOY_SA_CONFIGURED" && "$PROOVY_TASKS_SA_EMAIL" == "$DEPLOY_SA_CONFIGURED" ) ]]; then
+              echo "::error::PROOVY_TASKS_SA_EMAIL must be a dedicated Tasks service account (not server or deploy SA): $PROOVY_TASKS_SA_EMAIL"
+              exit 1
+            fi
+            IN_PROCESS_SCHEDULERS_ENABLED="false"
+          else
+            CLOUD_TASKS_RUN_QUEUE_PATH=""
+            PROOVY_TASKS_SA_EMAIL=""
+            IN_PROCESS_SCHEDULERS_ENABLED="true"
           fi
 
           if [[ ! "$CORS_ORIGIN" =~ ^https://[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?(:([1-9][0-9]{0,4}))?$ ]]; then
@@ -122,7 +230,12 @@ jobs:
             echo "max_instances=${MAX_INSTANCES}"
             echo "memory=${MEMORY}"
             echo "oauth_naver_enabled=${OAUTH_NAVER_ENABLED}"
-            echo "server_sa_email=proovy-server-sa@${PROJECT_ID}.iam.gserviceaccount.com"
+            echo "server_sa_email=${SERVER_SA_EMAIL}"
+            echo "run_dispatch_mode=${RUN_DISPATCH_MODE}"
+            echo "run_worker_auth_mode=${RUN_WORKER_AUTH_MODE}"
+            echo "cloud_tasks_run_queue_path=${CLOUD_TASKS_RUN_QUEUE_PATH}"
+            echo "tasks_sa_email=${PROOVY_TASKS_SA_EMAIL}"
+            echo "in_process_schedulers_enabled=${IN_PROCESS_SCHEDULERS_ENABLED}"
           } >> "$GITHUB_OUTPUT"
 
       - name: Authenticate to GCP (Workload Identity Federation)
@@ -150,6 +263,10 @@ jobs:
             echo "::error::BRAIN_URL and SERVER_URL could not be resolved from Cloud Run status.url."
             exit 1
           fi
+          if [[ ! "$ACTUAL_BRAIN_URL" =~ ^https://[A-Za-z0-9.-]+$ || ! "$ACTUAL_SERVER_URL" =~ ^https://[A-Za-z0-9.-]+$ ]]; then
+            echo "::error::Resolved Cloud Run URLs must be canonical https:// origins without path or trailing slash (brain=$ACTUAL_BRAIN_URL, server=$ACTUAL_SERVER_URL)."
+            exit 1
+          fi
 
           OVERRIDE_BRAIN_URL="${{ vars.BRAIN_URL || '' }}"
           if [[ -n "$OVERRIDE_BRAIN_URL" && "$OVERRIDE_BRAIN_URL" != "$ACTUAL_BRAIN_URL" ]]; then
@@ -161,10 +278,16 @@ jobs:
             echo "::error::vars.SERVER_URL ($OVERRIDE_SERVER_URL) does not match Cloud Run status.url ($ACTUAL_SERVER_URL)."
             exit 1
           fi
+          OVERRIDE_WORKER_AUDIENCE="${{ vars.RUN_WORKER_AUDIENCE || '' }}"
+          if [[ -n "$OVERRIDE_WORKER_AUDIENCE" && "$OVERRIDE_WORKER_AUDIENCE" != "$ACTUAL_SERVER_URL" ]]; then
+            echo "::error::vars.RUN_WORKER_AUDIENCE ($OVERRIDE_WORKER_AUDIENCE) must exactly match Cloud Run status.url ($ACTUAL_SERVER_URL)."
+            exit 1
+          fi
 
           {
             echo "brain_url=${ACTUAL_BRAIN_URL}"
             echo "server_url=${ACTUAL_SERVER_URL}"
+            echo "worker_audience=${ACTUAL_SERVER_URL}"
           } >> "$GITHUB_OUTPUT"
 
       - name: Configure Docker for Artifact Registry
@@ -193,6 +316,11 @@ jobs:
             SECRETS="${SECRETS},NAVER_CLIENT_ID=naver-client-id:latest,NAVER_CLIENT_SECRET=naver-client-secret:latest,NAVER_REDIRECT_URI=naver-redirect-uri:latest"
           fi
 
+          ENV_VARS="SPRING_PROFILES_ACTIVE=prod,RUN_COORDINATOR_ENABLED=true,RUN_DISPATCH_MODE=${{ steps.config.outputs.run_dispatch_mode }},RUN_WORKER_AUTH_MODE=${{ steps.config.outputs.run_worker_auth_mode }},PROOVY_IN_PROCESS_SCHEDULERS_ENABLED=${{ steps.config.outputs.in_process_schedulers_enabled }},BRAIN_BASE_URL=${{ steps.urls.outputs.brain_url }},BRAIN_AUTH_MODE=id-token,BRAIN_ID_TOKEN_AUDIENCE=${{ steps.urls.outputs.brain_url }},GCS_PROJECT_ID=${{ steps.config.outputs.project_id }},GCS_BUCKET=${{ steps.config.outputs.gcs_bucket }},PROOVY_API_BASE_URL=${{ steps.urls.outputs.server_url }},CORS_ALLOWED_ORIGIN=${{ steps.config.outputs.cors_origin }},REDIS_SSL_ENABLED=true,OAUTH_NAVER_ENABLED=${{ steps.config.outputs.oauth_naver_enabled }}"
+          if [[ "${{ steps.config.outputs.run_dispatch_mode }}" == "cloud-tasks" ]]; then
+            ENV_VARS="${ENV_VARS},CLOUD_TASKS_RUN_QUEUE_PATH=${{ steps.config.outputs.cloud_tasks_run_queue_path }},PROOVY_TASKS_SA_EMAIL=${{ steps.config.outputs.tasks_sa_email }},RUN_WORKER_AUDIENCE=${{ steps.urls.outputs.worker_audience }}"
+          fi
+
           # Detect missing/unknown traffic state or existing revision tags before any Cloud Run mutation.
           PRE_TRAFFIC_JSON="$(gcloud run services describe "${{ env.SERVICE_NAME }}" \
             --region="${{ env.GCP_REGION }}" \
@@ -215,9 +343,10 @@ jobs:
 
           # IAM (public access) is managed by 04-cloud-run-and-hosting.sh;
           # proovyCloudRunDeployer omits run.services.setIamPolicy, so omit IAM flags here.
-          # --no-cpu-throttling keeps background CPU allocated for the browser-independent RunCoordinator.
+          # --cpu-boost accelerates cold 0->1 JVM/Spring readiness (Task 2.37/2.40).
+          # --no-cpu-throttling keeps CPU allocated during lease heartbeats and shutdown cleanup.
           # Service-level --max=1 (plus revision-level --max-instances=1), --no-traffic, pre-promotion
-          # Ready+digest verification, and --to-revisions="${REV_NAME}=100" enforce Plan 09 single-coordinator.
+          # Ready+digest verification, and --to-revisions="${REV_NAME}=100" enforce bounded single-instance rollout.
           gcloud run deploy "${{ env.SERVICE_NAME }}" \
             --image "${{ env.IMAGE }}@${{ env.PUSHED_DIGEST }}" \
             --revision-suffix "${REV_SUFFIX}" \
@@ -227,6 +356,7 @@ jobs:
             --service-account "${{ steps.config.outputs.server_sa_email }}" \
             --cpu 1 \
             --memory "${{ steps.config.outputs.memory }}" \
+            --cpu-boost \
             --no-cpu-throttling \
             --min "${{ steps.config.outputs.min_instances }}" \
             --max "${{ steps.config.outputs.max_instances }}" \
@@ -234,7 +364,7 @@ jobs:
             --max-instances "${{ steps.config.outputs.max_instances }}" \
             --concurrency 80 \
             --timeout 960 \
-            --set-env-vars "SPRING_PROFILES_ACTIVE=prod,RUN_COORDINATOR_ENABLED=true,BRAIN_BASE_URL=${{ steps.urls.outputs.brain_url }},BRAIN_AUTH_MODE=id-token,BRAIN_ID_TOKEN_AUDIENCE=${{ steps.urls.outputs.brain_url }},GCS_PROJECT_ID=${{ steps.config.outputs.project_id }},GCS_BUCKET=${{ steps.config.outputs.gcs_bucket }},PROOVY_API_BASE_URL=${{ steps.urls.outputs.server_url }},CORS_ALLOWED_ORIGIN=${{ steps.config.outputs.cors_origin }},REDIS_SSL_ENABLED=true,OAUTH_NAVER_ENABLED=${{ steps.config.outputs.oauth_naver_enabled }}" \
+            --set-env-vars "${ENV_VARS}" \
             --set-secrets "${SECRETS}" \
             --project "${{ steps.config.outputs.project_id }}"
 
@@ -297,3 +427,50 @@ jobs:
               print(f"Unexpected Cloud Run traffic or tag state for {rev}: {traffic}", file=sys.stderr)
               sys.exit(1)
           ' "${REV_NAME}" "${TRAFFIC_JSON}"
+
+      # Align maintenance Cloud Run Job (Task 2.39/2.40) to the exact pushed image digest.
+      # Requires proovyCloudRunDeployer to include run.jobs.get and run.jobs.update (no run.jobs.run / setIamPolicy).
+      - name: Update maintenance Cloud Run Job
+        if: ${{ inputs.sync_maintenance_job != false && steps.config.outputs.run_dispatch_mode == 'cloud-tasks' }}
+        run: |
+          set -euo pipefail
+          EXPECTED_IMAGE="${{ env.IMAGE }}@${{ env.PUSHED_DIGEST }}"
+          JOB_SECRETS="DB_HOST=db-host:latest,DB_PORT=db-port:latest,DB_NAME=db-name:latest,DB_USERNAME=db-username:latest,DB_PASSWORD=db-password:latest"
+          # Use gcloud custom delimiter (^|^) because SPRING_PROFILES_ACTIVE=prod,maintenance-job contains a comma.
+          JOB_ENV_VARS="^|^SPRING_PROFILES_ACTIVE=prod,maintenance-job|GCS_PROJECT_ID=${{ steps.config.outputs.project_id }}|GCS_BUCKET=${{ steps.config.outputs.gcs_bucket }}|REDIS_SSL_ENABLED=false|RUN_DISPATCH_MODE=local-poll"
+
+          gcloud run jobs update "${{ env.MAINTENANCE_JOB_NAME }}" \
+            --image "${EXPECTED_IMAGE}" \
+            --region "${{ env.GCP_REGION }}" \
+            --project "${{ steps.config.outputs.project_id }}" \
+            --service-account "${{ steps.config.outputs.server_sa_email }}" \
+            --set-env-vars "${JOB_ENV_VARS}" \
+            --set-secrets "${JOB_SECRETS}"
+
+          JOB_JSON="$(gcloud run jobs describe "${{ env.MAINTENANCE_JOB_NAME }}" \
+            --region "${{ env.GCP_REGION }}" \
+            --project "${{ steps.config.outputs.project_id }}" \
+            --format='json(template.template.containers)')"
+          python3 -c '
+          import json, os, sys
+          job_name, expected_image, raw = sys.argv[1], sys.argv[2].strip(), json.loads(sys.argv[3])
+          containers = raw.get("template", {}).get("template", {}).get("containers")
+          if not isinstance(containers, list) or len(containers) != 1:
+              print(f"Unexpected container list on maintenance job {job_name}: {containers}", file=sys.stderr)
+              sys.exit(1)
+          observed_image = (containers[0].get("image") or "").strip()
+          display_image = observed_image or "MISSING"
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary_path:
+              with open(summary_path, "a", encoding="utf-8") as fh:
+                  fh.write(
+                      f"- maintenance_job: `{job_name}`\n"
+                      f"- maintenance_job_image: `{display_image}`\n"
+                  )
+          if observed_image != expected_image:
+              print(
+                  f"Maintenance job {job_name} image mismatch: expected={expected_image}, observed={display_image}",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+          ' "${{ env.MAINTENANCE_JOB_NAME }}" "${EXPECTED_IMAGE}" "${JOB_JSON}"
