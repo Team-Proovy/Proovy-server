@@ -107,6 +107,9 @@ public class RunCancelService {
     private Decision applyCancelTransaction(long userId, UUID id, ReservationFence cancelFence,
                                             boolean deferRunningForWake) {
         return store.inTransactions(() -> {
+            if (cancelFence != null && reservationStore != null) {
+                reservationStore.applyLocalLockTimeout(RunDispatchReservationStore.DEFAULT_LOCK_TIMEOUT);
+            }
             // 사전 조회와 잠금 사이에 Note 삭제가 시작됐으면 없는 run과 같다
             LockedRun run = store.lock(id).filter(locked -> locked.userId() == userId && locked.noteActive())
                     .orElseThrow(() -> new BusinessException(ErrorCode.RUN4041));
@@ -120,7 +123,7 @@ public class RunCancelService {
                         yield new Decision(PublicRunStatus.CANCELING, CancelOutcome.ACCEPTED, false, true);
                     }
                     if (cancelFence != null && (reservationStore == null
-                            || !reservationStore.commitInCurrentTransaction(cancelFence))) {
+                            || reservationStore.commitInCurrentTransactionReturningDbClock(cancelFence).isEmpty())) {
                         throw new RunDispatchUnavailableException(
                                 "cancel wake reservation expired or closed before CANCELING commit");
                     }

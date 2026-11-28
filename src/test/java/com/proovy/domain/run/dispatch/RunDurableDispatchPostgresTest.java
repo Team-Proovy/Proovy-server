@@ -47,17 +47,22 @@ import java.nio.file.Path;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
@@ -310,12 +315,18 @@ class RunDurableDispatchPostgresTest {
         private final List<String> getCalls = new CopyOnWriteArrayList<>();
         private final List<CreateOutcome> scriptedCreates = new CopyOnWriteArrayList<>();
         private final List<GetOutcome> scriptedGets = new CopyOnWriteArrayList<>();
+        private final AtomicReference<Consumer<Enqueued>> onCreateHook = new AtomicReference<>();
 
         void reset() {
             createCalls.clear();
             getCalls.clear();
             scriptedCreates.clear();
             scriptedGets.clear();
+            onCreateHook.set(null);
+        }
+
+        void onCreate(Consumer<Enqueued> hook) {
+            onCreateHook.set(hook);
         }
 
         void scriptCreate(CreateOutcome... outcomes) {
@@ -338,11 +349,14 @@ class RunDurableDispatchPostgresTest {
 
         @Override
         public CreateOutcome createDelayedTask(String taskName, RunWakePayload payload, Duration delay) {
-            createCalls.add(new Enqueued(taskName, payload, delay));
-            if (!scriptedCreates.isEmpty()) {
-                return scriptedCreates.remove(0);
+            Enqueued enqueued = new Enqueued(taskName, payload, delay);
+            createCalls.add(enqueued);
+            CreateOutcome outcome = !scriptedCreates.isEmpty() ? scriptedCreates.remove(0) : CreateOutcome.CREATED;
+            Consumer<Enqueued> hook = onCreateHook.get();
+            if (hook != null) {
+                hook.accept(enqueued);
             }
-            return CreateOutcome.CREATED;
+            return outcome;
         }
 
         @Override
@@ -787,6 +801,209 @@ class RunDurableDispatchPostgresTest {
                 .isInstanceOf(RunAdmissionRejectedException.class)
                 .satisfies(e -> assertThat(((RunAdmissionRejectedException) e).getErrorCode())
                         .isEqualTo(ErrorCode.RUN4041));
+        assertThat(queue.createCalls()).isEmpty();
+    }
+
+    @Test
+    @DisplayName("P1#1: Note 잠금 대기가 commit_expires_at 만료를 넘기면 트랜잭션 시작 시각이 아닌 clock_timestamp()로 커밋을 거부한다")
+    void admissionLockWaitCrossingRealExpiryIsRejectedByFreshDbClock() throws Exception {
+        long user = newUser();
+        long noteId = jdbc.queryForObject("""
+                INSERT INTO notes (user_id, title, created_at, updated_at) VALUES (?, 'lock-expiry', now(), now())
+                RETURNING note_id
+                """, Long.class, user);
+        String requestId = UUID.randomUUID().toString();
+        ConversationRunRequest req = new ConversationRunRequest(
+                requestId, String.valueOf(noteId), "잠금 만료 경합 테스트", null, null, null, null, null);
+        BrowserRequestFingerprint fp = BrowserRequestFingerprint.of(req);
+
+        var proven = wakeCoordinator.reserveForAdmission(user, requestId, fp.sha256());
+        ReservationFence fence = proven.fence();
+        // 실제 만료 시각을 지금부터 450ms 뒤로 설정한다.
+        jdbc.update("""
+                UPDATE run_dispatch_reservations
+                SET commit_expires_at = clock_timestamp() + interval '450 milliseconds'
+                WHERE reservation_id = ?
+                """, fence.reservationId());
+
+        CountDownLatch noteLockHeld = new CountDownLatch(1);
+        ExecutorService pool = Executors.newFixedThreadPool(2);
+        try {
+            // 스레드 1: Note 행 잠금을 만료 시점(450ms)을 넘긴 850ms 동안 쥔다.
+            Future<?> blocker = pool.submit(() -> tx.executeWithoutResult(status -> {
+                jdbc.queryForList("SELECT note_id FROM notes WHERE note_id = ? FOR NO KEY UPDATE",
+                        Long.class, noteId);
+                noteLockHeld.countDown();
+                try {
+                    Thread.sleep(850);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }));
+            assertThat(noteLockHeld.await(5, TimeUnit.SECONDS)).isTrue();
+
+            // 스레드 2: 만료 전(t≈50ms)에 admission 트랜잭션을 열고 Note 잠금을 기다린다 → 잠금을 얻었을 때는 t≈850ms(만료 후).
+            // now()(트랜잭션 시작 시각)라면 통과했겠지만 clock_timestamp()로 반드시 차단돼야 한다.
+            assertThatThrownBy(() -> admissionTransaction.admit(user, req, fp, fence))
+                    .isInstanceOf(RunDispatchUnavailableException.class);
+            blocker.get(5, TimeUnit.SECONDS);
+
+            assertThat(jdbc.queryForObject("SELECT count(*) FROM ai_runs WHERE request_id = ?",
+                    Long.class, requestId)).isZero();
+            assertThat(credits(user)).isEqualTo(DAILY_CREDITS);
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
+    @Test
+    @DisplayName("P1#1: Cancel 잠금 대기가 commit_expires_at 만료를 넘기면 clock_timestamp()로 CANCELING 커밋을 거부한다")
+    void cancelLockWaitCrossingRealExpiryIsRejectedByFreshDbClock() throws Exception {
+        long user = newUser();
+        String reqId = UUID.randomUUID().toString();
+        brain.holdStream(reqId);
+        RunAdmission runningRun = admit(user, reqId);
+        RunWakePayload admitWake = queue.createCalls().get(queue.createCalls().size() - 1).payload();
+
+        ExecutorService pool = Executors.newFixedThreadPool(2);
+        try {
+            Future<HttpResponse<String>> runningWorker = pool.submit(() -> postWake(admitWake, WORKER_TOKEN));
+            await(() -> "RUNNING".equals(runRow(runningRun.runId()).get("status")));
+
+            CountDownLatch runLockHeld = new CountDownLatch(1);
+            AtomicReference<Future<?>> lockHolder = new AtomicReference<>();
+            // CANCEL_RUN 사전 예약 직후 commit_expires_at을 450ms 뒤로 당기고, ai_runs 잠금을 850ms 동안 쥔다.
+            queue.onCreate(enqueued -> {
+                if (enqueued.payload().operation() == RunWakeOperation.CANCEL_RUN) {
+                    jdbc.update("""
+                            UPDATE run_dispatch_reservations
+                            SET commit_expires_at = clock_timestamp() + interval '450 milliseconds'
+                            WHERE reservation_id = ?
+                            """, enqueued.payload().reservationId());
+                    lockHolder.set(pool.submit(() -> tx.executeWithoutResult(status -> {
+                        jdbc.queryForList("SELECT run_id FROM ai_runs WHERE run_id = ? FOR UPDATE",
+                                UUID.class, runningRun.runId());
+                        runLockHeld.countDown();
+                        try {
+                            Thread.sleep(850);
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                        }
+                    })));
+                    try {
+                        runLockHeld.await(5, TimeUnit.SECONDS);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
+            });
+
+            assertThatThrownBy(() -> cancelService.cancel(user, runningRun.runId().toString(), null))
+                    .isInstanceOf(RunDispatchUnavailableException.class);
+            if (lockHolder.get() != null) {
+                lockHolder.get().get(5, TimeUnit.SECONDS);
+            }
+            assertThat(runRow(runningRun.runId()).get("status")).isEqualTo("RUNNING");
+            brain.releaseStream(reqId);
+            assertThat(runningWorker.get(15, TimeUnit.SECONDS).statusCode()).isEqualTo(200);
+        } finally {
+            queue.onCreate(null);
+            brain.releaseStream(reqId);
+            pool.shutdownNow();
+        }
+    }
+
+    @Test
+    @DisplayName("P1#4: 병렬 예약 요청은 사용자 advisory 잠금으로 오픈 쿼터를 초과할 수 없으며 재오픈도 쿼터를 지킨다")
+    void parallelReservationsRespectPerUserQuotaIncludingReopen() throws Exception {
+        long user = newUser();
+        int threads = 8;
+        CyclicBarrier barrier = new CyclicBarrier(threads);
+        AtomicInteger succeeded = new AtomicInteger();
+        AtomicInteger rateLimited = new AtomicInteger();
+        ExecutorService pool = Executors.newFixedThreadPool(threads);
+        List<Future<?>> futures = new ArrayList<>();
+        try {
+            for (int i = 0; i < threads; i++) {
+                final int idx = i;
+                futures.add(pool.submit(() -> {
+                    try {
+                        barrier.await(5, TimeUnit.SECONDS);
+                        wakeCoordinator.reserveForAdmission(user, "quota-req-" + idx + "-" + UUID.randomUUID(),
+                                "f".repeat(64));
+                        succeeded.incrementAndGet();
+                    } catch (RunAdmissionRejectedException e) {
+                        if (e.getErrorCode() == ErrorCode.RUN4291) {
+                            rateLimited.incrementAndGet();
+                        } else {
+                            throw e;
+                        }
+                    } catch (Exception e) {
+                        throw new RuntimeException(e);
+                    }
+                }));
+            }
+            for (Future<?> f : futures) {
+                f.get(15, TimeUnit.SECONDS);
+            }
+        } finally {
+            pool.shutdownNow();
+        }
+
+        // max-open-reservations-per-user=4
+        assertThat(succeeded.get()).isEqualTo(4);
+        assertThat(rateLimited.get()).isEqualTo(4);
+        assertThat(queue.createCalls()).hasSize(4);
+        assertThat(jdbc.queryForObject("""
+                SELECT count(*) FROM run_dispatch_reservations
+                WHERE user_id = ? AND state = 'OPEN' AND commit_expires_at > clock_timestamp()
+                """, Integer.class, user)).isEqualTo(4);
+
+        // 1건을 닫고 새 바인딩으로 4번째 자리를 채운 뒤 닫힌 행을 advanceGeneration으로 재오픈하면 QUOTA_EXCEEDED로 차단된다.
+        UUID closedResId = queue.createCalls().get(0).payload().reservationId();
+        reservationStore.closeIfOpen(closedResId, 1);
+        wakeCoordinator.reserveForAdmission(user, "quota-fill-" + UUID.randomUUID(), "f".repeat(64));
+        var reopen = reservationStore.advanceGeneration(
+                closedResId, 1, "projects/proovy-test/locations/asia-northeast3/queues/run-wake",
+                Duration.ofSeconds(15), 5, 4);
+        assertThat(reopen.status()).isEqualTo(RunDispatchReservationStore.AdvanceStatus.QUOTA_EXCEEDED);
+    }
+
+    @Test
+    @DisplayName("P1#4: 소유 Note라도 부적격 turnAttachmentIds·viewerFocus는 큐 호출 전에 RUN4221로 차단된다")
+    void invalidTurnAttachmentOrViewerFocusOnOwnedNoteCreatesNoWakeTask() {
+        long user = newUser();
+        long noteId = jdbc.queryForObject("""
+                INSERT INTO notes (user_id, title, created_at, updated_at) VALUES (?, 'preflight-ref', now(), now())
+                RETURNING note_id
+                """, Long.class, user);
+
+        // 존재하지 않는(또는 타인 소유) turnAttachmentId
+        ObjectNode badAttachment = mapper.createObjectNode();
+        badAttachment.put("requestId", UUID.randomUUID().toString());
+        badAttachment.put("noteId", String.valueOf(noteId));
+        badAttachment.put("text", "첨부 확인");
+        badAttachment.putArray("turnAttachmentIds").add(UUID.randomUUID().toString());
+
+        assertThatThrownBy(() -> admission.admit(user, badAttachment))
+                .isInstanceOf(RunAdmissionRejectedException.class)
+                .satisfies(e -> assertThat(((RunAdmissionRejectedException) e).getErrorCode())
+                        .isEqualTo(ErrorCode.RUN4221));
+        assertThat(queue.createCalls()).isEmpty();
+
+        // 소유하지 않은/없는 viewerFocus assetId
+        ObjectNode badViewer = mapper.createObjectNode();
+        badViewer.put("requestId", UUID.randomUUID().toString());
+        badViewer.put("noteId", String.valueOf(noteId));
+        badViewer.put("text", "뷰어 확인");
+        ObjectNode focus = badViewer.putObject("viewerFocus");
+        focus.put("noteAssetId", "999999999");
+        focus.put("page", 1);
+
+        assertThatThrownBy(() -> admission.admit(user, badViewer))
+                .isInstanceOf(RunAdmissionRejectedException.class)
+                .satisfies(e -> assertThat(((RunAdmissionRejectedException) e).getErrorCode())
+                        .isEqualTo(ErrorCode.RUN4221));
         assertThat(queue.createCalls()).isEmpty();
     }
 

@@ -2,12 +2,12 @@ package com.proovy.domain.run.dispatch;
 
 import com.proovy.domain.run.admission.RunAdmissionRejectedException;
 import com.proovy.domain.run.dispatch.RunDispatchReservationStore.AcquireResult;
+import com.proovy.domain.run.dispatch.RunDispatchReservationStore.AdvanceResult;
 import com.proovy.domain.run.dispatch.RunDispatchReservationStore.Reservation;
 import com.proovy.domain.run.dispatch.RunDispatchReservationStore.ReservationFence;
 import com.proovy.domain.run.dispatch.RunWakeQueue.CreateOutcome;
 import com.proovy.domain.run.dispatch.RunWakeQueue.GetOutcome;
 import com.proovy.global.response.ErrorCode;
-import java.util.Optional;
 import java.util.UUID;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.dao.DataIntegrityViolationException;
@@ -115,16 +115,20 @@ public class RunWakeReservationCoordinator {
             }
 
             if (lookup == GetOutcome.NOT_FOUND) {
-                // tombstone(409 + 404) 또는 미생성: 닫힌 이름은 절대 재사용하지 않고 새 세대를 발급한다.
-                Optional<Reservation> next = store.advanceGeneration(
+                // tombstone(409 + 404) 또는 미생성: 닫힌 이름은 절대 재사용하지 않고 사용자 쿼터 잠금 아래 새 세대를 발급한다.
+                AdvanceResult advanced = store.advanceGeneration(
                         reservation.reservationId(), reservation.generation(), properties.queuePath(),
-                        properties.commitWindow(), properties.maxGenerations());
-                if (next.isEmpty()) {
-                    throw new RunDispatchUnavailableException("wake reservation generations exhausted");
-                }
-                reservation = next.get();
-                if (reservation.state() == RunDispatchReservationStore.State.COMMITTED) {
-                    return ProvenWake.committed(reservation.runId());
+                        properties.commitWindow(), properties.maxGenerations(),
+                        properties.maxOpenReservationsPerUser());
+                switch (advanced.status()) {
+                    case ALREADY_COMMITTED -> {
+                        return ProvenWake.committed(advanced.reservation().runId());
+                    }
+                    case QUOTA_EXCEEDED -> throw RunAdmissionRejectedException.rateLimited(
+                            Math.max(1L, properties.commitWindow().toSeconds()));
+                    case EXHAUSTED_OR_STALE ->
+                            throw new RunDispatchUnavailableException("wake reservation generations exhausted");
+                    case ADVANCED -> reservation = advanced.reservation();
                 }
                 continue;
             }

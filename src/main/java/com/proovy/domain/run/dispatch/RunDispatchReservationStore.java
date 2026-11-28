@@ -3,6 +3,7 @@ package com.proovy.domain.run.dispatch;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.OffsetDateTime;
+import java.time.temporal.ChronoUnit;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
@@ -13,10 +14,14 @@ import org.springframework.transaction.support.TransactionTemplate;
 
 /**
  * {@code run_dispatch_reservations} DB 저장소(V12).
- * 사전 커밋 wake 예약의 생성·세대 증가·원자적 커밋 펜스·worker 만료 닫기를 DB 행 잠금({@code FOR UPDATE})으로 직렬화한다.
+ * 사전 커밋 wake 예약의 생성·세대 증가·원자적 커밋 펜스·worker 만료 닫기를 DB 행 잠금({@code FOR UPDATE}),
+ * 사용자별 advisory 잠금, 유한 {@code lock_timeout}, 그리고 잠금 획득 뒤의 실제 DB wall clock({@code clock_timestamp()})으로 직렬화한다.
  */
 @Component
 public class RunDispatchReservationStore {
+
+    /** 잠금 대기 상한: 장기 DB 락 대기로 commit window·HTTP 요청이 무한 대기하지 않게 한다. */
+    public static final Duration DEFAULT_LOCK_TIMEOUT = Duration.ofSeconds(3);
 
     public enum State {
         OPEN,
@@ -69,6 +74,16 @@ public class RunDispatchReservationStore {
     public record AcquireResult(AcquireStatus status, Reservation reservation) {
     }
 
+    public enum AdvanceStatus {
+        ADVANCED,
+        ALREADY_COMMITTED,
+        QUOTA_EXCEEDED,
+        EXHAUSTED_OR_STALE
+    }
+
+    public record AdvanceResult(AdvanceStatus status, Reservation reservation) {
+    }
+
     private final JdbcTemplate jdbc;
     private final TransactionTemplate tx;
 
@@ -85,9 +100,22 @@ public class RunDispatchReservationStore {
         return base + "/tasks/proovy-" + operation.wireValue().replace('_', '-') + "-" + reservationId + "-g" + generation;
     }
 
+    /** 현재 트랜잭션의 DB 행 잠금 대기 상한({@code SET LOCAL lock_timeout})을 설정한다. */
+    public void applyLocalLockTimeout(Duration timeout) {
+        long ms = Math.max(50L, timeout == null ? DEFAULT_LOCK_TIMEOUT.toMillis() : timeout.toMillis());
+        jdbc.execute("SET LOCAL lock_timeout = '" + ms + "ms'");
+    }
+
+    /** 잠금 대기 시간의 영향을 받지 않는 실제 DB wall clock({@code clock_timestamp()})을 읽는다. */
+    public Instant currentDbWallClock() {
+        OffsetDateTime ts = jdbc.queryForObject("SELECT clock_timestamp()", OffsetDateTime.class);
+        return Objects.requireNonNull(ts, "clock_timestamp() returned null").toInstant().truncatedTo(ChronoUnit.MICROS);
+    }
+
     /**
      * {@code (operation, bindingKey)}에 대해 OPEN 예약을 확보하거나 기존 유효 예약을 재사용한다.
-     * 이미 COMMITTED이면 새 큐 호출 없이 그대로 돌려주고, CLOSED/만료된 OPEN이면 세대를 올려 새 태스크 이름을 발급한다.
+     * 사용자별 트랜잭션 advisory 잠금으로 병렬 요청의 오픈 예약 쿼터 우회를 차단하고,
+     * 잠금 획득 후 실제 DB wall clock({@code clock_timestamp()}) 기준으로 만료 여부를 판정한다.
      */
     public AcquireResult acquireOrReuse(
             RunWakeOperation operation,
@@ -100,6 +128,8 @@ public class RunDispatchReservationStore {
             int maxGenerations,
             int maxOpenPerUser) {
         return tx.execute(status -> {
+            applyLocalLockTimeout(DEFAULT_LOCK_TIMEOUT);
+            lockUserQuota(userId);
             Optional<Reservation> existing = lockByBinding(operation, bindingKey);
             if (existing.isPresent()) {
                 Reservation row = existing.get();
@@ -124,7 +154,8 @@ public class RunDispatchReservationStore {
                 jdbc.update("""
                         UPDATE run_dispatch_reservations
                         SET generation = ?, state = 'OPEN', task_name = ?, wake_proven_at = NULL,
-                            commit_expires_at = now() + make_interval(secs => ?), updated_at = now()
+                            commit_expires_at = clock_timestamp() + make_interval(secs => ?),
+                            updated_at = clock_timestamp()
                         WHERE reservation_id = ?
                         """, nextGen, nextTask, seconds(commitWindow), row.reservationId());
                 return new AcquireResult(AcquireStatus.OPEN_READY, lockById(row.reservationId()).orElseThrow());
@@ -140,7 +171,8 @@ public class RunDispatchReservationStore {
                     INSERT INTO run_dispatch_reservations
                         (reservation_id, operation, binding_key, user_id, run_id, request_fingerprint,
                          generation, state, task_name, commit_expires_at, created_at, updated_at)
-                    VALUES (?, ?, ?, ?, ?, ?, 1, 'OPEN', ?, now() + make_interval(secs => ?), now(), now())
+                    VALUES (?, ?, ?, ?, ?, ?, 1, 'OPEN', ?,
+                            clock_timestamp() + make_interval(secs => ?), clock_timestamp(), clock_timestamp())
                     """, reservationId, operation.name(), bindingKey, userId, runId, requestFingerprint,
                     initialTask, seconds(commitWindow));
             return new AcquireResult(AcquireStatus.OPEN_READY, lockById(reservationId).orElseThrow());
@@ -148,40 +180,61 @@ public class RunDispatchReservationStore {
     }
 
     /**
-     * tombstone(404) 또는 미생성 확인 시 현재 세대를 닫고 새 세대·새 태스크 이름을 발급한다.
-     * 한도를 넘으면 CLOSED로 남기고 empty를 돌려준다.
+     * tombstone(404) 또는 미생성 확인 시 사용자별 쿼터 잠금 아래 현재 세대를 닫고 새 세대·새 태스크 이름을 발급한다.
+     * 재오픈(CLOSED 또는 만료 OPEN → OPEN) 시에도 사용자 오픈 쿼터를 반드시 재검사한다.
      */
-    public Optional<Reservation> advanceGeneration(
-            UUID reservationId, int expectedGeneration, String queuePath, Duration commitWindow, int maxGenerations) {
+    public AdvanceResult advanceGeneration(
+            UUID reservationId, int expectedGeneration, String queuePath, Duration commitWindow,
+            int maxGenerations, int maxOpenPerUser) {
         return tx.execute(status -> {
+            applyLocalLockTimeout(DEFAULT_LOCK_TIMEOUT);
+            List<Long> ownerRows = jdbc.queryForList(
+                    "SELECT user_id FROM run_dispatch_reservations WHERE reservation_id = ?",
+                    Long.class, reservationId);
+            if (ownerRows.isEmpty()) {
+                return new AdvanceResult(AdvanceStatus.EXHAUSTED_OR_STALE, null);
+            }
+            long userId = ownerRows.get(0);
+            // acquireOrReuse와 동일한 잠금 순서: 사용자 advisory 잠금 → 예약 행 FOR UPDATE
+            lockUserQuota(userId);
             Optional<Reservation> locked = lockById(reservationId);
             if (locked.isEmpty()) {
-                return Optional.empty();
+                return new AdvanceResult(AdvanceStatus.EXHAUSTED_OR_STALE, null);
             }
             Reservation row = locked.get();
             if (row.state() == State.COMMITTED) {
-                return Optional.of(row);
+                return new AdvanceResult(AdvanceStatus.ALREADY_COMMITTED, row);
             }
             if (row.generation() != expectedGeneration) {
-                return Optional.empty();
+                return new AdvanceResult(AdvanceStatus.EXHAUSTED_OR_STALE, row);
             }
             int nextGen = row.generation() + 1;
             if (nextGen > maxGenerations) {
                 jdbc.update("""
                         UPDATE run_dispatch_reservations
-                        SET state = 'CLOSED', updated_at = now()
+                        SET state = 'CLOSED', updated_at = clock_timestamp()
                         WHERE reservation_id = ? AND state = 'OPEN' AND generation = ?
                         """, reservationId, expectedGeneration);
-                return Optional.empty();
+                return new AdvanceResult(AdvanceStatus.EXHAUSTED_OR_STALE, row);
+            }
+            boolean alreadyCountedOpen = row.state() == State.OPEN && isOpenNotExpired(reservationId);
+            if (!alreadyCountedOpen && countOpenForUser(row.userId()) >= maxOpenPerUser) {
+                jdbc.update("""
+                        UPDATE run_dispatch_reservations
+                        SET state = 'CLOSED', updated_at = clock_timestamp()
+                        WHERE reservation_id = ? AND state = 'OPEN' AND generation = ?
+                        """, reservationId, expectedGeneration);
+                return new AdvanceResult(AdvanceStatus.QUOTA_EXCEEDED, row);
             }
             String nextTask = taskName(queuePath, row.operation(), reservationId, nextGen);
             jdbc.update("""
                     UPDATE run_dispatch_reservations
                     SET generation = ?, state = 'OPEN', task_name = ?, wake_proven_at = NULL,
-                        commit_expires_at = now() + make_interval(secs => ?), updated_at = now()
+                        commit_expires_at = clock_timestamp() + make_interval(secs => ?),
+                        updated_at = clock_timestamp()
                     WHERE reservation_id = ? AND generation = ? AND state IN ('OPEN', 'CLOSED')
                     """, nextGen, nextTask, seconds(commitWindow), reservationId, expectedGeneration);
-            return lockById(reservationId);
+            return new AdvanceResult(AdvanceStatus.ADVANCED, lockById(reservationId).orElseThrow());
         });
     }
 
@@ -189,39 +242,51 @@ public class RunDispatchReservationStore {
      * 큐 장애·전제조건 실패로 커밋을 포기할 때 아직 OPEN인 해당 세대를 닫는다.
      */
     public void closeIfOpen(UUID reservationId, int expectedGeneration) {
-        tx.executeWithoutResult(status -> jdbc.update("""
-                UPDATE run_dispatch_reservations
-                SET state = 'CLOSED', updated_at = now()
-                WHERE reservation_id = ? AND generation = ? AND state = 'OPEN'
-                """, reservationId, expectedGeneration));
+        tx.executeWithoutResult(status -> {
+            applyLocalLockTimeout(DEFAULT_LOCK_TIMEOUT);
+            jdbc.update("""
+                    UPDATE run_dispatch_reservations
+                    SET state = 'CLOSED', updated_at = clock_timestamp()
+                    WHERE reservation_id = ? AND generation = ? AND state = 'OPEN'
+                    """, reservationId, expectedGeneration);
+        });
     }
 
     /**
      * 호출자의 admission 또는 cancel DB 트랜잭션 <b>안에서</b> 예약 행을 {@code FOR UPDATE}로 잠그고,
-     * 아직 {@code OPEN}·동일 세대·만료 전인지 검증한 뒤 {@code COMMITTED}로 확정한다.
-     * worker가 만료로 먼저 CLOSED 했으면 false를 돌려주고 호출자가 트랜잭션을 롤백한다.
+     * 잠금을 얻은 직후의 실제 DB wall clock({@code clock_timestamp()})으로 {@code OPEN}·동일 세대·미만료를 검증한 뒤
+     * {@code COMMITTED}로 확정한다. 성공 시 확정 시점의 DB wall clock을 돌려준다.
      */
-    public boolean commitInCurrentTransaction(ReservationFence fence) {
-        int updated = jdbc.update("""
+    public Optional<Instant> commitInCurrentTransactionReturningDbClock(ReservationFence fence) {
+        Optional<Reservation> locked = lockById(fence.reservationId());
+        if (locked.isEmpty()) {
+            return Optional.empty();
+        }
+        List<OffsetDateTime> committedAt = jdbc.queryForList("""
                 UPDATE run_dispatch_reservations
-                SET state = 'COMMITTED', wake_proven_at = now(), updated_at = now()
+                SET state = 'COMMITTED', wake_proven_at = clock_timestamp(), updated_at = clock_timestamp()
                 WHERE reservation_id = ? AND operation = ? AND run_id = ? AND generation = ?
-                  AND state = 'OPEN' AND commit_expires_at > now()
-                """, fence.reservationId(), fence.operation().name(), fence.runId(), fence.generation());
-        return updated == 1;
+                  AND state = 'OPEN' AND commit_expires_at > clock_timestamp()
+                RETURNING wake_proven_at
+                """, OffsetDateTime.class,
+                fence.reservationId(), fence.operation().name(), fence.runId(), fence.generation());
+        if (committedAt.size() != 1 || committedAt.get(0) == null) {
+            return Optional.empty();
+        }
+        return Optional.of(committedAt.get(0).toInstant().truncatedTo(ChronoUnit.MICROS));
+    }
+
+    public boolean commitInCurrentTransaction(ReservationFence fence) {
+        return commitInCurrentTransactionReturningDbClock(fence).isPresent();
     }
 
     /**
      * worker 진입 시 DB 예약 행을 {@code FOR UPDATE}로 직렬화 검사한다.
-     * <ul>
-     *   <li>행 없음·세대 불일치·CLOSED → {@link WorkerInspectionOutcome#CLOSED_OR_STALE_ACK}</li>
-     *   <li>COMMITTED(동일 세대) → {@link WorkerInspectionOutcome#COMMITTED}</li>
-     *   <li>OPEN(동일 세대) & 만료 전 → {@link WorkerInspectionOutcome#STILL_OPEN_RETRY} (503)</li>
-     *   <li>OPEN(동일 세대) & 만료 경과 → 원자적으로 CLOSED 전환 뒤 {@link WorkerInspectionOutcome#CLOSED_OR_STALE_ACK} (200)</li>
-     * </ul>
+     * 잠금 획득 후 실제 DB wall clock({@code clock_timestamp()})으로 만료 여부를 판정한다.
      */
     public WorkerInspection inspectForWorker(RunWakePayload payload) {
         return tx.execute(status -> {
+            applyLocalLockTimeout(DEFAULT_LOCK_TIMEOUT);
             Optional<Reservation> locked = lockById(payload.reservationId());
             if (locked.isEmpty()) {
                 return new WorkerInspection(WorkerInspectionOutcome.CLOSED_OR_STALE_ACK, null, payload.operation());
@@ -236,14 +301,14 @@ public class RunDispatchReservationStore {
             if (row.state() == State.CLOSED) {
                 return new WorkerInspection(WorkerInspectionOutcome.CLOSED_OR_STALE_ACK, row.runId(), row.operation());
             }
-            // state == OPEN
+            // state == OPEN: 잠금 획득 이후 실제 DB wall clock으로 만료 여부를 확인한다.
             if (isOpenNotExpired(row.reservationId())) {
                 return new WorkerInspection(WorkerInspectionOutcome.STILL_OPEN_RETRY, row.runId(), row.operation());
             }
             // commit window 만료: 이제 어떠한 지연 admission 트랜잭션도 이 세대로 커밋할 수 없다.
             jdbc.update("""
                     UPDATE run_dispatch_reservations
-                    SET state = 'CLOSED', updated_at = now()
+                    SET state = 'CLOSED', updated_at = clock_timestamp()
                     WHERE reservation_id = ? AND generation = ? AND state = 'OPEN'
                     """, row.reservationId(), row.generation());
             return new WorkerInspection(WorkerInspectionOutcome.CLOSED_OR_STALE_ACK, row.runId(), row.operation());
@@ -264,6 +329,12 @@ public class RunDispatchReservationStore {
         return Boolean.TRUE.equals(exists);
     }
 
+    private void lockUserQuota(long userId) {
+        jdbc.query(
+                "SELECT pg_advisory_xact_lock(hashtextextended('proovy:rdr:user:' || CAST(? AS text), 0))",
+                rs -> null, userId);
+    }
+
     private Optional<Reservation> lockByBinding(RunWakeOperation operation, String bindingKey) {
         return jdbc.query("""
                 SELECT reservation_id, operation, binding_key, user_id, run_id, request_fingerprint,
@@ -280,7 +351,7 @@ public class RunDispatchReservationStore {
 
     private boolean isOpenNotExpired(UUID reservationId) {
         Boolean live = jdbc.queryForObject("""
-                SELECT state = 'OPEN' AND commit_expires_at > now()
+                SELECT state = 'OPEN' AND commit_expires_at > clock_timestamp()
                 FROM run_dispatch_reservations WHERE reservation_id = ?
                 """, Boolean.class, reservationId);
         return Boolean.TRUE.equals(live);
@@ -289,7 +360,7 @@ public class RunDispatchReservationStore {
     private int countOpenForUser(long userId) {
         Integer count = jdbc.queryForObject("""
                 SELECT count(*) FROM run_dispatch_reservations
-                WHERE user_id = ? AND state = 'OPEN' AND commit_expires_at > now()
+                WHERE user_id = ? AND state = 'OPEN' AND commit_expires_at > clock_timestamp()
                 """, Integer.class, userId);
         return count == null ? 0 : count;
     }

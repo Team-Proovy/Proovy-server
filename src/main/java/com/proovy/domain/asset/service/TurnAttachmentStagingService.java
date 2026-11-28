@@ -136,6 +136,38 @@ public class TurnAttachmentStagingService {
     }
 
     /**
+     * 사전 커밋 wake 예약 전(큐 호출 전) 읽기 전용 첨부 귀속 가능 여부 검사.
+     * {@link #bindToRun}과 동일한 소유자·노트·미귀속·미만료·ACTIVE TURN_ATTACHMENT 조건을 검사해 부적격 요청의 큐 생성을 막는다.
+     */
+    public void requireBindableReadOnly(long userId, long noteId, List<UUID> attachmentIds) {
+        if (attachmentIds == null || attachmentIds.isEmpty()) {
+            return;
+        }
+        for (UUID attachmentId : attachmentIds) {
+            Boolean bindable = jdbc.queryForObject("""
+                    SELECT EXISTS (
+                        SELECT 1
+                        FROM turn_attachment_staging s
+                        JOIN assets a ON s.asset_id = a.id
+                        WHERE s.attachment_id = ?
+                          AND s.user_id = ?
+                          AND s.note_id = ?
+                          AND s.bound_run_id IS NULL
+                          AND s.bound_at IS NULL
+                          AND s.expires_at > clock_timestamp()
+                          AND a.user_id = ?
+                          AND a.note_id = ?
+                          AND a.status = 'ACTIVE'
+                          AND a.purpose = 'TURN_ATTACHMENT'
+                    )
+                    """, Boolean.class, attachmentId, userId, noteId, userId, noteId);
+            if (!Boolean.TRUE.equals(bindable)) {
+                throw new BusinessException(ErrorCode.RUN4221);
+            }
+        }
+    }
+
+    /**
      * 같은 접수 트랜잭션 안에서 미귀속·미만료 {@code TURN_ATTACHMENT}들을 현재 run/userMessage에 원자적으로 귀속시킨다.
      */
     public void bindToRun(
