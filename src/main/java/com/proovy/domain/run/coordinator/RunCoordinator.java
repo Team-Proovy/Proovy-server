@@ -3,9 +3,11 @@ package com.proovy.domain.run.coordinator;
 import com.proovy.domain.run.coordinator.RunClaimStore.StaleRun;
 import com.proovy.domain.run.coordinator.RunExecution.Mode;
 import com.proovy.domain.run.coordinator.RunExecution.StopReason;
+import com.proovy.domain.run.dispatch.RunRuntimeCleanupService;
 import com.proovy.domain.run.terminal.RunTerminalService;
 import com.proovy.domain.run.terminal.TerminalSettlement;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.Collection;
 import java.util.List;
 import java.util.Map;
@@ -78,6 +80,7 @@ public class RunCoordinator implements SmartLifecycle {
     private final RunExecution.Dependencies dependencies;
     private final RunCoordinatorMetrics metrics;
     private final boolean pollingEnabled;
+    private final RunRuntimeCleanupService runtimeCleanupService;
     private final String owner;
     private final Semaphore slots;
     private final Map<UUID, RunExecution> executions = new ConcurrentHashMap<>();
@@ -95,17 +98,24 @@ public class RunCoordinator implements SmartLifecycle {
 
     RunCoordinator(RunCoordinatorProperties properties, RunClaimStore claims, RunTerminalService terminals,
             RunExecution.Dependencies dependencies, RunCoordinatorMetrics metrics) {
-        this(properties, claims, terminals, dependencies, metrics, true);
+        this(properties, claims, terminals, dependencies, metrics, true, null);
     }
 
     RunCoordinator(RunCoordinatorProperties properties, RunClaimStore claims, RunTerminalService terminals,
             RunExecution.Dependencies dependencies, RunCoordinatorMetrics metrics, boolean pollingEnabled) {
+        this(properties, claims, terminals, dependencies, metrics, pollingEnabled, null);
+    }
+
+    RunCoordinator(RunCoordinatorProperties properties, RunClaimStore claims, RunTerminalService terminals,
+            RunExecution.Dependencies dependencies, RunCoordinatorMetrics metrics, boolean pollingEnabled,
+            RunRuntimeCleanupService runtimeCleanupService) {
         this.properties = properties;
         this.claims = claims;
         this.terminals = terminals;
         this.dependencies = dependencies;
         this.metrics = metrics;
         this.pollingEnabled = pollingEnabled;
+        this.runtimeCleanupService = runtimeCleanupService;
         this.owner = dependencies.owner();
         this.slots = new Semaphore(properties.maxConcurrentRuns());
         metrics.gauges(executions::size, properties.maxConcurrentRuns(), () -> leader.get() ? 1 : 0);
@@ -393,6 +403,15 @@ public class RunCoordinator implements SmartLifecycle {
             } catch (RuntimeException e) {
                 metrics.error("deadline");
                 log.warn("deadline expiry failed: runId={}, cause={}", runId, e.getClass().getSimpleName());
+            }
+        }
+        // local-poll 모드에서는 리더의 주기 sweep이 기한 도래한 Brain runtime cleanup outbox도 자동 소비한다.
+        if (runtimeCleanupService != null && running.get()) {
+            try {
+                runtimeCleanupService.drainDueCleanups(DEADLINE_BATCH, Instant.now().plusSeconds(2));
+            } catch (RuntimeException e) {
+                metrics.error("runtime_cleanup");
+                log.warn("runtime cleanup drain failed: cause={}", e.getClass().getSimpleName());
             }
         }
     }

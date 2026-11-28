@@ -1,6 +1,7 @@
 package com.proovy.domain.run.coordinator;
 
 import com.proovy.domain.run.dispatch.RunDispatchProperties;
+import com.proovy.domain.run.dispatch.RunRuntimeCleanupService;
 import com.proovy.domain.run.event.RunEventStore;
 import com.proovy.domain.run.repository.AiRunRepository;
 import com.proovy.domain.run.snapshot.RunAssetAccess;
@@ -48,7 +49,8 @@ public class RunCoordinatorConfig {
     public RunCoordinator runCoordinator(RunCoordinatorProperties properties, RunClaimStore claims,
             ObjectProvider<BrainRunClient> brain, RunEventStore events, RunTerminalService terminals,
             AiRunRepository runs, RunAssetAccessProvider access, ObjectProvider<MeterRegistry> registry,
-            ObjectProvider<RunDispatchProperties> dispatchProperties) {
+            ObjectProvider<RunDispatchProperties> dispatchProperties,
+            ObjectProvider<RunRuntimeCleanupService> runtimeCleanupService) {
         BrainRunClient client = brain.getIfAvailable();
         if (client == null) {
             throw new IllegalStateException(
@@ -61,7 +63,8 @@ public class RunCoordinatorConfig {
                 access, properties, metrics, owner, Clock.systemUTC());
         RunDispatchProperties dispatch = dispatchProperties.getIfAvailable();
         boolean pollingEnabled = dispatch == null || !dispatch.isCloudTasks();
-        return new RunCoordinator(properties, claims, terminals, dependencies, metrics, pollingEnabled);
+        return new RunCoordinator(properties, claims, terminals, dependencies, metrics, pollingEnabled,
+                runtimeCleanupService == null ? null : runtimeCleanupService.getIfAvailable());
     }
 
     /** host 이름(허용 문자만, 60자) + 무작위 접미사. 재시작마다 달라 이전 프로세스의 lease와 구별된다. */

@@ -180,20 +180,25 @@ public class InternalRunWorkerService {
     }
 
     /**
-     * Note/User hard-delete cascade로 {@code ai_runs}가 제거된 경우의 ACK 경계 처리(Slice B P1#3 보강):
+     * Note/User hard-delete cascade로 {@code ai_runs}가 제거된 경우의 ACK 경계 처리(Slice B3 P1#2):
      * V12 {@code BEFORE DELETE ON ai_runs} 트리거가 {@code attempt >= 1} run을 cascade 바깥
-     * {@code run_runtime_cleanup_outbox}에 보존한다. 미완료 outbox 행이 있으면 즉시 Brain cleanup을 한 번 시도하고,
-     * 내구 기록이 확인되므로(또는 attempt=0 삭제로 대상이 없으므로) 무한 고아 503 루프 없이 ACK한다.
+     * {@code run_runtime_cleanup_outbox}에 보존한다. 미완료 outbox 행이 있으면 기존 영속 wake 안에서
+     * {@link RunRuntimeCleanupService#tryCleanupRun}을 구동하고, 아직 기한 미도래(비terminal 삭제의 deadline 대기)나
+     * {@code PROTECTED}/장애면 503으로 재시도해 수동 /repair 없이도 끝까지 Brain cleanup을 완료한다.
      */
     private WakeHttpResult ackDeletedRunWithCleanupHandoff(UUID runId) {
         try {
             if (runtimeCleanupService != null && runtimeCleanupService.hasDurableCleanupRecord(runId)) {
                 if (runtimeCleanupService.hasPendingCleanupRecord(runId)) {
                     RunRuntimeCleanupService.RunCleanupResult res = runtimeCleanupService.tryCleanupRun(runId);
-                    if (res == RunRuntimeCleanupService.RunCleanupResult.COMPLETED) {
-                        return new WakeHttpResult(HttpStatus.OK, "DELETED_CLEANUP_COMPLETED", runId);
-                    }
-                    return new WakeHttpResult(HttpStatus.OK, "DELETED_CLEANUP_HANDED_OFF", runId);
+                    return switch (res) {
+                        case COMPLETED, ALREADY_COMPLETED ->
+                                new WakeHttpResult(HttpStatus.OK, "DELETED_CLEANUP_COMPLETED", runId);
+                        case NOT_DUE_YET ->
+                                new WakeHttpResult(HttpStatus.SERVICE_UNAVAILABLE, "DELETED_CLEANUP_NOT_DUE_RETRY", runId);
+                        case DEFERRED ->
+                                new WakeHttpResult(HttpStatus.SERVICE_UNAVAILABLE, "DELETED_CLEANUP_DEFERRED_RETRY", runId);
+                    };
                 }
                 return new WakeHttpResult(HttpStatus.OK, "DELETED_CLEANUP_ALREADY_COMPLETED", runId);
             }
@@ -206,9 +211,10 @@ public class InternalRunWorkerService {
     }
 
     /**
-     * terminal ACK 경계 불변식(P1#3): {@code attempt >= 1}인 terminal run은 {@code runtime_cleanup_at}과
-     * cascade 독립 {@code run_runtime_cleanup_outbox} 기록이 모두 확인될 때만 200 OK를 반환한다.
-     * 누락 시 멱등 복구를 시도하고, 실패하면 503을 반환해 wake를 유지한다.
+     * terminal ACK 경계 불변식(P1#3 / Slice B3 P1#2): {@code attempt >= 1}인 terminal run은
+     * {@code runtime_cleanup_at}과 cascade 독립 {@code run_runtime_cleanup_outbox} 기록을 검증·복구한 뒤,
+     * 미완료 outbox가 남아 있으면 기존 영속 wake 안에서 실제 Brain cleanup 소비를 구동한다.
+     * {@code PROTECTED}/장애/미도래면 503을 반환해 수동 /repair 없이도 Cloud Tasks 재시도로 자동 수렴한다.
      */
     private WakeHttpResult ackTerminalWithCleanupHandoff(UUID runId, RunSnapshotRow row, String okOutcome) {
         boolean needsHandoff = row.attempt() >= 1 && (!row.runtimeCleanupReserved()
@@ -237,6 +243,14 @@ public class InternalRunWorkerService {
             if (stillMissing) {
                 return new WakeHttpResult(HttpStatus.SERVICE_UNAVAILABLE, "CLEANUP_HANDOFF_RETRY", runId);
             }
+        }
+        if (row.attempt() >= 1 && runtimeCleanupService != null && runtimeCleanupService.hasPendingCleanupRecord(runId)) {
+            RunRuntimeCleanupService.RunCleanupResult res = runtimeCleanupService.tryCleanupRun(runId);
+            return switch (res) {
+                case COMPLETED, ALREADY_COMPLETED -> new WakeHttpResult(HttpStatus.OK, okOutcome, runId);
+                case NOT_DUE_YET -> new WakeHttpResult(HttpStatus.SERVICE_UNAVAILABLE, "CLEANUP_NOT_DUE_RETRY", runId);
+                case DEFERRED -> new WakeHttpResult(HttpStatus.SERVICE_UNAVAILABLE, "CLEANUP_DEFERRED_RETRY", runId);
+            };
         }
         return new WakeHttpResult(HttpStatus.OK, okOutcome, runId);
     }

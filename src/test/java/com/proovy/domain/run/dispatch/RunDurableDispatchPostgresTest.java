@@ -1261,9 +1261,10 @@ class RunDurableDispatchPostgresTest {
         assertThat(runRow(admitted.runId()).get("status")).isEqualTo("COMPLETED");
         assertThat(runRow(admitted.runId()).get("runtime_cleanup_at")).isNotNull();
 
-        // 2) terminal 직후 cleanup 인계가 누락된 상태(attempt=1, runtime_cleanup_at=NULL) + DB 장애 주입 시
+        // 2) terminal 직후 cleanup 인계가 누락된 상태(attempt=1, runtime_cleanup_at=NULL, outbox 없음) + DB 장애 주입 시
         //    워커는 절대 200으로 삼키지 않고 503을 반환해 재시도를 유지한다.
         jdbc.update("UPDATE ai_runs SET runtime_cleanup_at = NULL WHERE run_id = ?", admitted.runId());
+        jdbc.update("DELETE FROM run_runtime_cleanup_outbox WHERE run_id = ?", admitted.runId());
         RunClaimStore failingClaimStore = new RunClaimStore(jdbc, tx) {
             @Override
             public boolean reserveRuntimeCleanup(UUID runId, Duration delay) {
@@ -1419,7 +1420,7 @@ class RunDurableDispatchPostgresTest {
     }
 
     @Test
-    @DisplayName("Slice B P1-a: lease 만료 후 아직 새 소유자 인수 전이라도 만료된 구 소유자는 Server 실패를 확정할 수 없다")
+    @DisplayName("Slice B3 P1#1: lease 만료 후 늦은 heartbeat가 소유권을 되살릴 수 없으며 만료 구 소유자의 Server 실패도 거부된다")
     void expiredLeaseOwnerBeforeTakeoverCannotWriteServerFailure() throws Exception {
         long user = newUser();
         String reqId = UUID.randomUUID().toString();
@@ -1435,13 +1436,20 @@ class RunDurableDispatchPostgresTest {
         jdbc.update("UPDATE ai_runs SET lease_expires_at = clock_timestamp() - interval '1 second' WHERE run_id = ?",
                 admitted.runId());
 
+        // 1) 만료 직후 구 소유자의 늦은 heartbeat를 먼저 시도해도 절대 lease를 되살릴 수 없다(false)
+        assertThat(claimStore.heartbeat(claim.claim(), "worker-expired", Duration.ofSeconds(30))).isFalse();
+        assertThat(jdbc.queryForObject(
+                "SELECT lease_expires_at <= clock_timestamp() FROM ai_runs WHERE run_id = ?",
+                Boolean.class, admitted.runId())).isTrue();
+
+        // 2) 이어지는 구 소유자의 failByServer도 STALE_FENCE로 거부된다
         TerminalSettlement rejected = terminalService.failByServer(
                 admitted.runId(), 1, fence, "worker-expired", RunFailureCode.PROVIDER_ERROR, true);
         assertThat(rejected.outcome()).isEqualTo(TerminalSettlement.Outcome.STALE_FENCE);
         assertThat(runRow(admitted.runId()).get("status")).isEqualTo("RUNNING");
         assertThat(runtimeCleanupService.hasDurableCleanupRecord(admitted.runId())).isFalse();
 
-        // 뒤따르는 wake가 정상 인수해 COMPLETED로 수습한다
+        // 3) 뒤따르는 wake가 동일 attempt·fence로 정상 인수해 COMPLETED로 수습한다
         HttpResponse<String> recovered = postWake(wake, WORKER_TOKEN);
         assertThat(recovered.statusCode()).isEqualTo(200);
         assertThat(runRow(admitted.runId()).get("status")).isEqualTo("COMPLETED");
@@ -1497,47 +1505,84 @@ class RunDurableDispatchPostgresTest {
     }
 
     @Test
-    @DisplayName("Slice B P1-c: Note 삭제 cascade 후에도 attempt>=1 run은 cascade 독립 outbox에 보존되고 실제 Brain cleanup 소비자가 정리한다")
+    @DisplayName("Slice B3 P1#2: 활성 Note cascade 삭제는 deadline 전 이른 NOOP 완료를 차단하고, PROTECTED·지연 cleanup은 수동 /repair 없이 기존 영속 wake 및 2.39 API로 자동 완료된다")
     void noteDeleteCascadePreservesDurableCleanupOutboxAndConsumerDrainsBrainCleanup() throws Exception {
-        // 1) attempt=1인 run을 생성·claim한 뒤 Note hard-delete cascade 수행
+        // 1) attempt=1인 활성 RUNNING run을 Note hard-delete cascade로 삭제
         long user1 = newUser();
         RunAdmission claimedRun = admit(user1, UUID.randomUUID().toString());
         RunWakePayload claimedWake = queue.createCalls().get(queue.createCalls().size() - 1).payload();
         long noteId1 = ((Number) runRow(claimedRun.runId()).get("note_id")).longValue();
-        assertThat(claimStore.claimById(claimedRun.runId(), "w-del", "fence-del-" + UUID.randomUUID(),
+        String fence1 = "fence-del-" + UUID.randomUUID();
+        assertThat(claimStore.claimById(claimedRun.runId(), "w-del", fence1,
                 Duration.ofSeconds(30), Duration.ZERO, 2).outcome())
                 .isEqualTo(RunClaimStore.ClaimByIdOutcome.CLAIMED);
 
-        // 기존 Note hard-delete(FK cascade)
         jdbc.update("DELETE FROM notes WHERE note_id = ?", noteId1);
         assertThat(jdbc.queryForObject("SELECT count(*) FROM ai_runs WHERE run_id = ?",
                 Long.class, claimedRun.runId())).isZero();
-        // BEFORE DELETE 트리거가 cascade 바깥 run_runtime_cleanup_outbox에 내구 보존
-        assertThat(runtimeCleanupService.hasDurableCleanupRecord(claimedRun.runId())).isTrue();
+
+        // BEFORE DELETE 트리거가 source_terminal=FALSE + 불변 request_deadline_at + fence_token을 cascade 바깥에 보존
+        Map<String, Object> outbox = jdbc.queryForMap(
+                "SELECT source_terminal, attempt, fence_token, request_deadline_at, available_at, completed_at "
+                        + "FROM run_runtime_cleanup_outbox WHERE run_id = ?", claimedRun.runId());
+        assertThat(outbox.get("source_terminal")).isEqualTo(false);
+        assertThat(outbox.get("attempt")).isEqualTo(1);
+        assertThat(outbox.get("fence_token")).isEqualTo(fence1);
+        assertThat(outbox.get("request_deadline_at")).isNotNull();
+        assertThat(outbox.get("completed_at")).isNull();
+
+        // request_deadline_at 전에는 Brain이 noop을 반환할 수 있는 상태라도 절대 /cleanup을 조기 호출하거나 완료 처리하지 않는다(503 재시도)
+        brain.cleanupOutcome(claimedRun.runId().toString(), "noop");
+        int cleanupCallsBefore = brain.cleanupCalls().size();
+        HttpResponse<String> tooEarly = postWake(claimedWake, WORKER_TOKEN);
+        assertThat(tooEarly.statusCode()).isEqualTo(503);
+        assertThat(tooEarly.body()).contains("DELETED_CLEANUP_NOT_DUE_RETRY");
+        assertThat(brain.cleanupCalls()).hasSize(cleanupCallsBefore);
         assertThat(runtimeCleanupService.hasPendingCleanupRecord(claimedRun.runId())).isTrue();
 
-        // Brain이 아직 protected를 응답하면 outbox를 유지(attempts=1)한 채 워커는 무한 503 고아 루프 없이 200 ACK
+        // request_deadline_at 경과 뒤: Brain이 protected면 수동 /repair 없이 기존 영속 wake가 503으로 재시도를 유지한다
+        jdbc.update("""
+                UPDATE run_runtime_cleanup_outbox
+                SET request_deadline_at = clock_timestamp() - interval '1 second',
+                    available_at = clock_timestamp() - interval '1 second'
+                WHERE run_id = ?
+                """, claimedRun.runId());
         brain.cleanupOutcome(claimedRun.runId().toString(), "protected");
-        HttpResponse<String> handedOff = postWake(claimedWake, WORKER_TOKEN);
-        assertThat(handedOff.statusCode()).isEqualTo(200);
-        assertThat(handedOff.body()).contains("DELETED_CLEANUP_HANDED_OFF");
+        HttpResponse<String> deferredWake = postWake(claimedWake, WORKER_TOKEN);
+        assertThat(deferredWake.statusCode()).isEqualTo(503);
+        assertThat(deferredWake.body()).contains("DELETED_CLEANUP_DEFERRED_RETRY");
         assertThat(runtimeCleanupService.hasPendingCleanupRecord(claimedRun.runId())).isTrue();
 
-        // Brain이 cleaned를 응답할 준비가 되고 backoff가 지나면 /runs/repair(소비자)가 실제 Brain /cleanup 호출 후 완료 표시
+        // 백오프 만료 뒤 Brain이 cleaned를 답하면 동일 영속 wake 재전달(수동 /repair 없음)만으로 완료·200 ACK된다
         brain.cleanupOutcome(claimedRun.runId().toString(), "cleaned");
         jdbc.update("UPDATE run_runtime_cleanup_outbox SET available_at = clock_timestamp() - interval '1 second' WHERE run_id = ?",
                 claimedRun.runId());
-        HttpRequest repairReq = HttpRequest.newBuilder()
-                .uri(URI.create("http://127.0.0.1:" + port + "/internal/v1/worker/runs/repair"))
-                .header("Authorization", "Bearer " + REPAIR_TOKEN)
-                .POST(HttpRequest.BodyPublishers.noBody())
-                .build();
-        HttpResponse<String> repairResp = http.send(repairReq, HttpResponse.BodyHandlers.ofString());
-        assertThat(repairResp.statusCode()).isEqualTo(200);
+        HttpResponse<String> completedWake = postWake(claimedWake, WORKER_TOKEN);
+        assertThat(completedWake.statusCode()).isEqualTo(200);
+        assertThat(completedWake.body()).contains("DELETED_CLEANUP_COMPLETED");
         assertThat(runtimeCleanupService.hasPendingCleanupRecord(claimedRun.runId())).isFalse();
         assertThat(brain.cleanupCalls()).contains(claimedRun.runId().toString());
 
-        // 2) attempt=0(PENDING) run은 Note 삭제 시 Brain cleanup outbox를 만들지 않고 200 DELETED_NO_CLEANUP ACK
+        // 2) 정상 terminal run에서도 PROTECTED 시 영속 wake가 503을 유지하다 재전달로 완료되며,
+        //    Task 2.39 MaintenanceJobRunner 통합용 유한 예산 API(drainDueCleanups(limit, deadline))도 미래 항목을 소비한다
+        RunAdmission termRun = admit(newUser(), UUID.randomUUID().toString());
+        RunWakePayload termWake = queue.createCalls().get(queue.createCalls().size() - 1).payload();
+        brain.cleanupOutcome(termRun.runId().toString(), "protected");
+        HttpResponse<String> termProtected = postWake(termWake, WORKER_TOKEN);
+        assertThat(termProtected.statusCode()).isEqualTo(503);
+        assertThat(termProtected.body()).contains("CLEANUP_DEFERRED_RETRY");
+        assertThat(runRow(termRun.runId()).get("status")).isEqualTo("COMPLETED");
+        assertThat(runtimeCleanupService.hasPendingCleanupRecord(termRun.runId())).isTrue();
+
+        // 2.39 MaintenanceJobRunner 통합 소비자 API로 백오프 지난 행 자동 소비 검증
+        brain.cleanupOutcome(termRun.runId().toString(), "cleaned");
+        jdbc.update("UPDATE run_runtime_cleanup_outbox SET available_at = clock_timestamp() - interval '1 second' WHERE run_id = ?",
+                termRun.runId());
+        assertThat(runtimeCleanupService.drainDueCleanups(10, Instant.now().plusSeconds(5))).isGreaterThanOrEqualTo(1);
+        assertThat(runtimeCleanupService.hasPendingCleanupRecord(termRun.runId())).isFalse();
+        assertThat(postWake(termWake, WORKER_TOKEN).statusCode()).isEqualTo(200);
+
+        // 3) attempt=0(PENDING) run은 Note 삭제 시 Brain cleanup outbox를 만들지 않고 200 DELETED_NO_CLEANUP ACK
         long user2 = newUser();
         RunAdmission pendingRun = admit(user2, UUID.randomUUID().toString());
         RunWakePayload pendingWake = queue.createCalls().get(queue.createCalls().size() - 1).payload();

@@ -42,14 +42,20 @@ CREATE INDEX idx_rdr_run_op
 -- =====================================================================
 -- notes/users FK ON DELETE CASCADE로 ai_runs가 제거되더라도 attempt >= 1인 run의
 -- Brain runtime cleanup 대상이 유실되지 않도록 cascade 바깥에 내구 기록한다.
+-- source_terminal=FALSE(활성 run 삭제)는 불변 request_deadline_at·attempt·fence_token을 보존하고
+-- request_deadline_at 이후로 cleanup 가능 시각을 보수적으로 지연해 이른 NOOP 완료를 차단한다.
 CREATE TABLE run_runtime_cleanup_outbox (
-    run_id       UUID         PRIMARY KEY,
-    available_at TIMESTAMPTZ  NOT NULL DEFAULT clock_timestamp(),
-    attempts     INTEGER      NOT NULL DEFAULT 0 CONSTRAINT ck_rrco_attempts CHECK (attempts >= 0),
-    last_error   VARCHAR(256),
-    completed_at TIMESTAMPTZ,
-    created_at   TIMESTAMPTZ  NOT NULL DEFAULT clock_timestamp(),
-    updated_at   TIMESTAMPTZ  NOT NULL DEFAULT clock_timestamp()
+    run_id              UUID         PRIMARY KEY,
+    source_terminal     BOOLEAN      NOT NULL DEFAULT TRUE,
+    request_deadline_at TIMESTAMPTZ,
+    attempt             INTEGER      NOT NULL DEFAULT 1 CONSTRAINT ck_rrco_attempt CHECK (attempt >= 1),
+    fence_token         VARCHAR(128),
+    available_at        TIMESTAMPTZ  NOT NULL DEFAULT clock_timestamp(),
+    attempts            INTEGER      NOT NULL DEFAULT 0 CONSTRAINT ck_rrco_attempts CHECK (attempts >= 0),
+    last_error          VARCHAR(256),
+    completed_at        TIMESTAMPTZ,
+    created_at          TIMESTAMPTZ  NOT NULL DEFAULT clock_timestamp(),
+    updated_at          TIMESTAMPTZ  NOT NULL DEFAULT clock_timestamp()
 );
 
 CREATE INDEX idx_rrco_pending
@@ -58,12 +64,28 @@ CREATE INDEX idx_rrco_pending
 
 CREATE FUNCTION ai_runs_preserve_runtime_cleanup_on_delete() RETURNS trigger
 LANGUAGE plpgsql AS $$
+DECLARE
+    is_terminal BOOLEAN;
+    ready_at    TIMESTAMPTZ;
 BEGIN
     IF OLD.attempt >= 1 THEN
-        INSERT INTO run_runtime_cleanup_outbox (run_id, available_at, created_at, updated_at)
+        is_terminal := OLD.status IN ('COMPLETED', 'FAILED', 'CANCELED');
+        IF is_terminal THEN
+            ready_at := COALESCE(OLD.runtime_cleanup_at, clock_timestamp());
+        ELSE
+            -- 활성 run의 cascade 삭제: 아직 메모리 snapshot을 쥔 워커가 deadline 전에 POST할 수 있으므로
+            -- 불변 request_deadline_at 이후로 cleanup 가능 시각을 보수적으로 지연한다.
+            ready_at := GREATEST(clock_timestamp(), COALESCE(OLD.request_deadline_at, clock_timestamp()));
+        END IF;
+        INSERT INTO run_runtime_cleanup_outbox
+            (run_id, source_terminal, request_deadline_at, attempt, fence_token, available_at, created_at, updated_at)
         VALUES (
             OLD.run_id,
-            COALESCE(OLD.runtime_cleanup_at, clock_timestamp()),
+            is_terminal,
+            OLD.request_deadline_at,
+            OLD.attempt,
+            OLD.fence_token,
+            ready_at,
             clock_timestamp(),
             clock_timestamp()
         )

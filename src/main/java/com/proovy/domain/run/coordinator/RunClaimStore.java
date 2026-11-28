@@ -243,11 +243,19 @@ public class RunClaimStore {
         return taken.stream().findFirst();
     }
 
-    /** run lease·heartbeat 갱신. false면 이 attempt·fence·owner의 실행이 아니다(terminal·fence 교체·lease 인수). */
+    /**
+     * run lease·heartbeat 갱신(DB 실제 시계 기준 아직 살아 있는 lease만 갱신).
+     * 이미 만료된 lease를 늦은 heartbeat가 되살리지 못하도록 {@code lease_expires_at > clock_timestamp()}을
+     * 원자적으로 요구한다. false면 이 attempt·fence·owner의 활성 실행이 아니다.
+     */
     public boolean heartbeat(ClaimedRun run, String owner, Duration leaseTtl) {
         return jdbc.update("""
-                UPDATE ai_runs SET heartbeat_at = now(), lease_expires_at = now() + make_interval(secs => ?)
-                WHERE status IN ('RUNNING', 'RETRYING', 'CANCELING') AND
+                UPDATE ai_runs
+                SET heartbeat_at = clock_timestamp(),
+                    lease_expires_at = clock_timestamp() + make_interval(secs => ?)
+                WHERE status IN ('RUNNING', 'RETRYING', 'CANCELING')
+                  AND lease_expires_at > clock_timestamp()
+                  AND
                 """ + OWNED, seconds(leaseTtl), run.runId(), run.attempt(), run.fenceToken(), owner) == 1;
     }
 
@@ -302,8 +310,13 @@ public class RunClaimStore {
                       AND runtime_cleanup_at IS NULL
                     """, delaySecs, runId);
             int inserted = jdbc.update("""
-                    INSERT INTO run_runtime_cleanup_outbox (run_id, available_at, created_at, updated_at)
+                    INSERT INTO run_runtime_cleanup_outbox
+                        (run_id, source_terminal, request_deadline_at, attempt, fence_token, available_at, created_at, updated_at)
                     SELECT run_id,
+                           TRUE,
+                           request_deadline_at,
+                           attempt,
+                           fence_token,
                            COALESCE(runtime_cleanup_at, clock_timestamp() + make_interval(secs => ?)),
                            clock_timestamp(),
                            clock_timestamp()

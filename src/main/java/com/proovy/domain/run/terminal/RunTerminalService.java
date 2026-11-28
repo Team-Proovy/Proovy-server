@@ -560,10 +560,11 @@ public class RunTerminalService {
             return;
         }
         jdbc.update("""
-                INSERT INTO run_runtime_cleanup_outbox (run_id, available_at, created_at, updated_at)
-                VALUES (?, clock_timestamp() + make_interval(secs => ?), clock_timestamp(), clock_timestamp())
+                INSERT INTO run_runtime_cleanup_outbox
+                    (run_id, source_terminal, request_deadline_at, attempt, fence_token, available_at, created_at, updated_at)
+                VALUES (?, TRUE, ?, ?, ?, clock_timestamp() + make_interval(secs => ?), clock_timestamp(), clock_timestamp())
                 ON CONFLICT (run_id) DO NOTHING
-                """, run.runId(), cleanupDelaySeconds());
+                """, run.runId(), time(run.deadline()), run.attempt(), run.fenceToken(), cleanupDelaySeconds());
     }
 
     private double cleanupDelaySeconds() {
