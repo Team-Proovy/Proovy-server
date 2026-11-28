@@ -579,7 +579,116 @@ jobs:
               sys.exit(1)
           PY
 
-            # Verify existing Cloud Scheduler is PAUSED (or NOT_FOUND on first install before validated Job).
+            PRE_JOB_JSON="$(gcloud run jobs describe "${{ env.MAINTENANCE_JOB_NAME }}" \
+              --region="${{ env.GCP_REGION }}" \
+              --project="${{ steps.config.outputs.project_id }}" \
+              --format='json')"
+            printf '%s\n' "${PRE_JOB_JSON}" > "${PRE_JOB_SNAPSHOT}"
+
+            PRE_EXECS_JSON="$(gcloud run jobs executions list \
+              --job="${{ env.MAINTENANCE_JOB_NAME }}" \
+              --region="${{ env.GCP_REGION }}" \
+              --project="${{ steps.config.outputs.project_id }}" \
+              --format='json')"
+
+            JOB_INITIAL_INSTALL="$(python3 - "${{ env.MAINTENANCE_JOB_NAME }}" "${{ steps.config.outputs.server_sa_email }}" "${PRE_JOB_JSON}" "${PRE_EXECS_JSON}" <<'PY'
+          import json, os, sys
+
+          job_name, expected_sa, raw_text, execs_raw = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+          doc = json.loads(raw_text)
+          execs = json.loads(execs_raw)
+          if not isinstance(execs, list):
+              print(f"Expected JSON list from gcloud run jobs executions list for {job_name}", file=sys.stderr)
+              sys.exit(1)
+
+          meta = doc.get("metadata") or {}
+          if meta.get("name") != job_name:
+              print(f"Pre-provisioned maintenance job metadata.name={meta.get('name')!r}, expected {job_name!r}", file=sys.stderr)
+              sys.exit(1)
+          exec_spec = (((doc.get("spec") or {}).get("template") or {}).get("spec") or {})
+          task_spec = ((exec_spec.get("template") or {}).get("spec") or {})
+          containers = task_spec.get("containers")
+          if not isinstance(containers, list) or len(containers) != 1:
+              print(f"Unexpected v1 container list on pre-provisioned maintenance job {job_name}: {containers}", file=sys.stderr)
+              sys.exit(1)
+          sa_name = (task_spec.get("serviceAccountName") or "").strip()
+          if sa_name != expected_sa:
+              print(f"Pre-provisioned maintenance job serviceAccountName={sa_name!r}, expected {expected_sa!r}", file=sys.stderr)
+              sys.exit(1)
+
+          # Reject unsupported Job template features (volumes, volumeMounts, envFrom, non-secretKeyRef valueFrom)
+          # that gcloud run jobs update --set-env-vars/--set-secrets cannot safely round-trip on rollback.
+          c0 = containers[0]
+          if task_spec.get("volumes") or c0.get("volumeMounts") or c0.get("envFrom"):
+              print(
+                  f"Unsupported Maintenance Job template fields detected on {job_name} "
+                  f"(volumes/volumeMounts/envFrom cannot be safely round-tripped): "
+                  f"volumes={task_spec.get('volumes')}, volumeMounts={c0.get('volumeMounts')}, envFrom={c0.get('envFrom')}",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+          for entry in (c0.get("env") or []):
+              if "value" not in entry and isinstance(entry.get("valueFrom"), dict):
+                  if set(entry["valueFrom"].keys()) != {"secretKeyRef"}:
+                      print(f"Unsupported env valueFrom on {job_name}: {entry}", file=sys.stderr)
+                      sys.exit(1)
+
+          # Fail closed if ANY execution of the Maintenance Job is active, pending, or undrained
+          # (do not rely solely on status.latestCreatedExecution).
+          active_execs = []
+          for ex in execs:
+              ename = (ex.get("metadata") or {}).get("name") or "<unknown>"
+              st = ex.get("status") or {}
+              running = int(st.get("runningCount") or 0)
+              comp_time = str(st.get("completionTime") or "").strip()
+              completed = [c for c in (st.get("conditions") or []) if c.get("type") == "Completed"]
+              comp_state = completed[0].get("status") if len(completed) == 1 else None
+              if running > 0 or not comp_time or comp_state not in ("True", "False"):
+                  active_execs.append(f"{ename}(running={running},completed={comp_state},completionTime={comp_time or 'NONE'})")
+          if active_execs:
+              print(
+                  f"Active or undrained Maintenance Job execution(s) detected on {job_name}; drain all executions before deploy: {active_execs}",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+
+          status = doc.get("status") or {}
+          latest_exec = status.get("latestCreatedExecution") or {}
+          if latest_exec:
+              comp_status = str(latest_exec.get("completionStatus") or "").strip()
+              comp_ts = str(latest_exec.get("completionTimestamp") or "").strip()
+              create_ts = str(latest_exec.get("creationTimestamp") or "").strip()
+              terminal_statuses = {"EXECUTION_SUCCEEDED", "EXECUTION_FAILED", "EXECUTION_CANCELLED"}
+              if comp_status not in terminal_statuses or (create_ts and not comp_ts):
+                  print(
+                      f"Active or undrained Maintenance Job execution detected on {job_name}: {latest_exec}",
+                      file=sys.stderr,
+                  )
+                  sys.exit(1)
+
+          prev_image = (c0.get("image") or "").strip()
+          prev_gen = str(meta.get("generation") if meta.get("generation") is not None else "")
+          exec_count = int(status.get("executionCount") or 0)
+          is_initial_install = (prev_image == "us-docker.pkg.dev/cloudrun/container/hello") or (exec_count == 0 and len(execs) == 0)
+
+          gh_out = os.environ.get("GITHUB_OUTPUT")
+          if gh_out:
+              with open(gh_out, "a", encoding="utf-8") as fh:
+                  fh.write(f"prev_job_image={prev_image}\n")
+                  fh.write(f"prev_job_generation={prev_gen}\n")
+                  fh.write(f"job_initial_install={'true' if is_initial_install else 'false'}\n")
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary_path:
+              with open(summary_path, "a", encoding="utf-8") as fh:
+                  fh.write(
+                      f"- pre_deploy_maintenance_job: `{job_name}` (generation=`{prev_gen or 'UNKNOWN'}`, initial_install=`{'true' if is_initial_install else 'false'}`)\n"
+                      f"- pre_deploy_maintenance_job_image: `{prev_image or 'MISSING'}`\n"
+                  )
+          print("true" if is_initial_install else "false")
+          PY
+            )"
+
+            # Verify existing Cloud Scheduler is PAUSED; allow NOT_FOUND ONLY when initial install is proven above.
             SCHED_ERR_FILE="$(mktemp)"
             if SCHED_JSON="$(gcloud scheduler jobs describe "${{ env.MAINTENANCE_SCHEDULER_JOB_NAME }}" \
               --location="${{ env.GCP_REGION }}" \
@@ -601,69 +710,13 @@ jobs:
             else
               SCHED_ERR="$(<"${SCHED_ERR_FILE}")"
               rm -f "${SCHED_ERR_FILE}"
-              if [[ "$SCHED_ERR" == *"NOT_FOUND"* || "$SCHED_ERR" == *"not found"* || "$SCHED_ERR" == *"does not exist"* || "$SCHED_ERR" == *"404"* ]]; then
-                echo "Cloud Scheduler ${{ env.MAINTENANCE_SCHEDULER_JOB_NAME }} not yet created (first-install deferred state); proceeding."
+              if [[ "$JOB_INITIAL_INSTALL" == "true" && ( "$SCHED_ERR" == *"NOT_FOUND"* || "$SCHED_ERR" == *"not found"* || "$SCHED_ERR" == *"does not exist"* || "$SCHED_ERR" == *"404"* ) ]]; then
+                echo "Cloud Scheduler ${{ env.MAINTENANCE_SCHEDULER_JOB_NAME }} not yet created on proven initial install; proceeding."
               else
-                echo "::error::Failed to verify Cloud Scheduler pause state for ${{ env.MAINTENANCE_SCHEDULER_JOB_NAME }}: ${SCHED_ERR}"
+                echo "::error::Cloud Scheduler ${{ env.MAINTENANCE_SCHEDULER_JOB_NAME }} missing or unreadable on non-initial Job (initial_install=${JOB_INITIAL_INSTALL}): ${SCHED_ERR}"
                 exit 1
               fi
             fi
-
-            PRE_JOB_JSON="$(gcloud run jobs describe "${{ env.MAINTENANCE_JOB_NAME }}" \
-              --region="${{ env.GCP_REGION }}" \
-              --project="${{ steps.config.outputs.project_id }}" \
-              --format='json')"
-            printf '%s\n' "${PRE_JOB_JSON}" > "${PRE_JOB_SNAPSHOT}"
-
-            python3 - "${{ env.MAINTENANCE_JOB_NAME }}" "${{ steps.config.outputs.server_sa_email }}" "${PRE_JOB_JSON}" <<'PY'
-          import json, os, sys
-
-          job_name, expected_sa, raw_text = sys.argv[1], sys.argv[2], sys.argv[3]
-          doc = json.loads(raw_text)
-          meta = doc.get("metadata") or {}
-          if meta.get("name") != job_name:
-              print(f"Pre-provisioned maintenance job metadata.name={meta.get('name')!r}, expected {job_name!r}", file=sys.stderr)
-              sys.exit(1)
-          exec_spec = (((doc.get("spec") or {}).get("template") or {}).get("spec") or {})
-          task_spec = ((exec_spec.get("template") or {}).get("spec") or {})
-          containers = task_spec.get("containers")
-          if not isinstance(containers, list) or len(containers) != 1:
-              print(f"Unexpected v1 container list on pre-provisioned maintenance job {job_name}: {containers}", file=sys.stderr)
-              sys.exit(1)
-          sa_name = (task_spec.get("serviceAccountName") or "").strip()
-          if sa_name != expected_sa:
-              print(f"Pre-provisioned maintenance job serviceAccountName={sa_name!r}, expected {expected_sa!r}", file=sys.stderr)
-              sys.exit(1)
-
-          # Fail closed if the latest Maintenance Job execution is still running/pending/unterminated.
-          latest_exec = (doc.get("status") or {}).get("latestCreatedExecution") or {}
-          if latest_exec:
-              comp_status = str(latest_exec.get("completionStatus") or "").strip()
-              comp_ts = str(latest_exec.get("completionTimestamp") or "").strip()
-              create_ts = str(latest_exec.get("creationTimestamp") or "").strip()
-              terminal_statuses = {"EXECUTION_SUCCEEDED", "EXECUTION_FAILED", "EXECUTION_CANCELLED"}
-              if comp_status not in terminal_statuses or (create_ts and not comp_ts):
-                  print(
-                      f"Active or undrained Maintenance Job execution detected on {job_name}; drain before deploy: {latest_exec}",
-                      file=sys.stderr,
-                  )
-                  sys.exit(1)
-
-          prev_image = (containers[0].get("image") or "").strip()
-          prev_gen = str(meta.get("generation") if meta.get("generation") is not None else "")
-          gh_out = os.environ.get("GITHUB_OUTPUT")
-          if gh_out:
-              with open(gh_out, "a", encoding="utf-8") as fh:
-                  fh.write(f"prev_job_image={prev_image}\n")
-                  fh.write(f"prev_job_generation={prev_gen}\n")
-          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
-          if summary_path:
-              with open(summary_path, "a", encoding="utf-8") as fh:
-                  fh.write(
-                      f"- pre_deploy_maintenance_job: `{job_name}` (generation=`{prev_gen or 'UNKNOWN'}`)\n"
-                      f"- pre_deploy_maintenance_job_image: `{prev_image or 'MISSING'}`\n"
-                  )
-          PY
           fi
 
           # Detect missing/unknown traffic state or existing revision tags BEFORE build/mutation,
@@ -852,9 +905,11 @@ jobs:
           echo "rev_name=${REV_NAME}" >> "$GITHUB_OUTPUT"
 
       # Align maintenance Cloud Run Job (Task 2.39/2.40) to the exact pushed image digest BEFORE promoting traffic.
-      # Requires proovyCloudRunDeployer to include run.jobs.get and run.jobs.update (no run.jobs.run / setIamPolicy).
-      # Uses Cloud Run v1 Job schema (spec.template.spec.template.spec.containers). On failure, re-queries actual live
-      # state and NEVER auto-restores the previous Job image unless prev_job_schema_compatible=true was explicitly attested.
+      # Requires proovyCloudRunDeployer to include run.jobs.get, run.jobs.update, and run.executions.list.
+      # Re-verifies Scheduler PAUSED + ALL Job executions drained immediately before updating.
+      # Uses Cloud Run v1 Job schema (spec.template.spec.template.spec.containers). On failure, requires full
+      # service convergence (spec/status/generation/Ready) before any rollback and verifies FULL effective template
+      # (image, SA, no-web profile, plain env, DB Secret refs, zero volumes) if prev_job_schema_compatible=true.
       - name: Update maintenance Cloud Run Job
         if: ${{ inputs.sync_maintenance_job != false && steps.config.outputs.run_dispatch_mode == 'cloud-tasks' }}
         run: |
@@ -866,6 +921,57 @@ jobs:
           PRE_JOB_SNAPSHOT="${RUNNER_TEMP}/pre-maintenance-job.json"
           PREV_JOB_COMPATIBLE="${{ inputs.prev_job_schema_compatible }}"
           PREV_SERVING_REV="${{ steps.preflight.outputs.prev_serving_rev }}"
+          JOB_INITIAL_INSTALL="${{ steps.preflight.outputs.job_initial_install }}"
+
+          # Re-verify Scheduler PAUSED (or proven initial-install NOT_FOUND) and ALL Job executions drained
+          # immediately before mutating the Job (closes build-duration TOCTOU window).
+          PRE_UPD_SCHED_ERR="$(mktemp)"
+          if PRE_UPD_SCHED_JSON="$(gcloud scheduler jobs describe "${{ env.MAINTENANCE_SCHEDULER_JOB_NAME }}" \
+            --location="${{ env.GCP_REGION }}" \
+            --project="${{ steps.config.outputs.project_id }}" \
+            --format='json' 2>"${PRE_UPD_SCHED_ERR}")"; then
+            rm -f "${PRE_UPD_SCHED_ERR}"
+            python3 - "${PRE_UPD_SCHED_JSON}" "${{ env.MAINTENANCE_SCHEDULER_JOB_NAME }}" <<'PY'
+          import json, sys
+          doc = json.loads(sys.argv[1])
+          if doc.get("state") != "PAUSED":
+              print(f"Cloud Scheduler {sys.argv[2]} is no longer PAUSED before Job update (state={doc.get('state')!r}).", file=sys.stderr)
+              sys.exit(1)
+          PY
+          else
+            ERR_MSG="$(<"${PRE_UPD_SCHED_ERR}")"
+            rm -f "${PRE_UPD_SCHED_ERR}"
+            if [[ "$JOB_INITIAL_INSTALL" != "true" || ( "$ERR_MSG" != *"NOT_FOUND"* && "$ERR_MSG" != *"not found"* && "$ERR_MSG" != *"does not exist"* && "$ERR_MSG" != *"404"* ) ]]; then
+              echo "::error::Cloud Scheduler pause re-check failed before Job update (initial_install=${JOB_INITIAL_INSTALL}): ${ERR_MSG}"
+              exit 1
+            fi
+          fi
+
+          PRE_UPD_EXECS_JSON="$(gcloud run jobs executions list \
+            --job="${{ env.MAINTENANCE_JOB_NAME }}" \
+            --region="${{ env.GCP_REGION }}" \
+            --project="${{ steps.config.outputs.project_id }}" \
+            --format='json')"
+          python3 - "${PRE_UPD_EXECS_JSON}" "${{ env.MAINTENANCE_JOB_NAME }}" <<'PY'
+          import json, sys
+          execs = json.loads(sys.argv[1])
+          if not isinstance(execs, list):
+              print("Expected JSON list from gcloud run jobs executions list", file=sys.stderr)
+              sys.exit(1)
+          active = []
+          for ex in execs:
+              ename = (ex.get("metadata") or {}).get("name") or "<unknown>"
+              st = ex.get("status") or {}
+              running = int(st.get("runningCount") or 0)
+              comp_time = str(st.get("completionTime") or "").strip()
+              completed = [c for c in (st.get("conditions") or []) if c.get("type") == "Completed"]
+              comp_state = completed[0].get("status") if len(completed) == 1 else None
+              if running > 0 or not comp_time or comp_state not in ("True", "False"):
+                  active.append(f"{ename}(running={running},completed={comp_state})")
+          if active:
+              print(f"Active or undrained Maintenance Job execution(s) detected immediately before Job update: {active}", file=sys.stderr)
+              sys.exit(1)
+          PY
 
           handle_job_failure() {
             echo "::warning::Maintenance Job update or verification failed before traffic promotion; querying actual live state."
@@ -882,8 +988,16 @@ jobs:
           svc = json.loads(sys.argv[1] or "{}")
           job = json.loads(sys.argv[2] or "{}")
           prev_rev = sys.argv[3]
-          traffic = (svc.get("status") or {}).get("traffic") or []
-          svc_min = ((svc.get("metadata") or {}).get("annotations") or {}).get("run.googleapis.com/minScale", "0")
+          meta = svc.get("metadata") or {}
+          status = svc.get("status") or {}
+          spec_traffic = (svc.get("spec") or {}).get("traffic") or []
+          obs_traffic = status.get("traffic") or []
+          svc_min = (meta.get("annotations") or {}).get("run.googleapis.com/minScale", "0")
+          gen = meta.get("generation")
+          obs_gen = status.get("observedGeneration")
+          ready = [c for c in (status.get("conditions") or []) if c.get("type") == "Ready"]
+          reconciled = (gen is not None and obs_gen == gen and len(ready) == 1 and ready[0].get("status") == "True")
+
           j_gen = (job.get("metadata") or {}).get("generation")
           j_containers = (((((job.get("spec") or {}).get("template") or {}).get("spec") or {}).get("template") or {}).get("spec") or {}).get("containers") or []
           j_img = (j_containers[0].get("image") or "MISSING") if j_containers else "MISSING"
@@ -891,13 +1005,22 @@ jobs:
           if summary_path:
               with open(summary_path, "a", encoding="utf-8") as fh:
                   fh.write(
-                      f"- job_failure_observed_traffic: `{traffic}`\n"
+                      f"- job_failure_observed_spec_traffic: `{spec_traffic}`\n"
+                      f"- job_failure_observed_status_traffic: `{obs_traffic}` (generation=`{gen}`, observedGeneration=`{obs_gen}`, reconciled=`{reconciled}`)\n"
                       f"- job_failure_observed_service_min: `{svc_min}`\n"
                       f"- job_failure_observed_job: generation=`{j_gen}`, image=`{j_img}`\n"
                   )
-          positive = [t for t in traffic if (t.get("percent") or 0) > 0]
-          tagged = [t for t in traffic if t.get("tag")]
-          still_prev = (not tagged and len(positive) == 1 and positive[0].get("revisionName") == prev_rev and positive[0].get("percent") == 100)
+          def is_only_rev(traffic_list, target_rev, check_latest=False):
+              if not isinstance(traffic_list, list) or not traffic_list:
+                  return False
+              if any(t.get("tag") for t in traffic_list):
+                  return False
+              if check_latest and any(t.get("latestRevision") is True for t in traffic_list):
+                  return False
+              pos = [t for t in traffic_list if (t.get("percent") or 0) > 0]
+              return len(pos) == 1 and pos[0].get("revisionName") == target_rev and pos[0].get("percent") == 100
+
+          still_prev = reconciled and is_only_rev(spec_traffic, prev_rev, True) and is_only_rev(obs_traffic, prev_rev, False)
           print("true" if still_prev else "false")
           PY
             )"
@@ -908,8 +1031,8 @@ jobs:
               return 0
             fi
             if [[ "${TRAFFIC_STILL_ON_PREV}" != "true" ]]; then
-              echo "::error::Live traffic is not exclusively on previous revision '${PREV_SERVING_REV}'; refusing automatic Job rollback. Keep admission closed and Scheduler paused, and apply a forward fix."
-              echo "- maintenance_job_recovery: \`skipped_traffic_not_on_previous_revision_forward_fix_required\`" >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
+              echo "::error::Service is not cleanly converged on previous revision '${PREV_SERVING_REV}' (reconciling, unknown, or moved); refusing automatic Job rollback. Keep admission closed and Scheduler paused, and apply a forward fix."
+              echo "- maintenance_job_recovery: \`skipped_service_unreconciled_or_not_on_previous_revision_forward_fix_required\`" >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
               return 0
             fi
             if [[ ! -f "${PRE_JOB_SNAPSHOT}" ]]; then
@@ -924,7 +1047,7 @@ jobs:
           exec_spec = (((doc.get("spec") or {}).get("template") or {}).get("spec") or {})
           task_spec = ((exec_spec.get("template") or {}).get("spec") or {})
           containers = task_spec.get("containers") or []
-          if len(containers) != 1:
+          if len(containers) != 1 or task_spec.get("volumes") or containers[0].get("volumeMounts") or containers[0].get("envFrom"):
               sys.exit(1)
           c = containers[0]
           img = (c.get("image") or "").strip()
@@ -932,28 +1055,40 @@ jobs:
           if not img or not sa:
               sys.exit(1)
           plain_envs = []
+          plain_map = {}
           secret_refs = []
+          secret_map = {}
           for entry in (c.get("env") or []):
               name = entry.get("name")
               if not name:
                   continue
               if "value" in entry and entry["value"] is not None:
-                  plain_envs.append(f"{name}={entry['value']}")
-              elif isinstance(entry.get("valueFrom"), dict) and isinstance(entry["valueFrom"].get("secretKeyRef"), dict):
+                  val = str(entry["value"])
+                  plain_envs.append(f"{name}={val}")
+                  plain_map[name] = val
+              elif isinstance(entry.get("valueFrom"), dict) and set(entry["valueFrom"].keys()) == {"secretKeyRef"}:
                   ref = entry["valueFrom"]["secretKeyRef"]
                   s_name = ref.get("name")
                   s_key = ref.get("key") or "latest"
-                  if s_name:
-                      secret_refs.append(f"{name}={s_name}:{s_key}")
+                  if not s_name:
+                      sys.exit(1)
+                  secret_refs.append(f"{name}={s_name}:{s_key}")
+                  secret_map[name] = [s_name, s_key]
+              else:
+                  sys.exit(1)
           print(json.dumps({
               "image": img,
               "service_account": sa,
+              "task_count": exec_spec.get("taskCount"),
+              "parallelism": exec_spec.get("parallelism"),
               "plain_envs": plain_envs,
+              "plain_map": plain_map,
               "secret_refs": secret_refs,
+              "secret_map": secret_map,
           }))
           PY
             )"; then
-              echo "::warning::Could not parse pre-deploy Job snapshot; manual forward fix required."
+              echo "::warning::Could not parse pre-deploy Job snapshot safely; keep Scheduler paused and apply forward fix."
               return 0
             fi
 
@@ -977,7 +1112,7 @@ jobs:
           PY
             )
 
-            echo "Restoring schema-compatible pre-deploy template for ${{ env.MAINTENANCE_JOB_NAME }} (attested prev_job_schema_compatible=true, traffic still on ${PREV_SERVING_REV})."
+            echo "Restoring schema-compatible pre-deploy template for ${{ env.MAINTENANCE_JOB_NAME }} (attested prev_job_schema_compatible=true, service converged on ${PREV_SERVING_REV})."
             if gcloud run jobs update "${{ env.MAINTENANCE_JOB_NAME }}" \
               --region "${{ env.GCP_REGION }}" \
               --project "${{ steps.config.outputs.project_id }}" \
@@ -986,32 +1121,59 @@ jobs:
                 --region "${{ env.GCP_REGION }}" \
                 --project "${{ steps.config.outputs.project_id }}" \
                 --format='json')" && \
-              python3 - "${RESTORE_CMD_JSON}" "${RESTORED_JOB_JSON}" <<'PY'
+              python3 - "${RESTORE_CMD_JSON}" "${RESTORED_JOB_JSON}" "${{ env.MAINTENANCE_JOB_NAME }}" <<'PY'
           import json, sys
           expected = json.loads(sys.argv[1])
           doc = json.loads(sys.argv[2])
+          job_name = sys.argv[3]
           meta = doc.get("metadata") or {}
           status = doc.get("status") or {}
           exec_spec = (((doc.get("spec") or {}).get("template") or {}).get("spec") or {})
           task_spec = ((exec_spec.get("template") or {}).get("spec") or {})
           containers = task_spec.get("containers") or []
-          if len(containers) != 1:
+          if meta.get("name") != job_name or len(containers) != 1:
               sys.exit(1)
-          img = (containers[0].get("image") or "").strip()
+          c0 = containers[0]
+          if task_spec.get("volumes") or c0.get("volumeMounts") or c0.get("envFrom"):
+              sys.exit(1)
+          img = (c0.get("image") or "").strip()
           sa = (task_spec.get("serviceAccountName") or "").strip()
           ready = [c for c in (status.get("conditions") or []) if c.get("type") == "Ready"]
           if img != expected["image"] or sa != expected["service_account"]:
+              sys.exit(1)
+          if exec_spec.get("taskCount") != expected["task_count"] or exec_spec.get("parallelism") != expected["parallelism"]:
               sys.exit(1)
           if meta.get("generation") is None or status.get("observedGeneration") != meta.get("generation"):
               sys.exit(1)
           if len(ready) != 1 or ready[0].get("status") != "True":
               sys.exit(1)
+          obs_plain, obs_secrets = {}, {}
+          for item in (c0.get("env") or []):
+              name = item.get("name")
+              if "value" in item and item["value"] is not None:
+                  obs_plain[name] = str(item["value"])
+              elif isinstance(item.get("valueFrom"), dict) and set(item["valueFrom"].keys()) == {"secretKeyRef"}:
+                  ref = item["valueFrom"]["secretKeyRef"]
+                  obs_secrets[name] = [ref.get("name"), ref.get("key") or "latest"]
+              else:
+                  sys.exit(1)
+          if obs_plain != expected["plain_map"] or obs_secrets != expected["secret_map"]:
+              print(f"Restored Job effective env/secrets mismatch: plain={obs_plain} vs {expected['plain_map']}, secrets={obs_secrets} vs {expected['secret_map']}", file=sys.stderr)
+              sys.exit(1)
+          if img != "us-docker.pkg.dev/cloudrun/container/hello":
+              if obs_plain.get("SPRING_PROFILES_ACTIVE") != "prod,maintenance-job":
+                  print(f"Restored non-skeleton Job missing no-web maintenance-job profile: {obs_plain}", file=sys.stderr)
+                  sys.exit(1)
+              for req_db in ("DB_HOST", "DB_PORT", "DB_NAME", "DB_USERNAME", "DB_PASSWORD"):
+                  if req_db not in obs_secrets:
+                      print(f"Restored non-skeleton Job missing DB secret ref {req_db}: {obs_secrets}", file=sys.stderr)
+                      sys.exit(1)
           PY
             then
-              echo "- maintenance_job_recovery: \`restored_and_verified_previous_template\` (traffic preserved on ${PREV_SERVING_REV})" >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
+              echo "- maintenance_job_recovery: \`restored_and_verified_previous_template\` (traffic converged on ${PREV_SERVING_REV})" >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
             else
-              echo "::error::Maintenance Job restore or post-restore verification failed; keep Scheduler paused and admission closed until forward fix."
-              echo "- maintenance_job_recovery: \`restore_or_verify_failed_forward_fix_required\`" >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
+              echo "::error::Maintenance Job restore or effective template verification failed; keep Scheduler paused and admission closed until forward fix."
+              echo "- maintenance_job_recovery: \`restore_or_verify_failed_unrecovered_keep_scheduler_paused\`" >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
             fi
           }
 
@@ -1163,8 +1325,10 @@ jobs:
 
       # Promote candidate Server revision to 100% traffic FIRST, verify exact routing, and ONLY THEN
       # update service-level --min floor so a failed promotion never lowers the old serving revision's floor.
-      # On any failure, re-query actual live routing, floor, and Job state; never auto-restore an unverified
-      # previous Job image, and keep Cloud Scheduler PAUSED until verify.sh and staging exit-0 Job check pass.
+      # Re-verifies Scheduler PAUSED + ALL Job executions drained immediately before promotion.
+      # On any failure, requires full spec/status/generation/Ready convergence and verified floor restoration
+      # before any Job rollback, verifies FULL effective Job template on rollback, and routes all post-promotion
+      # errors (including final Scheduler check) through handle_promotion_failure.
       - name: Promote Server revision to 100% traffic and verify routing
         run: |
           set -euo pipefail
@@ -1174,10 +1338,11 @@ jobs:
           TARGET_MIN="${{ steps.config.outputs.min_instances }}"
           TARGET_MAX="${{ steps.config.outputs.max_instances }}"
           PREV_JOB_COMPATIBLE="${{ inputs.prev_job_schema_compatible }}"
+          JOB_INITIAL_INSTALL="${{ steps.preflight.outputs.job_initial_install }}"
           PRE_JOB_SNAPSHOT="${RUNNER_TEMP}/pre-maintenance-job.json"
 
           handle_promotion_failure() {
-            echo "::error::Promotion or service-floor convergence failed; re-querying actual live routing, floor, and Maintenance Job state."
+            echo "::error::Promotion, floor convergence, or post-promotion verification failed; re-querying actual live spec/status/generation, floor, and Maintenance Job state."
             OBS_SVC_JSON="$(gcloud run services describe "${{ env.SERVICE_NAME }}" \
               --region "${{ env.GCP_REGION }}" \
               --project "${{ steps.config.outputs.project_id }}" \
@@ -1191,13 +1356,30 @@ jobs:
           svc = json.loads(sys.argv[1] or "{}")
           job = json.loads(sys.argv[2] or "{}")
           prev_rev, cand_rev, prev_min_s = sys.argv[3], sys.argv[4], sys.argv[5]
-          traffic = (svc.get("status") or {}).get("traffic") or []
-          svc_min = int(str(((svc.get("metadata") or {}).get("annotations") or {}).get("run.googleapis.com/minScale", "0") or "0"))
+          meta = svc.get("metadata") or {}
+          status = svc.get("status") or {}
+          spec_traffic = (svc.get("spec") or {}).get("traffic") or []
+          obs_traffic = status.get("traffic") or []
+          gen = meta.get("generation")
+          obs_gen = status.get("observedGeneration")
+          ready = [c for c in (status.get("conditions") or []) if c.get("type") == "Ready"]
+          reconciled = (gen is not None and obs_gen == gen and len(ready) == 1 and ready[0].get("status") == "True")
+          svc_min = int(str((meta.get("annotations") or {}).get("run.googleapis.com/minScale", "0") or "0"))
           prev_min = int(prev_min_s or "0")
-          positive = [t for t in traffic if (t.get("percent") or 0) > 0]
-          tagged = [t for t in traffic if t.get("tag")]
-          on_prev = (not tagged and len(positive) == 1 and positive[0].get("revisionName") == prev_rev and positive[0].get("percent") == 100)
-          on_cand = (not tagged and len(positive) == 1 and positive[0].get("revisionName") == cand_rev and positive[0].get("percent") == 100)
+
+          def is_only_rev(traffic_list, target_rev, check_latest=False):
+              if not isinstance(traffic_list, list) or not traffic_list:
+                  return False
+              if any(t.get("tag") for t in traffic_list):
+                  return False
+              if check_latest and any(t.get("latestRevision") is True for t in traffic_list):
+                  return False
+              pos = [t for t in traffic_list if (t.get("percent") or 0) > 0]
+              return len(pos) == 1 and pos[0].get("revisionName") == target_rev and pos[0].get("percent") == 100
+
+          on_prev = reconciled and is_only_rev(spec_traffic, prev_rev, True) and is_only_rev(obs_traffic, prev_rev, False)
+          on_cand = reconciled and is_only_rev(spec_traffic, cand_rev, True) and is_only_rev(obs_traffic, cand_rev, False)
+
           j_gen = (job.get("metadata") or {}).get("generation")
           j_containers = (((((job.get("spec") or {}).get("template") or {}).get("spec") or {}).get("template") or {}).get("spec") or {}).get("containers") or []
           j_img = (j_containers[0].get("image") or "MISSING") if j_containers else "MISSING"
@@ -1205,7 +1387,8 @@ jobs:
           if summary_path:
               with open(summary_path, "a", encoding="utf-8") as fh:
                   fh.write(
-                      f"- promotion_failure_observed_traffic: `{traffic}`\n"
+                      f"- promotion_failure_observed_spec_traffic: `{spec_traffic}`\n"
+                      f"- promotion_failure_observed_status_traffic: `{obs_traffic}` (generation=`{gen}`, observedGeneration=`{obs_gen}`, reconciled=`{reconciled}`)\n"
                       f"- promotion_failure_observed_service_min: `{svc_min}` (pre_deploy=`{prev_min}`)\n"
                       f"- promotion_failure_observed_job: generation=`{j_gen}`, image=`{j_img}`\n"
                   )
@@ -1215,46 +1398,90 @@ jobs:
             )"
             IFS='|' read -r ON_PREV ON_CAND NEED_FLOOR_RESTORE <<<"${EVAL_OUT}"
 
+            FLOOR_VERIFIED="true"
             if [[ "${NEED_FLOOR_RESTORE}" == "true" ]]; then
-              echo "Traffic remained on ${PREV_SERVING_REV} while service floor dropped below ${PREV_SERVICE_MIN}; restoring --min ${PREV_SERVICE_MIN} and re-verifying."
-              gcloud run services update "${{ env.SERVICE_NAME }}" \
+              echo "Service converged on ${PREV_SERVING_REV} while service floor dropped below ${PREV_SERVICE_MIN}; restoring --min ${PREV_SERVICE_MIN} and verifying convergence."
+              if gcloud run services update "${{ env.SERVICE_NAME }}" \
                 --region "${{ env.GCP_REGION }}" \
                 --project "${{ steps.config.outputs.project_id }}" \
                 --min "${PREV_SERVICE_MIN}" \
-                --max "${TARGET_MAX}" || true
-              gcloud run services describe "${{ env.SERVICE_NAME }}" \
-                --region "${{ env.GCP_REGION }}" \
-                --project "${{ steps.config.outputs.project_id }}" \
-                --format='json(metadata.annotations,status.traffic)' >&2 || true
+                --max "${TARGET_MAX}" && \
+                RESTORED_SVC_JSON="$(gcloud run services describe "${{ env.SERVICE_NAME }}" \
+                  --region "${{ env.GCP_REGION }}" \
+                  --project "${{ steps.config.outputs.project_id }}" \
+                  --format='json')" && \
+                python3 - "${RESTORED_SVC_JSON}" "${PREV_SERVING_REV}" "${PREV_SERVICE_MIN}" <<'PY'
+          import json, sys
+          svc, prev_rev, exp_min_s = json.loads(sys.argv[1]), sys.argv[2], sys.argv[3]
+          meta, status = svc.get("metadata") or {}, svc.get("status") or {}
+          gen, obs_gen = meta.get("generation"), status.get("observedGeneration")
+          ready = [c for c in (status.get("conditions") or []) if c.get("type") == "Ready"]
+          svc_min = int(str((meta.get("annotations") or {}).get("run.googleapis.com/minScale", "0") or "0"))
+          spec_t = (svc.get("spec") or {}).get("traffic") or []
+          obs_t = status.get("traffic") or []
+          def is_only_rev(tl, rev, check_latest=False):
+              if not isinstance(tl, list) or not tl or any(t.get("tag") for t in tl):
+                  return False
+              if check_latest and any(t.get("latestRevision") is True for t in tl):
+                  return False
+              pos = [t for t in tl if (t.get("percent") or 0) > 0]
+              return len(pos) == 1 and pos[0].get("revisionName") == rev and pos[0].get("percent") == 100
+          if (gen is None or obs_gen != gen or len(ready) != 1 or ready[0].get("status") != "True"
+              or svc_min != int(exp_min_s) or not is_only_rev(spec_t, prev_rev, True) or not is_only_rev(obs_t, prev_rev, False)):
+              sys.exit(1)
+          PY
+              then
+                echo "- promotion_failure_floor_recovery: \`restored_and_verified_min_${PREV_SERVICE_MIN}\`" >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
+              else
+                FLOOR_VERIFIED="false"
+                echo "::error::Service floor restoration or convergence verification FAILED; refusing Job rollback. Keep admission closed and Scheduler paused."
+                echo "- promotion_failure_floor_recovery: \`FAILED_UNRECOVERED_KEEP_SCHEDULER_PAUSED\`" >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
+              fi
+            fi
+
+            if [[ "${FLOOR_VERIFIED}" != "true" ]]; then
+              return 0
             fi
 
             if [[ "${ON_PREV}" == "true" && "${PREV_JOB_COMPATIBLE}" == "true" && -f "${PRE_JOB_SNAPSHOT}" ]]; then
-              echo "Traffic remained on ${PREV_SERVING_REV} and prev_job_schema_compatible=true; attempting verified Maintenance Job restoration."
+              echo "Service converged on ${PREV_SERVING_REV} and prev_job_schema_compatible=true; attempting full-template verified Maintenance Job restoration."
               if RESTORE_CMD_JSON="$(python3 - "${PRE_JOB_SNAPSHOT}" <<'PY'
           import json, sys
           doc = json.loads(open(sys.argv[1], encoding="utf-8").read())
           exec_spec = (((doc.get("spec") or {}).get("template") or {}).get("spec") or {})
           task_spec = ((exec_spec.get("template") or {}).get("spec") or {})
           containers = task_spec.get("containers") or []
-          if len(containers) != 1:
+          if len(containers) != 1 or task_spec.get("volumes") or containers[0].get("volumeMounts") or containers[0].get("envFrom"):
               sys.exit(1)
           c = containers[0]
           img = (c.get("image") or "").strip()
           sa = (task_spec.get("serviceAccountName") or "").strip()
           if not img or not sa:
               sys.exit(1)
-          plain_envs, secret_refs = [], []
+          plain_envs, plain_map, secret_refs, secret_map = [], {}, [], {}
           for entry in (c.get("env") or []):
               name = entry.get("name")
               if not name:
                   continue
               if "value" in entry and entry["value"] is not None:
-                  plain_envs.append(f"{name}={entry['value']}")
-              elif isinstance(entry.get("valueFrom"), dict) and isinstance(entry["valueFrom"].get("secretKeyRef"), dict):
+                  val = str(entry["value"])
+                  plain_envs.append(f"{name}={val}")
+                  plain_map[name] = val
+              elif isinstance(entry.get("valueFrom"), dict) and set(entry["valueFrom"].keys()) == {"secretKeyRef"}:
                   ref = entry["valueFrom"]["secretKeyRef"]
-                  if ref.get("name"):
-                      secret_refs.append(f"{name}={ref['name']}:{ref.get('key') or 'latest'}")
-          print(json.dumps({"image": img, "service_account": sa, "plain_envs": plain_envs, "secret_refs": secret_refs}))
+                  s_name, s_key = ref.get("name"), ref.get("key") or "latest"
+                  if not s_name:
+                      sys.exit(1)
+                  secret_refs.append(f"{name}={s_name}:{s_key}")
+                  secret_map[name] = [s_name, s_key]
+              else:
+                  sys.exit(1)
+          print(json.dumps({
+              "image": img, "service_account": sa,
+              "task_count": exec_spec.get("taskCount"), "parallelism": exec_spec.get("parallelism"),
+              "plain_envs": plain_envs, "plain_map": plain_map,
+              "secret_refs": secret_refs, "secret_map": secret_map,
+          }))
           PY
               )"; then
                 RESTORE_ARGS=()
@@ -1275,29 +1502,112 @@ jobs:
                     --region "${{ env.GCP_REGION }}" \
                     --project "${{ steps.config.outputs.project_id }}" \
                     --format='json')" && \
-                  python3 - "${RESTORE_CMD_JSON}" "${RESTORED_JOB_JSON}" <<'PY'
+                  python3 - "${RESTORE_CMD_JSON}" "${RESTORED_JOB_JSON}" "${{ env.MAINTENANCE_JOB_NAME }}" <<'PY'
           import json, sys
-          expected, doc = json.loads(sys.argv[1]), json.loads(sys.argv[2])
+          expected, doc, job_name = json.loads(sys.argv[1]), json.loads(sys.argv[2]), sys.argv[3]
           meta, status = doc.get("metadata") or {}, doc.get("status") or {}
-          task_spec = (((((doc.get("spec") or {}).get("template") or {}).get("spec") or {}).get("template") or {}).get("spec") or {})
+          exec_spec = (((doc.get("spec") or {}).get("template") or {}).get("spec") or {})
+          task_spec = ((exec_spec.get("template") or {}).get("spec") or {})
           containers = task_spec.get("containers") or []
           ready = [c for c in (status.get("conditions") or []) if c.get("type") == "Ready"]
-          if (len(containers) != 1 or (containers[0].get("image") or "").strip() != expected["image"]
+          if (meta.get("name") != job_name or len(containers) != 1
+              or task_spec.get("volumes") or containers[0].get("volumeMounts") or containers[0].get("envFrom")
+              or (containers[0].get("image") or "").strip() != expected["image"]
               or (task_spec.get("serviceAccountName") or "").strip() != expected["service_account"]
+              or exec_spec.get("taskCount") != expected["task_count"] or exec_spec.get("parallelism") != expected["parallelism"]
               or meta.get("generation") is None or status.get("observedGeneration") != meta.get("generation")
               or len(ready) != 1 or ready[0].get("status") != "True"):
               sys.exit(1)
+          obs_plain, obs_secrets = {}, {}
+          for item in (containers[0].get("env") or []):
+              name = item.get("name")
+              if "value" in item and item["value"] is not None:
+                  obs_plain[name] = str(item["value"])
+              elif isinstance(item.get("valueFrom"), dict) and set(item["valueFrom"].keys()) == {"secretKeyRef"}:
+                  ref = item["valueFrom"]["secretKeyRef"]
+                  obs_secrets[name] = [ref.get("name"), ref.get("key") or "latest"]
+              else:
+                  sys.exit(1)
+          if obs_plain != expected["plain_map"] or obs_secrets != expected["secret_map"]:
+              sys.exit(1)
+          if expected["image"] != "us-docker.pkg.dev/cloudrun/container/hello":
+              if obs_plain.get("SPRING_PROFILES_ACTIVE") != "prod,maintenance-job":
+                  sys.exit(1)
+              for req_db in ("DB_HOST", "DB_PORT", "DB_NAME", "DB_USERNAME", "DB_PASSWORD"):
+                  if req_db not in obs_secrets:
+                      sys.exit(1)
           PY
                 then
                   echo "- promotion_failure_job_recovery: \`restored_and_verified_previous_template\`" >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
                 else
-                  echo "::error::Post-promotion-failure Job restoration/verification failed; keep Scheduler paused and apply forward fix."
+                  echo "::error::Post-promotion-failure Job restoration or effective template verification failed; keep Scheduler paused and apply forward fix."
+                  echo "- promotion_failure_job_recovery: \`restore_or_verify_failed_unrecovered_keep_scheduler_paused\`" >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
                 fi
               fi
             else
               echo "::error::Refusing blind Job/traffic rollback (on_prev=${ON_PREV}, on_cand=${ON_CAND}, prev_job_schema_compatible=${PREV_JOB_COMPATIBLE}). Keep admission closed and Scheduler paused, and resolve via forward fix."
             fi
           }
+
+          # 0. Re-verify Scheduler PAUSED (or proven initial-install NOT_FOUND) and ALL Job executions drained
+          #    immediately BEFORE promoting traffic.
+          if [[ "${{ steps.config.outputs.run_dispatch_mode }}" == "cloud-tasks" ]]; then
+            PRE_PROM_SCHED_ERR="$(mktemp)"
+            if PRE_PROM_SCHED_JSON="$(gcloud scheduler jobs describe "${{ env.MAINTENANCE_SCHEDULER_JOB_NAME }}" \
+              --location="${{ env.GCP_REGION }}" \
+              --project="${{ steps.config.outputs.project_id }}" \
+              --format='json' 2>"${PRE_PROM_SCHED_ERR}")"; then
+              rm -f "${PRE_PROM_SCHED_ERR}"
+              if ! python3 - "${PRE_PROM_SCHED_JSON}" "${{ env.MAINTENANCE_SCHEDULER_JOB_NAME }}" <<'PY'
+          import json, sys
+          doc = json.loads(sys.argv[1])
+          if doc.get("state") != "PAUSED":
+              print(f"Cloud Scheduler {sys.argv[2]} is no longer PAUSED before traffic promotion (state={doc.get('state')!r}).", file=sys.stderr)
+              sys.exit(1)
+          PY
+              then
+                handle_promotion_failure
+                exit 1
+              fi
+            else
+              ERR_MSG="$(<"${PRE_PROM_SCHED_ERR}")"
+              rm -f "${PRE_PROM_SCHED_ERR}"
+              if [[ "$JOB_INITIAL_INSTALL" != "true" || ( "$ERR_MSG" != *"NOT_FOUND"* && "$ERR_MSG" != *"not found"* && "$ERR_MSG" != *"does not exist"* && "$ERR_MSG" != *"404"* ) ]]; then
+                echo "::error::Cloud Scheduler pause check failed before traffic promotion (initial_install=${JOB_INITIAL_INSTALL}): ${ERR_MSG}"
+                handle_promotion_failure
+                exit 1
+              fi
+            fi
+
+            if ! PRE_PROM_EXECS_JSON="$(gcloud run jobs executions list \
+              --job="${{ env.MAINTENANCE_JOB_NAME }}" \
+              --region="${{ env.GCP_REGION }}" \
+              --project="${{ steps.config.outputs.project_id }}" \
+              --format='json')" || \
+              ! python3 - "${PRE_PROM_EXECS_JSON}" "${{ env.MAINTENANCE_JOB_NAME }}" <<'PY'
+          import json, sys
+          execs = json.loads(sys.argv[1])
+          if not isinstance(execs, list):
+              sys.exit(1)
+          active = []
+          for ex in execs:
+              ename = (ex.get("metadata") or {}).get("name") or "<unknown>"
+              st = ex.get("status") or {}
+              running = int(st.get("runningCount") or 0)
+              comp_time = str(st.get("completionTime") or "").strip()
+              completed = [c for c in (st.get("conditions") or []) if c.get("type") == "Completed"]
+              comp_state = completed[0].get("status") if len(completed) == 1 else None
+              if running > 0 or not comp_time or comp_state not in ("True", "False"):
+                  active.append(f"{ename}(running={running},completed={comp_state})")
+          if active:
+              print(f"Active or undrained Maintenance Job execution(s) detected before traffic promotion: {active}", file=sys.stderr)
+              sys.exit(1)
+          PY
+            then
+              handle_promotion_failure
+              exit 1
+            fi
+          fi
 
           # 1. Promote traffic to the verified candidate revision BEFORE changing service-level --min.
           if ! gcloud run services update-traffic "${{ env.SERVICE_NAME }}" \
@@ -1402,7 +1712,8 @@ jobs:
             exit 1
           fi
 
-          # 5. Confirm Cloud Scheduler remains NOT_FOUND or PAUSED until verify.sh & exit-0 Job check succeed.
+          # 5. Confirm Cloud Scheduler remains PAUSED (or proven initial-install NOT_FOUND) until verify.sh passes;
+          #    route any failure through handle_promotion_failure so live state is reconciled & recorded.
           if [[ "${{ steps.config.outputs.run_dispatch_mode }}" == "cloud-tasks" ]]; then
             POST_SCHED_ERR="$(mktemp)"
             if POST_SCHED_JSON="$(gcloud scheduler jobs describe "${{ env.MAINTENANCE_SCHEDULER_JOB_NAME }}" \
@@ -1410,18 +1721,23 @@ jobs:
               --project="${{ steps.config.outputs.project_id }}" \
               --format='json' 2>"${POST_SCHED_ERR}")"; then
               rm -f "${POST_SCHED_ERR}"
-              python3 - "${POST_SCHED_JSON}" "${{ env.MAINTENANCE_SCHEDULER_JOB_NAME }}" <<'PY'
+              if ! python3 - "${POST_SCHED_JSON}" "${{ env.MAINTENANCE_SCHEDULER_JOB_NAME }}" <<'PY'
           import json, sys
           doc = json.loads(sys.argv[1])
           if doc.get("state") != "PAUSED":
               print(f"Cloud Scheduler {sys.argv[2]} must remain PAUSED until verify.sh passes (got state={doc.get('state')!r}).", file=sys.stderr)
               sys.exit(1)
           PY
+              then
+                handle_promotion_failure
+                exit 1
+              fi
             else
               ERR_MSG="$(<"${POST_SCHED_ERR}")"
               rm -f "${POST_SCHED_ERR}"
-              if [[ "$ERR_MSG" != *"NOT_FOUND"* && "$ERR_MSG" != *"not found"* && "$ERR_MSG" != *"does not exist"* && "$ERR_MSG" != *"404"* ]]; then
-                echo "::error::Failed to re-verify Cloud Scheduler pause state: ${ERR_MSG}"
+              if [[ "$JOB_INITIAL_INSTALL" != "true" || ( "$ERR_MSG" != *"NOT_FOUND"* && "$ERR_MSG" != *"not found"* && "$ERR_MSG" != *"does not exist"* && "$ERR_MSG" != *"404"* ) ]]; then
+                echo "::error::Failed to re-verify Cloud Scheduler pause state (initial_install=${JOB_INITIAL_INSTALL}): ${ERR_MSG}"
+                handle_promotion_failure
                 exit 1
               fi
             fi

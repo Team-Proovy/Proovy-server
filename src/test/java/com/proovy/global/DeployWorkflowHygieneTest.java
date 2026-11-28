@@ -189,7 +189,8 @@ class DeployWorkflowHygieneTest {
                 .doesNotContain("update-traffic")
                 .doesNotContain("run jobs");
 
-        // 4. Exact approved queue/Tasks SA, Scheduler pause & Job drain preconditions, v1 Job schema, and forbidden blind rollback.
+        // 4. Exact approved queue/Tasks SA, Scheduler pause & full execution-list drain preconditions, v1 Job schema,
+        //    spec/status/generation convergence, floor-restore verification, and full effective Job rollback check.
         assertThat(content)
                 .contains("RUN_DISPATCH_QUEUE_NAME: proovy-run-dispatch")
                 .contains("TASKS_SA_NAME: proovy-tasks-sa")
@@ -199,8 +200,15 @@ class DeployWorkflowHygieneTest {
                 .contains("SCHEDULER_SA_EMAIL")
                 .contains("scheduler_paused_and_job_drained:")
                 .contains("prev_job_schema_compatible:")
+                .contains("gcloud run jobs executions list")
+                .contains("job_initial_install")
                 .contains("latestCreatedExecution")
                 .contains("gcloud scheduler jobs describe")
+                .contains("obs_gen == gen")
+                .contains("is_only_rev(spec_traffic")
+                .contains("FAILED_UNRECOVERED_KEEP_SCHEDULER_PAUSED")
+                .contains("obs_plain != expected[\"plain_map\"] or obs_secrets != expected[\"secret_map\"]")
+                .contains("Unsupported Maintenance Job template fields")
                 .contains("FORBIDDEN because prev_job_schema_compatible != true")
                 .contains("restored_and_verified_previous_template")
                 .doesNotContain("json(template.template.containers)");
