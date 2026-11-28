@@ -255,6 +255,64 @@ class BrainRunClientTransportTest {
     }
 
     @Test
+    @DisplayName("Slice C P1#3: deadline 전 진입한 신규 stream은 credential 지연으로 request_deadline_at을 넘기면 grace 안이라도 새 POST를 보내지 않는다")
+    void streamCredentialDelayCrossingRequestDeadlineNeverStartsNewPost() {
+        brain.handle(exchange -> write(openSse(exchange), frame(storedTerminal("status-terminal"))));
+        BrainServiceCredentials slow = () -> {
+            try {
+                Thread.sleep(500);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            return TOKEN;
+        };
+        Instant deadline = request.executionOptions().requestDeadlineAt().toInstant();
+        Clock nearDeadline = Clock.offset(Clock.systemUTC(),
+                Duration.between(Instant.now(), deadline.minusMillis(200)));
+        BrainClientProperties props = new BrainClientProperties(brain.baseUrl(), sharedAuth(),
+                Duration.ofSeconds(2), Duration.ofSeconds(5), Duration.ofSeconds(5),
+                Duration.ofSeconds(5), Duration.ofSeconds(3), Duration.ofMinutes(3), DataSize.ofMegabytes(4));
+        BrainRunClient client = new BrainRunClient(props, slow, nearDeadline);
+
+        int before = brain.received().size();
+        long started = System.nanoTime();
+        assertThatThrownBy(() -> client.stream(request).blockLast(WAIT))
+                .isInstanceOfSatisfying(BrainCallException.class,
+                        error -> assertThat(error.kind()).isEqualTo(BrainFailureKind.DEADLINE_EXCEEDED));
+        assertThat(Duration.ofNanos(System.nanoTime() - started)).isLessThan(Duration.ofMillis(1_000));
+        assertThat(brain.received()).hasSize(before);
+    }
+
+    @Test
+    @DisplayName("Slice C P1#3: status의 credential 발급과 HTTP 응답은 단일 request-timeout 예산을 공유한다")
+    void statusCredentialAndHttpShareSingleRequestTimeoutBudget() {
+        String absent = InternalRunFixtures.load("operations/status-absent.json").get("response").toString();
+        brain.handle(exchange -> {
+            Thread.sleep(260);
+            respond(exchange, 200, absent);
+        });
+        BrainServiceCredentials slowCred = () -> {
+            try {
+                Thread.sleep(200);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            return TOKEN;
+        };
+        BrainClientProperties props = new BrainClientProperties(brain.baseUrl(), sharedAuth(),
+                Duration.ofSeconds(2), Duration.ofMillis(320), Duration.ofSeconds(5),
+                Duration.ofSeconds(5), Duration.ofSeconds(3), Duration.ofMinutes(3), DataSize.ofMegabytes(4));
+        BrainRunClient client = new BrainRunClient(props, slowCred, Clock.systemUTC());
+        RunStatusQuery query = RunStatusQuery.of("run-441", 1, "fence-a1b2");
+
+        long started = System.nanoTime();
+        assertThatThrownBy(() -> client.status(query).block(WAIT))
+                .isInstanceOfSatisfying(BrainCallException.class,
+                        error -> assertThat(error.kind()).isEqualTo(BrainFailureKind.TIMEOUT));
+        assertThat(Duration.ofNanos(System.nanoTime() - started)).isLessThan(Duration.ofMillis(900));
+    }
+
+    @Test
     @DisplayName("분류하지 못한 예외도 kind로 감싸고 URL·fence_token이 담긴 원래 message·cause를 버린다")
     void unknownErrorsAreWrapped() {
         Throwable mapped = client(BEFORE_DEADLINE).mapError(RunOperation.STATUS,

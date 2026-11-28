@@ -88,6 +88,7 @@ public class RunCoordinator implements SmartLifecycle {
     private final AtomicBoolean redispatch = new AtomicBoolean();
     private final Object lifecycleLock = new Object();
     private final Object executionFinishMonitor = new Object();
+    private int activeWakeEntries;
 
     private ScheduledExecutorService control;
     private ThreadPoolExecutor workers;
@@ -178,12 +179,13 @@ public class RunCoordinator implements SmartLifecycle {
                 log.warn("run coordinator workers did not stop in time: remaining={}", executions.size());
                 workers.shutdownNow();
             }
-            // cloud-tasks 워커는 HTTP 스레드에서 동기 실행되므로 lease 만료(finally)가 끝날 때까지 남은 예산 안에서 대기한다.
+            // cloud-tasks 워커는 HTTP 스레드에서 동기 실행되므로 DB claim 진입~lease 만료(finally)가 모두 끝날 때까지 대기한다.
             synchronized (executionFinishMonitor) {
-                while (!executions.isEmpty()) {
+                while (!executions.isEmpty() || activeWakeEntries > 0) {
                     long remMs = TimeUnit.NANOSECONDS.toMillis(remaining(deadline));
                     if (remMs <= 0) {
-                        log.warn("sync wake executions did not finish in time: remaining={}", executions.size());
+                        log.warn("sync wake executions did not finish in time: remaining={}, activeWakeEntries={}",
+                                executions.size(), activeWakeEntries);
                         break;
                     }
                     executionFinishMonitor.wait(Math.min(remMs, 50L));
@@ -501,80 +503,92 @@ public class RunCoordinator implements SmartLifecycle {
      * 기존 {@link RunClaimStore} 조건부 claim·전역 슬롯·fencing·heartbeat·{@link RunExecution} 엔진을 그대로 재사용한다.
      */
     public WakeExecutionOutcome executeSynchronouslyForWake(UUID runId) {
-        if (!running.get()) {
-            return WakeExecutionOutcome.NONTERMINAL_RETRY;
+        synchronized (lifecycleLock) {
+            if (!running.get()) {
+                return WakeExecutionOutcome.NONTERMINAL_RETRY;
+            }
+            synchronized (executionFinishMonitor) {
+                activeWakeEntries++;
+            }
         }
-        if (executions.containsKey(runId)) {
-            return WakeExecutionOutcome.LIVE_LEASE;
-        }
-        if (!slots.tryAcquire()) {
-            return WakeExecutionOutcome.SATURATED;
-        }
-        ClaimedRun claimed = null;
-        Mode mode = null;
-        boolean saturated = false;
-        boolean permitHandedOff = false;
         try {
-            // 1) 공유 DB 잠금 아래 전역 슬롯 상한 + PENDING 단건 claim을 한 트랜잭션으로 원자 수행
-            RunClaimStore.ClaimByIdResult pending = claims.claimById(runId, owner, newFence(),
-                    properties.leaseTtl(), properties.minDispatchRemaining(), properties.maxConcurrentRuns());
-            if (pending.outcome() == RunClaimStore.ClaimByIdOutcome.CLAIMED) {
-                claimed = pending.claim();
-                mode = Mode.DISPATCH;
-                metrics.claimed();
-                log.info("run claimed by wake worker: runId={}, attempt={}", claimed.runId(), claimed.attempt());
-            } else if (pending.outcome() == RunClaimStore.ClaimByIdOutcome.LOCK_CONTENDED) {
-                return WakeExecutionOutcome.NONTERMINAL_RETRY;
-            } else if (pending.outcome() == RunClaimStore.ClaimByIdOutcome.SATURATED) {
-                saturated = true;
-            }
-            // 2) PENDING이 아니었으면 만료된 stale RUNNING|RETRYING 인수 시도(전역 슬롯은 이미 차지 중)
-            if (claimed == null) {
-                Optional<StaleRun> stale = claims.takeOverById(runId, owner, properties.leaseTtl());
-                if (stale.isPresent()) {
-                    claimed = stale.get().claim();
-                    mode = stale.get().recoveryCount() > properties.recovery().maxRecoveries()
-                            ? Mode.FINAL_CHECK : Mode.RECOVER;
-                    metrics.recovery(mode == Mode.RECOVER ? "TAKEN" : "LIMIT_EXCEEDED");
-                    log.info("stale run taken over by wake worker: runId={}, attempt={}, recoveryCount={}, mode={}",
-                            runId, claimed.attempt(), stale.get().recoveryCount(), mode);
-                }
-            }
-            if (claimed == null) {
-                if (saturated || claims.countActiveExecutions() >= properties.maxConcurrentRuns()) {
-                    return WakeExecutionOutcome.SATURATED;
-                }
+            if (executions.containsKey(runId)) {
                 return WakeExecutionOutcome.LIVE_LEASE;
             }
-            RunExecution execution = new RunExecution(claimed, mode, dependencies, this::finishedSync);
-            boolean stoppingBeforeRegister = false;
-            boolean alreadyLive = false;
-            synchronized (lifecycleLock) {
-                if (!running.get()) {
-                    stoppingBeforeRegister = true;
-                } else if (executions.putIfAbsent(claimed.runId(), execution) != null) {
-                    alreadyLive = true;
+            if (!slots.tryAcquire()) {
+                return WakeExecutionOutcome.SATURATED;
+            }
+            ClaimedRun claimed = null;
+            Mode mode = null;
+            boolean saturated = false;
+            boolean permitHandedOff = false;
+            try {
+                // 1) 공유 DB 잠금 아래 전역 슬롯 상한 + PENDING 단건 claim을 한 트랜잭션으로 원자 수행
+                RunClaimStore.ClaimByIdResult pending = claims.claimById(runId, owner, newFence(),
+                        properties.leaseTtl(), properties.minDispatchRemaining(), properties.maxConcurrentRuns());
+                if (pending.outcome() == RunClaimStore.ClaimByIdOutcome.CLAIMED) {
+                    claimed = pending.claim();
+                    mode = Mode.DISPATCH;
+                    metrics.claimed();
+                    log.info("run claimed by wake worker: runId={}, attempt={}", claimed.runId(), claimed.attempt());
+                } else if (pending.outcome() == RunClaimStore.ClaimByIdOutcome.LOCK_CONTENDED) {
+                    return WakeExecutionOutcome.NONTERMINAL_RETRY;
+                } else if (pending.outcome() == RunClaimStore.ClaimByIdOutcome.SATURATED) {
+                    saturated = true;
+                }
+                // 2) PENDING이 아니었으면 만료된 stale RUNNING|RETRYING 인수 시도(전역 슬롯은 이미 차지 중)
+                if (claimed == null) {
+                    Optional<StaleRun> stale = claims.takeOverById(runId, owner, properties.leaseTtl());
+                    if (stale.isPresent()) {
+                        claimed = stale.get().claim();
+                        mode = stale.get().recoveryCount() > properties.recovery().maxRecoveries()
+                                ? Mode.FINAL_CHECK : Mode.RECOVER;
+                        metrics.recovery(mode == Mode.RECOVER ? "TAKEN" : "LIMIT_EXCEEDED");
+                        log.info("stale run taken over by wake worker: runId={}, attempt={}, recoveryCount={}, mode={}",
+                                runId, claimed.attempt(), stale.get().recoveryCount(), mode);
+                    }
+                }
+                if (claimed == null) {
+                    if (saturated || claims.countActiveExecutions() >= properties.maxConcurrentRuns()) {
+                        return WakeExecutionOutcome.SATURATED;
+                    }
+                    return WakeExecutionOutcome.LIVE_LEASE;
+                }
+                RunExecution execution = new RunExecution(claimed, mode, dependencies, this::finishedSync);
+                boolean stoppingBeforeRegister = false;
+                boolean alreadyLive = false;
+                synchronized (lifecycleLock) {
+                    if (!running.get()) {
+                        stoppingBeforeRegister = true;
+                    } else if (executions.putIfAbsent(claimed.runId(), execution) != null) {
+                        alreadyLive = true;
+                    }
+                }
+                if (stoppingBeforeRegister) {
+                    try {
+                        claims.expireLeaseBounded(claimed, owner, Duration.ofMillis(500));
+                    } catch (RuntimeException e) {
+                        log.warn("lease expiry failed on stopping wake worker: runId={}, cause={}", runId,
+                                e.getClass().getSimpleName());
+                    }
+                    return WakeExecutionOutcome.NONTERMINAL_RETRY;
+                }
+                if (alreadyLive) {
+                    return WakeExecutionOutcome.LIVE_LEASE;
+                }
+                permitHandedOff = true;
+                execution.run();
+                return execution.result() == RunExecution.Result.SETTLED
+                        ? WakeExecutionOutcome.COMPLETED_STEP : WakeExecutionOutcome.NONTERMINAL_RETRY;
+            } finally {
+                if (!permitHandedOff) {
+                    slots.release();
                 }
             }
-            if (stoppingBeforeRegister) {
-                try {
-                    claims.expireLeaseBounded(claimed, owner, Duration.ofMillis(500));
-                } catch (RuntimeException e) {
-                    log.warn("lease expiry failed on stopping wake worker: runId={}, cause={}", runId,
-                            e.getClass().getSimpleName());
-                }
-                return WakeExecutionOutcome.NONTERMINAL_RETRY;
-            }
-            if (alreadyLive) {
-                return WakeExecutionOutcome.LIVE_LEASE;
-            }
-            permitHandedOff = true;
-            execution.run();
-            return execution.result() == RunExecution.Result.SETTLED
-                    ? WakeExecutionOutcome.COMPLETED_STEP : WakeExecutionOutcome.NONTERMINAL_RETRY;
         } finally {
-            if (!permitHandedOff) {
-                slots.release();
+            synchronized (executionFinishMonitor) {
+                activeWakeEntries = Math.max(0, activeWakeEntries - 1);
+                executionFinishMonitor.notifyAll();
             }
         }
     }

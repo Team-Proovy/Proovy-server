@@ -872,66 +872,76 @@ class RunDurableDispatchPostgresTest {
 
         var proven = wakeCoordinator.reserveForAdmission(user, requestId, fp.sha256());
         ReservationFence fence = proven.fence();
-        // 실제 만료 시각을 지금부터 800ms 뒤로 설정하고, pg_stat_activity로 admission 트랜잭션이
-        // 만료 전에 실제 lock wait에 진입했음을 관찰한 뒤 만료를 넘겨 해제한다(구 now() 구현과 확실히 구분).
+        // 실제 만료 시각을 지금부터 1200ms 뒤로 설정하고, 별도 세션에서 pg_blocking_pids(pid)로
+        // 정확히 blocker PID에 의해 admission 세션이 만료 전에 차단됐음을 관찰한 뒤 만료를 넘겨 해제한다.
         jdbc.update("""
                 UPDATE run_dispatch_reservations
-                SET commit_expires_at = clock_timestamp() + interval '800 milliseconds'
+                SET commit_expires_at = clock_timestamp() + interval '1200 milliseconds'
                 WHERE reservation_id = ?
                 """, fence.reservationId());
         Instant expiresAt = reservationStore.findById(fence.reservationId()).orElseThrow().commitExpiresAt();
 
         CountDownLatch noteLockHeld = new CountDownLatch(1);
+        CountDownLatch releaseBlocker = new CountDownLatch(1);
+        AtomicInteger blockerPid = new AtomicInteger();
         AtomicReference<Boolean> waitedBeforeExpiry = new AtomicReference<>(false);
         ExecutorService pool = Executors.newFixedThreadPool(2);
         try {
             Future<?> blocker = pool.submit(() -> tx.executeWithoutResult(status -> {
+                blockerPid.set(jdbc.queryForObject("SELECT pg_backend_pid()", Integer.class));
                 jdbc.queryForList("SELECT note_id FROM notes WHERE note_id = ? FOR NO KEY UPDATE",
                         Long.class, noteId);
                 noteLockHeld.countDown();
-                // admission 트랜잭션이 실제로 notes 행 잠금 대기(wait_event_type='Lock')에 들어갔는지 관찰
-                Instant observeUntil = expiresAt.plusMillis(300);
-                while (Instant.now().isBefore(observeUntil)) {
-                    Boolean waiting = jdbc.queryForObject("""
-                            SELECT EXISTS (
-                                SELECT 1 FROM pg_stat_activity
-                                WHERE pid <> pg_backend_pid()
-                                  AND wait_event_type = 'Lock'
-                                  AND query ILIKE '%FROM notes WHERE note_id%'
-                            )
-                            """, Boolean.class);
-                    if (Boolean.TRUE.equals(waiting)) {
-                        waitedBeforeExpiry.set(reservationStore.currentDbWallClock().isBefore(expiresAt));
-                        break;
-                    }
-                    try {
-                        Thread.sleep(15);
-                    } catch (InterruptedException e) {
-                        Thread.currentThread().interrupt();
-                        return;
-                    }
-                }
-                // 실제 DB wall clock이 commit_expires_at을 완전히 지난 뒤 잠금을 해제한다.
-                while (!reservationStore.currentDbWallClock().isAfter(expiresAt.plusMillis(150))) {
-                    try {
-                        Thread.sleep(25);
-                    } catch (InterruptedException e) {
-                        Thread.currentThread().interrupt();
-                        return;
-                    }
+                try {
+                    releaseBlocker.await(10, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
                 }
             }));
             assertThat(noteLockHeld.await(5, TimeUnit.SECONDS)).isTrue();
 
+            // 별도 세션(blocker 트랜잭션 밖)에서 blockerPid가 실제 대기 세션을 차단 중인지 관찰
+            Future<?> observer = pool.submit(() -> {
+                try {
+                    int bPid = blockerPid.get();
+                    Instant observeUntil = expiresAt.plusMillis(300);
+                    while (Instant.now().isBefore(observeUntil)) {
+                        Boolean blockedByExactPid = jdbc.queryForObject("""
+                                SELECT EXISTS (
+                                    SELECT 1 FROM pg_stat_activity
+                                    WHERE pid <> ?
+                                      AND wait_event_type = 'Lock'
+                                      AND ? = ANY(pg_blocking_pids(pid))
+                                )
+                                """, Boolean.class, bPid, bPid);
+                        if (Boolean.TRUE.equals(blockedByExactPid)) {
+                            waitedBeforeExpiry.set(reservationStore.currentDbWallClock().isBefore(expiresAt));
+                            break;
+                        }
+                        Thread.sleep(15);
+                    }
+                    while (!reservationStore.currentDbWallClock().isAfter(expiresAt.plusMillis(150))) {
+                        Thread.sleep(25);
+                    }
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                } finally {
+                    releaseBlocker.countDown();
+                }
+            });
+
             assertThatThrownBy(() -> admissionTransaction.admit(user, req, fp, fence))
                     .isInstanceOf(RunDispatchUnavailableException.class);
-            blocker.get(5, TimeUnit.SECONDS);
+            observer.get(10, TimeUnit.SECONDS);
+            blocker.get(10, TimeUnit.SECONDS);
 
-            assertThat(waitedBeforeExpiry.get()).as("admission lock wait must start before commit_expires_at").isTrue();
+            assertThat(waitedBeforeExpiry.get())
+                    .as("admission session must be blocked by exact blockerPid before commit_expires_at").isTrue();
             assertThat(jdbc.queryForObject("SELECT count(*) FROM ai_runs WHERE request_id = ?",
                     Long.class, requestId)).isZero();
             assertThat(credits(user)).isEqualTo(DAILY_CREDITS);
         } finally {
+            releaseBlocker.countDown();
             pool.shutdownNow();
         }
     }
@@ -945,57 +955,37 @@ class RunDurableDispatchPostgresTest {
         RunAdmission runningRun = admit(user, reqId);
         RunWakePayload admitWake = queue.createCalls().get(queue.createCalls().size() - 1).payload();
 
-        ExecutorService pool = Executors.newFixedThreadPool(2);
+        ExecutorService pool = Executors.newFixedThreadPool(3);
         AtomicReference<Boolean> waitedBeforeExpiry = new AtomicReference<>(false);
+        CountDownLatch releaseBlocker = new CountDownLatch(1);
         try {
             Future<HttpResponse<String>> runningWorker = pool.submit(() -> postWake(admitWake, WORKER_TOKEN));
             await(() -> "RUNNING".equals(runRow(runningRun.runId()).get("status")));
 
             CountDownLatch runLockHeld = new CountDownLatch(1);
+            AtomicInteger blockerPid = new AtomicInteger();
             AtomicReference<Future<?>> lockHolder = new AtomicReference<>();
-            // CANCEL_RUN 사전 예약 직후 commit_expires_at을 800ms 뒤로 당기고, ai_runs 잠금을 쥔 채
-            // cancel 트랜잭션이 만료 전 실제 lock wait에 진입했음을 관찰한 뒤 만료를 넘겨 해제한다.
+            AtomicReference<Future<?>> observerRef = new AtomicReference<>();
+            // CANCEL_RUN 사전 예약 직후 commit_expires_at을 1200ms 뒤로 당기고, 별도 세션에서
+            // pg_blocking_pids(pid)로 cancel 세션이 blockerPid에 차단됐음을 만료 전에 관찰한 뒤 해제한다.
             queue.onCreate(enqueued -> {
                 if (enqueued.payload().operation() == RunWakeOperation.CANCEL_RUN) {
                     jdbc.update("""
                             UPDATE run_dispatch_reservations
-                            SET commit_expires_at = clock_timestamp() + interval '800 milliseconds'
+                            SET commit_expires_at = clock_timestamp() + interval '1200 milliseconds'
                             WHERE reservation_id = ?
                             """, enqueued.payload().reservationId());
                     Instant expiresAt = reservationStore.findById(enqueued.payload().reservationId())
                             .orElseThrow().commitExpiresAt();
                     lockHolder.set(pool.submit(() -> tx.executeWithoutResult(status -> {
+                        blockerPid.set(jdbc.queryForObject("SELECT pg_backend_pid()", Integer.class));
                         jdbc.queryForList("SELECT run_id FROM ai_runs WHERE run_id = ? FOR UPDATE",
                                 UUID.class, runningRun.runId());
                         runLockHeld.countDown();
-                        Instant observeUntil = expiresAt.plusMillis(300);
-                        while (Instant.now().isBefore(observeUntil)) {
-                            Boolean waiting = jdbc.queryForObject("""
-                                    SELECT EXISTS (
-                                        SELECT 1 FROM pg_stat_activity
-                                        WHERE pid <> pg_backend_pid()
-                                          AND wait_event_type = 'Lock'
-                                          AND query ILIKE '%FROM ai_runs WHERE run_id%'
-                                    )
-                                    """, Boolean.class);
-                            if (Boolean.TRUE.equals(waiting)) {
-                                waitedBeforeExpiry.set(reservationStore.currentDbWallClock().isBefore(expiresAt));
-                                break;
-                            }
-                            try {
-                                Thread.sleep(15);
-                            } catch (InterruptedException e) {
-                                Thread.currentThread().interrupt();
-                                return;
-                            }
-                        }
-                        while (!reservationStore.currentDbWallClock().isAfter(expiresAt.plusMillis(150))) {
-                            try {
-                                Thread.sleep(25);
-                            } catch (InterruptedException e) {
-                                Thread.currentThread().interrupt();
-                                return;
-                            }
+                        try {
+                            releaseBlocker.await(10, TimeUnit.SECONDS);
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
                         }
                     })));
                     try {
@@ -1003,20 +993,53 @@ class RunDurableDispatchPostgresTest {
                     } catch (InterruptedException e) {
                         Thread.currentThread().interrupt();
                     }
+                    observerRef.set(pool.submit(() -> {
+                        try {
+                            int bPid = blockerPid.get();
+                            Instant observeUntil = expiresAt.plusMillis(300);
+                            while (Instant.now().isBefore(observeUntil)) {
+                                Boolean blockedByExactPid = jdbc.queryForObject("""
+                                        SELECT EXISTS (
+                                            SELECT 1 FROM pg_stat_activity
+                                            WHERE pid <> ?
+                                              AND wait_event_type = 'Lock'
+                                              AND ? = ANY(pg_blocking_pids(pid))
+                                        )
+                                        """, Boolean.class, bPid, bPid);
+                                if (Boolean.TRUE.equals(blockedByExactPid)) {
+                                    waitedBeforeExpiry.set(reservationStore.currentDbWallClock().isBefore(expiresAt));
+                                    break;
+                                }
+                                Thread.sleep(15);
+                            }
+                            while (!reservationStore.currentDbWallClock().isAfter(expiresAt.plusMillis(150))) {
+                                Thread.sleep(25);
+                            }
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                        } finally {
+                            releaseBlocker.countDown();
+                        }
+                    }));
                 }
             });
 
             assertThatThrownBy(() -> cancelService.cancel(user, runningRun.runId().toString(), null))
                     .isInstanceOf(RunDispatchUnavailableException.class);
-            if (lockHolder.get() != null) {
-                lockHolder.get().get(5, TimeUnit.SECONDS);
+            if (observerRef.get() != null) {
+                observerRef.get().get(10, TimeUnit.SECONDS);
             }
-            assertThat(waitedBeforeExpiry.get()).as("cancel lock wait must start before commit_expires_at").isTrue();
+            if (lockHolder.get() != null) {
+                lockHolder.get().get(10, TimeUnit.SECONDS);
+            }
+            assertThat(waitedBeforeExpiry.get())
+                    .as("cancel session must be blocked by exact blockerPid before commit_expires_at").isTrue();
             assertThat(runRow(runningRun.runId()).get("status")).isEqualTo("RUNNING");
             brain.releaseStream(reqId);
             assertThat(runningWorker.get(15, TimeUnit.SECONDS).statusCode()).isEqualTo(200);
         } finally {
             queue.onCreate(null);
+            releaseBlocker.countDown();
             brain.releaseStream(reqId);
             pool.shutdownNow();
         }
@@ -1564,6 +1587,67 @@ class RunDurableDispatchPostgresTest {
         assertThat(settled.outcome()).isEqualTo(TerminalSettlement.Outcome.COMMITTED);
         assertThat(runRow(admitted2.runId()).get("runtime_cleanup_at")).isNotNull();
         assertThat(runtimeCleanupService.hasDurableCleanupRecord(admitted2.runId())).isTrue();
+    }
+
+    @Test
+    @DisplayName("Slice C P1#1 + P2#1: REQUIRES_NEW 예약은 외부 미커밋 트랜잭션 밖에서도 즉시 가시적이며, closeIfOpen 55P03은 원래 503/도메인 예외를 가리지 않는다")
+    void requiresNewReservationVisibleOutsideOuterTxAndCloseIfOpen55P03PreservesOriginalError() throws Exception {
+        // 1) 외부 트랜잭션이 커밋되기 전에도 REQUIRES_NEW로 생성된 OPEN 예약이 별도 세션에 즉시 보인다
+        long user = newUser();
+        String binding = "rn-req-" + UUID.randomUUID();
+        ExecutorService pool = Executors.newSingleThreadExecutor();
+        try {
+            tx.executeWithoutResult(status -> {
+                var acquired = reservationStore.acquireOrReuse(
+                        RunWakeOperation.ADMIT_RUN, binding, user, null, "d".repeat(64),
+                        "projects/proovy-test/locations/asia-northeast3/queues/run-wake",
+                        Duration.ofSeconds(15), 5, 4);
+                assertThat(acquired.status()).isEqualTo(RunDispatchReservationStore.AcquireStatus.OPEN_READY);
+                UUID resId = acquired.reservation().reservationId();
+                // 외부 트랜잭션이 아직 열려 있는 동안 별도 스레드(별도 DB 세션)에서 조회 가능해야 한다
+                try {
+                    var visibleInOtherSession = pool.submit(() -> reservationStore.findById(resId))
+                            .get(5, TimeUnit.SECONDS);
+                    assertThat(visibleInOtherSession).isPresent();
+                    assertThat(visibleInOtherSession.get().state()).isEqualTo(RunDispatchReservationStore.State.OPEN);
+                } catch (Exception e) {
+                    throw new RuntimeException(e);
+                }
+            });
+        } finally {
+            pool.shutdownNow();
+        }
+
+        // 2) closeIfOpen에서 55P03이 발생해도 UNAVAILABLE의 원래 503(RunDispatchUnavailableException)과
+        //    releaseUncommitted의 비예외 정리가 500으로 가려지지 않는다
+        RunDispatchReservationStore closeTimeoutStore = new RunDispatchReservationStore(jdbc, tx) {
+            @Override
+            public void closeIfOpen(UUID reservationId, int expectedGeneration) {
+                throw new org.springframework.dao.CannotAcquireLockException(
+                        "close lock timeout",
+                        new java.sql.SQLException("canceling statement due to lock timeout", "55P03"));
+            }
+        };
+        RunDispatchProperties props = new RunDispatchProperties(
+                RunDispatchProperties.DispatchMode.CLOUD_TASKS,
+                "projects/p/locations/asia-northeast3/queues/q",
+                URI.create("https://cloudtasks.googleapis.com"),
+                URI.create("https://api.example"),
+                "https://api.example",
+                "proovy-tasks-sa@p.iam.gserviceaccount.com",
+                null,
+                RunDispatchProperties.WorkerAuthMode.OIDC,
+                null, null,
+                Duration.ofSeconds(6), Duration.ofSeconds(4), Duration.ofSeconds(20),
+                5, 4, Duration.ofSeconds(3), Duration.ofSeconds(300));
+        RunWakeReservationCoordinator coord = new RunWakeReservationCoordinator(props, closeTimeoutStore, queue);
+
+        queue.scriptCreate(CreateOutcome.UNAVAILABLE);
+        assertThatThrownBy(() -> coord.reserveForAdmission(newUser(), "close-55p03-" + UUID.randomUUID(), "c".repeat(64)))
+                .isInstanceOf(RunDispatchUnavailableException.class);
+        // releaseUncommitted 역시 55P03을 삼키고 호출자의 원래 도메인 예외를 보존한다
+        coord.releaseUncommitted(new ReservationFence(UUID.randomUUID(), RunWakeOperation.ADMIT_RUN,
+                UUID.randomUUID(), 1));
     }
 
     // ------------------------------------------------------------------

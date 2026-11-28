@@ -11,6 +11,7 @@ import java.util.Optional;
 import java.util.UUID;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Component;
+import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.support.TransactionTemplate;
 
 /**
@@ -87,10 +88,23 @@ public class RunDispatchReservationStore {
 
     private final JdbcTemplate jdbc;
     private final TransactionTemplate tx;
+    /**
+     * OPEN 예약 생성·세대 전진·닫기·워커 검사는 항상 REQUIRES_NEW로 즉시 커밋한다.
+     * 외부 @Transactional(예: 향후 S13 soft-delete 진입점) 안에서 호출되더라도 큐 생성 전에
+     * 다른 DB 세션(워커)이 OPEN 예약을 반드시 관찰할 수 있게 보장한다.
+     */
+    private final TransactionTemplate requiresNewTx;
 
     public RunDispatchReservationStore(JdbcTemplate jdbc, TransactionTemplate tx) {
         this.jdbc = jdbc;
         this.tx = tx;
+        if (tx != null && tx.getTransactionManager() != null) {
+            TransactionTemplate rn = new TransactionTemplate(tx.getTransactionManager());
+            rn.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+            this.requiresNewTx = rn;
+        } else {
+            this.requiresNewTx = tx;
+        }
     }
 
     /**
@@ -139,7 +153,7 @@ public class RunDispatchReservationStore {
             Duration commitWindow,
             int maxGenerations,
             int maxOpenPerUser) {
-        return tx.execute(status -> {
+        return requiresNewTx.execute(status -> {
             applyLocalLockTimeout(DEFAULT_LOCK_TIMEOUT);
             lockUserQuota(userId);
             Optional<Reservation> existing = lockByBinding(operation, bindingKey);
@@ -220,7 +234,7 @@ public class RunDispatchReservationStore {
     public AdvanceResult advanceGeneration(
             UUID reservationId, int expectedGeneration, String queuePath, Duration commitWindow,
             int maxGenerations, int maxOpenPerUser) {
-        return tx.execute(status -> {
+        return requiresNewTx.execute(status -> {
             applyLocalLockTimeout(DEFAULT_LOCK_TIMEOUT);
             List<Long> ownerRows = jdbc.queryForList(
                     "SELECT user_id FROM run_dispatch_reservations WHERE reservation_id = ?",
@@ -276,7 +290,7 @@ public class RunDispatchReservationStore {
      * 큐 장애·전제조건 실패로 커밋을 포기할 때 아직 OPEN인 해당 세대를 닫는다.
      */
     public void closeIfOpen(UUID reservationId, int expectedGeneration) {
-        tx.executeWithoutResult(status -> {
+        requiresNewTx.executeWithoutResult(status -> {
             applyLocalLockTimeout(DEFAULT_LOCK_TIMEOUT);
             jdbc.update("""
                     UPDATE run_dispatch_reservations
@@ -319,7 +333,7 @@ public class RunDispatchReservationStore {
      * 잠금 획득 후 실제 DB wall clock({@code clock_timestamp()})으로 만료 여부를 판정한다.
      */
     public WorkerInspection inspectForWorker(RunWakePayload payload) {
-        return tx.execute(status -> {
+        return requiresNewTx.execute(status -> {
             applyLocalLockTimeout(DEFAULT_LOCK_TIMEOUT);
             Optional<Reservation> locked = lockById(payload.reservationId());
             if (locked.isEmpty()) {

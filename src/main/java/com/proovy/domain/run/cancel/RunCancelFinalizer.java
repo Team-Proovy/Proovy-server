@@ -390,6 +390,8 @@ public class RunCancelFinalizer implements SmartLifecycle {
         boolean requireExpiredLease = "brain_absent".equals(reason);
         Duration cleanupDelay = cleanupDelay();
         Confirmation result = store.inTransactions(() -> {
+            jdbc.execute("SET LOCAL lock_timeout = '500ms'");
+            jdbc.execute("SET LOCAL statement_timeout = '1000ms'");
             Optional<RunCancelStore.LockedRun> locked = store.lock(runId);
             if (locked.isEmpty() || locked.get().status() != AiRunStatus.CANCELING) {
                 return Confirmation.ALREADY_DONE;

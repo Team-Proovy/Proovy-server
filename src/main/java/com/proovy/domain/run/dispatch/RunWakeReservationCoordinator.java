@@ -74,7 +74,18 @@ public class RunWakeReservationCoordinator {
 
     public void releaseUncommitted(ReservationFence fence) {
         if (fence != null) {
-            store.closeIfOpen(fence.reservationId(), fence.generation());
+            closeIfOpenBestEffort(fence.reservationId(), fence.generation());
+        }
+    }
+
+    private void closeIfOpenBestEffort(UUID reservationId, int generation) {
+        try {
+            store.closeIfOpen(reservationId, generation);
+        } catch (RuntimeException e) {
+            // cleanup UPDATE 경합(55P03 등)이 원래 503 또는 도메인 거절 응답을 500으로 가리지 않게 한다.
+            // DB commit_expires_at 만료 펜스가 OPEN 행을 안전하게 닫는다.
+            log.warn("best-effort closeIfOpen failed (deferred to commit-window expiry fence): reservationId={}, gen={}, cause={}",
+                    reservationId, generation, e.getClass().getSimpleName());
         }
     }
 
@@ -105,7 +116,7 @@ public class RunWakeReservationCoordinator {
             }
 
             if (created == CreateOutcome.UNAVAILABLE) {
-                store.closeIfOpen(reservation.reservationId(), reservation.generation());
+                closeIfOpenBestEffort(reservation.reservationId(), reservation.generation());
                 throw new RunDispatchUnavailableException("wake queue unavailable before commit");
             }
 
