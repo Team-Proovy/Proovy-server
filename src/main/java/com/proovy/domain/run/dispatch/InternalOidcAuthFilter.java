@@ -15,18 +15,29 @@ import org.springframework.web.filter.OncePerRequestFilter;
 
 /**
  * {@code /internal/v1/worker/**} 전용 fail-closed 인증 필터.
- * 사용자 JWT나 무토큰·위조 OIDC 토큰은 즉시 401/403으로 거부하며 절대 다음 필터나 컨트롤러로 통과시키지 않는다.
+ * 일반 Cloud Tasks 워커 경로({@code ROLE_INTERNAL_WORKER})와 운영자 복구 경로({@code /runs/repair},
+ * {@code ROLE_INTERNAL_REPAIR})를 별도 검증기·별도 권한으로 격리한다.
  */
 @Slf4j
 public class InternalOidcAuthFilter extends OncePerRequestFilter {
 
     private static final String BEARER_PREFIX = "Bearer ";
+    private static final String REPAIR_PATH = "/internal/v1/worker/runs/repair";
     private static final SimpleGrantedAuthority WORKER_ROLE = new SimpleGrantedAuthority("ROLE_INTERNAL_WORKER");
+    private static final SimpleGrantedAuthority REPAIR_ROLE = new SimpleGrantedAuthority("ROLE_INTERNAL_REPAIR");
 
-    private final InternalOidcTokenVerifier verifier;
+    private final InternalOidcTokenVerifier workerVerifier;
+    private final InternalOidcTokenVerifier repairVerifier;
 
-    public InternalOidcAuthFilter(InternalOidcTokenVerifier verifier) {
-        this.verifier = verifier;
+    public InternalOidcAuthFilter(InternalOidcTokenVerifier workerVerifier) {
+        this(workerVerifier, null);
+    }
+
+    public InternalOidcAuthFilter(
+            InternalOidcTokenVerifier workerVerifier,
+            InternalOidcTokenVerifier repairVerifier) {
+        this.workerVerifier = workerVerifier;
+        this.repairVerifier = repairVerifier;
     }
 
     @Override
@@ -34,8 +45,13 @@ public class InternalOidcAuthFilter extends OncePerRequestFilter {
             HttpServletRequest request,
             HttpServletResponse response,
             FilterChain filterChain) throws ServletException, IOException {
-        if (verifier == null) {
-            reject(response, HttpServletResponse.SC_FORBIDDEN, "internal worker endpoint disabled");
+        boolean isRepair = REPAIR_PATH.equals(request.getRequestURI());
+        InternalOidcTokenVerifier activeVerifier = isRepair ? repairVerifier : workerVerifier;
+        SimpleGrantedAuthority grantedRole = isRepair ? REPAIR_ROLE : WORKER_ROLE;
+
+        if (activeVerifier == null) {
+            reject(response, HttpServletResponse.SC_FORBIDDEN,
+                    isRepair ? "internal repair endpoint disabled" : "internal worker endpoint disabled");
             return;
         }
         String header = request.getHeader("Authorization");
@@ -45,9 +61,9 @@ public class InternalOidcAuthFilter extends OncePerRequestFilter {
         }
         String token = header.substring(BEARER_PREFIX.length()).trim();
         try {
-            InternalOidcTokenVerifier.VerifiedWorker worker = verifier.verify(token);
+            InternalOidcTokenVerifier.VerifiedWorker worker = activeVerifier.verify(token);
             UsernamePasswordAuthenticationToken auth = new UsernamePasswordAuthenticationToken(
-                    worker.email(), null, List.of(WORKER_ROLE));
+                    worker.email(), null, List.of(grantedRole));
             SecurityContextHolder.getContext().setAuthentication(auth);
         } catch (InternalOidcTokenVerifier.VerificationException e) {
             log.warn("internal worker auth rejected: path={}, reason={}", request.getRequestURI(), e.getMessage());

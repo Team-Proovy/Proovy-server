@@ -49,8 +49,8 @@ public class RunDispatchConfig {
                 Clock.systemUTC());
     }
 
-    @Bean
-    @ConditionalOnMissingBean(InternalOidcTokenVerifier.class)
+    @Bean(name = "internalOidcTokenVerifier")
+    @ConditionalOnMissingBean(name = "internalOidcTokenVerifier")
     @ConditionalOnProperty(prefix = "proovy.run.dispatch", name = "mode", havingValue = "cloud-tasks")
     public InternalOidcTokenVerifier internalOidcTokenVerifier(
             RunDispatchProperties properties,
@@ -65,9 +65,45 @@ public class RunDispatchConfig {
         };
     }
 
+    /**
+     * {@code /internal/v1/worker/runs/repair} 전용 별도 운영자 인증 검증기(P1#5).
+     * 별도 {@code repair-allowed-service-account-email}(또는 로컬/테스트 전용 {@code repair-shared-token})이
+     * 설정되지 않으면 빈을 등록하지 않아 repair 경로는 fail-closed(403)로 비활성화된다.
+     */
+    @Bean(name = "internalRepairOidcTokenVerifier")
+    @ConditionalOnMissingBean(name = "internalRepairOidcTokenVerifier")
+    @ConditionalOnProperty(prefix = "proovy.run.dispatch", name = "mode", havingValue = "cloud-tasks")
+    public InternalOidcTokenVerifier internalRepairOidcTokenVerifier(
+            RunDispatchProperties properties,
+            @Value("${proovy.api.public-base-url:}") String publicBaseUrl,
+            Environment environment) {
+        ResolvedTargets targets = validateCloudTasksConfig(properties, publicBaseUrl, environment);
+        String repairSa = properties.repairAllowedServiceAccountEmail();
+        if (repairSa == null || repairSa.isBlank()) {
+            return null;
+        }
+        return switch (properties.authMode()) {
+            case OIDC -> new GoogleInternalOidcTokenVerifier(targets.workerAudience(), repairSa);
+            case SHARED_TOKEN -> {
+                if (properties.repairSharedToken() == null || properties.repairSharedToken().isBlank()) {
+                    throw new IllegalStateException(
+                            "proovy.run.dispatch.repair-shared-token is required when repair SA is configured in shared-token mode");
+                }
+                yield new SharedTokenInternalVerifier(properties.repairSharedToken(), repairSa);
+            }
+        };
+    }
+
     static ResolvedTargets validateCloudTasksConfig(
             RunDispatchProperties properties, String publicBaseUrl, Environment environment) {
         boolean prod = environment.acceptsProfiles(Profiles.of("prod"));
+        boolean maintenanceJob = environment.acceptsProfiles(Profiles.of("maintenance-job"));
+        // cloud-tasks 모드에서 coordinator가 꺼져 있으면 과금은 성공하지만 워커가 실행할 수 없다 — 기동 시 차단한다.
+        String coordinatorEnabled = environment.getProperty("proovy.run.coordinator.enabled");
+        if (!maintenanceJob && "false".equalsIgnoreCase(coordinatorEnabled)) {
+            throw new IllegalStateException(
+                    "proovy.run.dispatch.mode=cloud-tasks requires proovy.run.coordinator.enabled=true");
+        }
         if (prod && properties.authMode() != WorkerAuthMode.OIDC) {
             throw new IllegalStateException(
                     "prod profile requires proovy.run.dispatch.auth-mode=oidc for cloud-tasks dispatch");
@@ -80,6 +116,13 @@ public class RunDispatchConfig {
         if (properties.allowedServiceAccountEmail() == null || properties.allowedServiceAccountEmail().isBlank()) {
             throw new IllegalStateException(
                     "proovy.run.dispatch.allowed-service-account-email is required in cloud-tasks mode");
+        }
+        if (properties.repairAllowedServiceAccountEmail() != null
+                && !properties.repairAllowedServiceAccountEmail().isBlank()
+                && properties.repairAllowedServiceAccountEmail().trim()
+                        .equalsIgnoreCase(properties.allowedServiceAccountEmail().trim())) {
+            throw new IllegalStateException(
+                    "proovy.run.dispatch.repair-allowed-service-account-email must be distinct from allowed-service-account-email");
         }
         URI targetUrl = resolveTargetUrl(properties.workerTargetUrl(), publicBaseUrl);
         String audience = resolveAudience(properties.workerAudience(), publicBaseUrl);

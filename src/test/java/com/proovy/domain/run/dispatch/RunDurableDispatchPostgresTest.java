@@ -142,9 +142,12 @@ import org.springframework.transaction.support.TransactionTemplate;
                 "proovy.run.dispatch.worker-target-url=http://127.0.0.1:8080/internal/v1/worker/wakes",
                 "proovy.run.dispatch.worker-audience=http://127.0.0.1:8080",
                 "proovy.run.dispatch.allowed-service-account-email=proovy-tasks-sa@proovy-test.iam.gserviceaccount.com",
+                "proovy.run.dispatch.repair-allowed-service-account-email=proovy-repair-sa@proovy-test.iam.gserviceaccount.com",
                 "proovy.run.dispatch.auth-mode=shared-token",
                 "proovy.run.dispatch.shared-token=t238-worker-secret",
+                "proovy.run.dispatch.repair-shared-token=t238-repair-secret",
                 "proovy.run.dispatch.initial-wake-delay=2s",
+                "proovy.run.dispatch.cancel-wake-delay=1s",
                 "proovy.run.dispatch.commit-window=15s",
                 "proovy.run.dispatch.max-generations=5",
                 "proovy.run.dispatch.max-open-reservations-per-user=4"
@@ -152,6 +155,7 @@ import org.springframework.transaction.support.TransactionTemplate;
 class RunDurableDispatchPostgresTest {
 
     private static final String WORKER_TOKEN = "t238-worker-secret";
+    private static final String REPAIR_TOKEN = "t238-repair-secret";
     private static final long DAILY_CREDITS = 100;
     private static final Duration WAIT = Duration.ofSeconds(15);
 
@@ -619,13 +623,26 @@ class RunDurableDispatchPostgresTest {
     }
 
     @Test
-    @DisplayName("인증된 /internal/v1/worker/runs/repair는 장애 후 기한 경과 run·만료 고아 예약을 정산하고 무토큰 요청은 401 차단")
+    @DisplayName("P1#5: /internal/v1/worker/runs/repair는 무토큰 401·일반 워커 토큰 403으로 차단하고 별도 repair 권한만 허용한다")
     void authenticatedRepairSettlesOverdueRunsAndRejectsUnauthenticated() throws Exception {
         HttpRequest unauth = HttpRequest.newBuilder()
                 .uri(URI.create("http://127.0.0.1:" + port + "/internal/v1/worker/runs/repair"))
                 .POST(HttpRequest.BodyPublishers.noBody())
                 .build();
         assertThat(http.send(unauth, HttpResponse.BodyHandlers.ofString()).statusCode()).isEqualTo(401);
+
+        // 일반 Cloud Tasks 워커 토큰(ROLE_INTERNAL_WORKER)은 /runs/repair에 접근할 수 없다(403)
+        HttpRequest workerOnRepair = HttpRequest.newBuilder()
+                .uri(URI.create("http://127.0.0.1:" + port + "/internal/v1/worker/runs/repair"))
+                .header("Authorization", "Bearer " + WORKER_TOKEN)
+                .POST(HttpRequest.BodyPublishers.noBody())
+                .build();
+        assertThat(http.send(workerOnRepair, HttpResponse.BodyHandlers.ofString()).statusCode()).isEqualTo(403);
+
+        // 반대로 repair 전용 토큰(ROLE_INTERNAL_REPAIR)은 일반 /runs/execute에 접근할 수 없다(403)
+        HttpResponse<String> repairOnExecute = postWake("/internal/v1/worker/runs/execute",
+                new RunWakePayload(UUID.randomUUID(), RunWakeOperation.ADMIT_RUN, 1), REPAIR_TOKEN);
+        assertThat(repairOnExecute.statusCode()).isEqualTo(403);
 
         long user = newUser();
         UUID overdueRunId = UUID.randomUUID();
@@ -653,7 +670,7 @@ class RunDurableDispatchPostgresTest {
 
         HttpRequest authed = HttpRequest.newBuilder()
                 .uri(URI.create("http://127.0.0.1:" + port + "/internal/v1/worker/runs/repair"))
-                .header("Authorization", "Bearer " + WORKER_TOKEN)
+                .header("Authorization", "Bearer " + REPAIR_TOKEN)
                 .POST(HttpRequest.BodyPublishers.noBody())
                 .build();
         HttpResponse<String> resp = http.send(authed, HttpResponse.BodyHandlers.ofString());
@@ -832,35 +849,62 @@ class RunDurableDispatchPostgresTest {
 
         var proven = wakeCoordinator.reserveForAdmission(user, requestId, fp.sha256());
         ReservationFence fence = proven.fence();
-        // 실제 만료 시각을 지금부터 450ms 뒤로 설정한다.
+        // 실제 만료 시각을 지금부터 800ms 뒤로 설정하고, pg_stat_activity로 admission 트랜잭션이
+        // 만료 전에 실제 lock wait에 진입했음을 관찰한 뒤 만료를 넘겨 해제한다(구 now() 구현과 확실히 구분).
         jdbc.update("""
                 UPDATE run_dispatch_reservations
-                SET commit_expires_at = clock_timestamp() + interval '450 milliseconds'
+                SET commit_expires_at = clock_timestamp() + interval '800 milliseconds'
                 WHERE reservation_id = ?
                 """, fence.reservationId());
+        Instant expiresAt = reservationStore.findById(fence.reservationId()).orElseThrow().commitExpiresAt();
 
         CountDownLatch noteLockHeld = new CountDownLatch(1);
+        AtomicReference<Boolean> waitedBeforeExpiry = new AtomicReference<>(false);
         ExecutorService pool = Executors.newFixedThreadPool(2);
         try {
-            // 스레드 1: Note 행 잠금을 만료 시점(450ms)을 넘긴 850ms 동안 쥔다.
             Future<?> blocker = pool.submit(() -> tx.executeWithoutResult(status -> {
                 jdbc.queryForList("SELECT note_id FROM notes WHERE note_id = ? FOR NO KEY UPDATE",
                         Long.class, noteId);
                 noteLockHeld.countDown();
-                try {
-                    Thread.sleep(850);
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
+                // admission 트랜잭션이 실제로 notes 행 잠금 대기(wait_event_type='Lock')에 들어갔는지 관찰
+                Instant observeUntil = expiresAt.plusMillis(300);
+                while (Instant.now().isBefore(observeUntil)) {
+                    Boolean waiting = jdbc.queryForObject("""
+                            SELECT EXISTS (
+                                SELECT 1 FROM pg_stat_activity
+                                WHERE pid <> pg_backend_pid()
+                                  AND wait_event_type = 'Lock'
+                                  AND query ILIKE '%FROM notes WHERE note_id%'
+                            )
+                            """, Boolean.class);
+                    if (Boolean.TRUE.equals(waiting)) {
+                        waitedBeforeExpiry.set(reservationStore.currentDbWallClock().isBefore(expiresAt));
+                        break;
+                    }
+                    try {
+                        Thread.sleep(15);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        return;
+                    }
+                }
+                // 실제 DB wall clock이 commit_expires_at을 완전히 지난 뒤 잠금을 해제한다.
+                while (!reservationStore.currentDbWallClock().isAfter(expiresAt.plusMillis(150))) {
+                    try {
+                        Thread.sleep(25);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        return;
+                    }
                 }
             }));
             assertThat(noteLockHeld.await(5, TimeUnit.SECONDS)).isTrue();
 
-            // 스레드 2: 만료 전(t≈50ms)에 admission 트랜잭션을 열고 Note 잠금을 기다린다 → 잠금을 얻었을 때는 t≈850ms(만료 후).
-            // now()(트랜잭션 시작 시각)라면 통과했겠지만 clock_timestamp()로 반드시 차단돼야 한다.
             assertThatThrownBy(() -> admissionTransaction.admit(user, req, fp, fence))
                     .isInstanceOf(RunDispatchUnavailableException.class);
             blocker.get(5, TimeUnit.SECONDS);
 
+            assertThat(waitedBeforeExpiry.get()).as("admission lock wait must start before commit_expires_at").isTrue();
             assertThat(jdbc.queryForObject("SELECT count(*) FROM ai_runs WHERE request_id = ?",
                     Long.class, requestId)).isZero();
             assertThat(credits(user)).isEqualTo(DAILY_CREDITS);
@@ -879,28 +923,56 @@ class RunDurableDispatchPostgresTest {
         RunWakePayload admitWake = queue.createCalls().get(queue.createCalls().size() - 1).payload();
 
         ExecutorService pool = Executors.newFixedThreadPool(2);
+        AtomicReference<Boolean> waitedBeforeExpiry = new AtomicReference<>(false);
         try {
             Future<HttpResponse<String>> runningWorker = pool.submit(() -> postWake(admitWake, WORKER_TOKEN));
             await(() -> "RUNNING".equals(runRow(runningRun.runId()).get("status")));
 
             CountDownLatch runLockHeld = new CountDownLatch(1);
             AtomicReference<Future<?>> lockHolder = new AtomicReference<>();
-            // CANCEL_RUN 사전 예약 직후 commit_expires_at을 450ms 뒤로 당기고, ai_runs 잠금을 850ms 동안 쥔다.
+            // CANCEL_RUN 사전 예약 직후 commit_expires_at을 800ms 뒤로 당기고, ai_runs 잠금을 쥔 채
+            // cancel 트랜잭션이 만료 전 실제 lock wait에 진입했음을 관찰한 뒤 만료를 넘겨 해제한다.
             queue.onCreate(enqueued -> {
                 if (enqueued.payload().operation() == RunWakeOperation.CANCEL_RUN) {
                     jdbc.update("""
                             UPDATE run_dispatch_reservations
-                            SET commit_expires_at = clock_timestamp() + interval '450 milliseconds'
+                            SET commit_expires_at = clock_timestamp() + interval '800 milliseconds'
                             WHERE reservation_id = ?
                             """, enqueued.payload().reservationId());
+                    Instant expiresAt = reservationStore.findById(enqueued.payload().reservationId())
+                            .orElseThrow().commitExpiresAt();
                     lockHolder.set(pool.submit(() -> tx.executeWithoutResult(status -> {
                         jdbc.queryForList("SELECT run_id FROM ai_runs WHERE run_id = ? FOR UPDATE",
                                 UUID.class, runningRun.runId());
                         runLockHeld.countDown();
-                        try {
-                            Thread.sleep(850);
-                        } catch (InterruptedException e) {
-                            Thread.currentThread().interrupt();
+                        Instant observeUntil = expiresAt.plusMillis(300);
+                        while (Instant.now().isBefore(observeUntil)) {
+                            Boolean waiting = jdbc.queryForObject("""
+                                    SELECT EXISTS (
+                                        SELECT 1 FROM pg_stat_activity
+                                        WHERE pid <> pg_backend_pid()
+                                          AND wait_event_type = 'Lock'
+                                          AND query ILIKE '%FROM ai_runs WHERE run_id%'
+                                    )
+                                    """, Boolean.class);
+                            if (Boolean.TRUE.equals(waiting)) {
+                                waitedBeforeExpiry.set(reservationStore.currentDbWallClock().isBefore(expiresAt));
+                                break;
+                            }
+                            try {
+                                Thread.sleep(15);
+                            } catch (InterruptedException e) {
+                                Thread.currentThread().interrupt();
+                                return;
+                            }
+                        }
+                        while (!reservationStore.currentDbWallClock().isAfter(expiresAt.plusMillis(150))) {
+                            try {
+                                Thread.sleep(25);
+                            } catch (InterruptedException e) {
+                                Thread.currentThread().interrupt();
+                                return;
+                            }
                         }
                     })));
                     try {
@@ -916,6 +988,7 @@ class RunDurableDispatchPostgresTest {
             if (lockHolder.get() != null) {
                 lockHolder.get().get(5, TimeUnit.SECONDS);
             }
+            assertThat(waitedBeforeExpiry.get()).as("cancel lock wait must start before commit_expires_at").isTrue();
             assertThat(runRow(runningRun.runId()).get("status")).isEqualTo("RUNNING");
             brain.releaseStream(reqId);
             assertThat(runningWorker.get(15, TimeUnit.SECONDS).statusCode()).isEqualTo(200);
@@ -1170,6 +1243,133 @@ class RunDurableDispatchPostgresTest {
         HttpResponse<String> healed = postWake(wake, WORKER_TOKEN);
         assertThat(healed.statusCode()).isEqualTo(200);
         assertThat(runRow(admitted.runId()).get("runtime_cleanup_at")).isNotNull();
+    }
+
+    @Test
+    @DisplayName("P1#5: 자산 삭제 유발 취소(ASSET_DELETING)도 사전 CANCEL_RUN wake 예약과 크래시 후 워커 확정을 따른다")
+    void assetDeletionCancelReservesWakeAndConvergesAfterCrash() throws Exception {
+        long user = newUser();
+        String reqId = UUID.randomUUID().toString();
+        brain.holdStream(reqId);
+        RunAdmission runningRun = admit(user, reqId);
+        RunWakePayload admitWake = queue.createCalls().get(queue.createCalls().size() - 1).payload();
+
+        ExecutorService pool = Executors.newSingleThreadExecutor();
+        try {
+            Future<HttpResponse<String>> runningWorker = pool.submit(() -> postWake(admitWake, WORKER_TOKEN));
+            await(() -> "RUNNING".equals(runRow(runningRun.runId()).get("status")));
+
+            brain.cancelAckState(runningRun.runId().toString(), "terminal");
+            RunCancelResult result = cancelService.cancelForAssetDeletion(user, runningRun.runId());
+            assertThat(result.status()).isEqualTo(PublicRunStatus.CANCELING);
+            assertThat(runRow(runningRun.runId()).get("cancel_cause")).isEqualTo("asset_deleting");
+
+            var lastCall = queue.createCalls().get(queue.createCalls().size() - 1);
+            assertThat(lastCall.payload().operation()).isEqualTo(RunWakeOperation.CANCEL_RUN);
+            assertThat(lastCall.payload().runId()).isEqualTo(runningRun.runId());
+            assertThat(lastCall.delay()).isEqualTo(Duration.ofSeconds(1));
+
+            // CANCELING 커밋 직후 크래시 시뮬레이션 → 재기동 뒤 워커가 CANCELED 확정
+            coordinator.stop();
+            cancelFinalizer.stop();
+            try {
+                brain.releaseStream(reqId);
+            } finally {
+                cancelFinalizer.start();
+                coordinator.start();
+            }
+            runningWorker.get(15, TimeUnit.SECONDS);
+
+            HttpResponse<String> confirmed = postWake("/internal/v1/worker/runs/cancel-finalize",
+                    lastCall.payload(), WORKER_TOKEN);
+            assertThat(confirmed.statusCode()).isEqualTo(200);
+            assertThat(runRow(runningRun.runId()).get("status")).isEqualTo("CANCELED");
+            assertThat(runRow(runningRun.runId()).get("cancel_cause")).isEqualTo("asset_deleting");
+            assertThat(runRow(runningRun.runId()).get("runtime_cleanup_at")).isNotNull();
+        } finally {
+            brain.releaseStream(reqId);
+            pool.shutdownNow();
+        }
+    }
+
+    @Test
+    @DisplayName("Slice A P2#1 + P2: 예약 잠금 55P03은 503(RunDispatchUnavailableException)으로 매핑되고, 만료 CLOSED 소진 후 복구된다")
+    void lockTimeoutMapsTo503AndGenerationExhaustionRecoversAfterClosedWindowExpiry() {
+        // 1) 55P03 SQLSTATE 매핑 검증
+        RunDispatchReservationStore lockTimeoutStore = new RunDispatchReservationStore(jdbc, tx) {
+            @Override
+            public AcquireResult acquireOrReuse(RunWakeOperation operation, String bindingKey, long userId,
+                    UUID candidateRunId, String requestFingerprint, String queuePath, Duration commitWindow,
+                    int maxGenerations, int maxOpenPerUser) {
+                throw new org.springframework.dao.CannotAcquireLockException(
+                        "lock timeout", new java.sql.SQLException("canceling statement due to lock timeout", "55P03"));
+            }
+        };
+        RunDispatchProperties props = new RunDispatchProperties(
+                RunDispatchProperties.DispatchMode.CLOUD_TASKS,
+                "projects/p/locations/asia-northeast3/queues/q",
+                URI.create("https://cloudtasks.googleapis.com"),
+                URI.create("https://api.example"),
+                "https://api.example",
+                "proovy-tasks-sa@p.iam.gserviceaccount.com",
+                null,
+                RunDispatchProperties.WorkerAuthMode.OIDC,
+                null, null,
+                Duration.ofSeconds(6), Duration.ofSeconds(4), Duration.ofSeconds(20),
+                5, 4, Duration.ofSeconds(3), Duration.ofSeconds(300));
+        RunWakeReservationCoordinator timeoutCoordinator = new RunWakeReservationCoordinator(props, lockTimeoutStore, queue);
+        assertThatThrownBy(() -> timeoutCoordinator.reserveForAdmission(1L, "req-55p03", "f".repeat(64)))
+                .isInstanceOf(RunDispatchUnavailableException.class);
+
+        // 2) 큐 UNAVAILABLE 반복으로 maxGenerations(5) 소진 → 윈도우 내 6번째는 503 → 윈도우 만료 뒤 새 reservationId로 복구
+        long user = newUser();
+        String reqId = UUID.randomUUID().toString();
+        String fp = "e".repeat(64);
+        queue.scriptCreate(CreateOutcome.UNAVAILABLE, CreateOutcome.UNAVAILABLE, CreateOutcome.UNAVAILABLE,
+                CreateOutcome.UNAVAILABLE, CreateOutcome.UNAVAILABLE);
+        for (int i = 0; i < 5; i++) {
+            assertThatThrownBy(() -> wakeCoordinator.reserveForAdmission(user, reqId, fp))
+                    .isInstanceOf(RunDispatchUnavailableException.class);
+        }
+        UUID exhaustedResId = queue.createCalls().get(0).payload().reservationId();
+        assertThatThrownBy(() -> wakeCoordinator.reserveForAdmission(user, reqId, fp))
+                .isInstanceOf(RunDispatchUnavailableException.class);
+
+        // 이전 commit_expires_at 만료 후 큐 정상 회복 시 새 reservationId·새 taskName으로 복구(구 이름은 영구 불활성)
+        jdbc.update("UPDATE run_dispatch_reservations SET commit_expires_at = clock_timestamp() - interval '1 second' WHERE reservation_id = ?",
+                exhaustedResId);
+        queue.scriptCreate(CreateOutcome.CREATED);
+        var recovered = wakeCoordinator.reserveForAdmission(user, reqId, fp);
+        assertThat(recovered.alreadyCommitted()).isFalse();
+        assertThat(recovered.fence().reservationId()).isNotEqualTo(exhaustedResId);
+        assertThat(recovered.fence().generation()).isEqualTo(1);
+    }
+
+    @Test
+    @DisplayName("P1#6: 종료(stop)와 겹친 동시 wake는 무신호 실행으로 남지 않고 503·즉시 lease 만료로 정리된다")
+    void concurrentWakeArrivingDuringCoordinatorStopReturns503AndExpiresLease() throws Exception {
+        long user = newUser();
+        String reqId = UUID.randomUUID().toString();
+        brain.holdStream(reqId);
+        RunAdmission admitted = admit(user, reqId);
+        RunWakePayload wake = queue.createCalls().get(queue.createCalls().size() - 1).payload();
+
+        ExecutorService pool = Executors.newSingleThreadExecutor();
+        try {
+            coordinator.stop();
+            // stop 직후 도착한 wake는 즉시 503을 반환하고 실행을 등록하지 않는다.
+            HttpResponse<String> whileStopped = postWake("/internal/v1/worker/runs/execute", wake, WORKER_TOKEN);
+            assertThat(whileStopped.statusCode()).isEqualTo(503);
+            assertThat(coordinator.isExecuting(admitted.runId())).isFalse();
+            assertThat(runRow(admitted.runId()).get("status")).isEqualTo("PENDING");
+        } finally {
+            coordinator.start();
+            brain.releaseStream(reqId);
+            pool.shutdownNow();
+        }
+        // 재기동 후 재전달 wake로 정상 완료
+        assertThat(postWake("/internal/v1/worker/runs/execute", wake, WORKER_TOKEN).statusCode()).isEqualTo(200);
+        assertThat(runRow(admitted.runId()).get("status")).isEqualTo("COMPLETED");
     }
 
     // ------------------------------------------------------------------

@@ -267,8 +267,11 @@ final class RunExecution implements Runnable {
             log.warn("retry count not persisted: runId={}, cause={}", claim.runId(),
                     unavailable.getClass().getSimpleName());
         }
-        if (await(policy.backoff(resends))) {
+        if (awaitClamped(policy.backoff(resends), deadline)) {
             return Result.STOPPED;
+        }
+        if (deadline != null && !now().isBefore(deadline)) {
+            return expire();
         }
         return reconcile(deadline);
     }
@@ -382,8 +385,11 @@ final class RunExecution implements Runnable {
                 if (check >= maxChecks) {
                     return exhausted(deadline, "status_" + failure.kind().name());
                 }
-                if (await(policy.backoff(check))) {
+                if (awaitClamped(policy.backoff(check), deadline)) {
                     return Result.STOPPED;
+                }
+                if (deadline != null && !now().isBefore(deadline)) {
+                    return expire();
                 }
                 continue;
             }
@@ -531,10 +537,23 @@ final class RunExecution implements Runnable {
 
     private void expireLease() {
         try {
-            deps.claims().expireLease(claim, deps.owner());
+            deps.claims().expireLeaseBounded(claim, deps.owner(), Duration.ofMillis(500));
         } catch (RuntimeException e) {
             log.warn("lease expiry failed: runId={}, cause={}", claim.runId(), e.getClass().getSimpleName());
         }
+    }
+
+    /** backoff 대기를 고정 deadline의 남은 시간으로 클램프한다(deadline을 넘어 잠들지 않는다). */
+    private boolean awaitClamped(Duration delay, Instant deadline) {
+        if (deadline == null) {
+            return await(delay);
+        }
+        Duration remaining = Duration.between(now(), deadline);
+        if (remaining.isZero() || remaining.isNegative()) {
+            return stopped();
+        }
+        Duration bounded = delay.compareTo(remaining) > 0 ? remaining : delay;
+        return await(bounded);
     }
 
     /** true면 기다리는 중 멈춤 신호를 받았다. */

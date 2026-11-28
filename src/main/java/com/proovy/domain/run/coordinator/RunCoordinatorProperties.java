@@ -37,7 +37,7 @@ public record RunCoordinatorProperties(
         @DefaultValue Redelivery redelivery,
         @DefaultValue Recovery recovery,
         @DefaultValue("0s") Duration runtimeCleanupDelay,
-        @DefaultValue("3500ms") Duration shutdownTimeout) {
+        @DefaultValue("3000ms") Duration shutdownTimeout) {
 
     static final Pattern INSTANCE_ID = Pattern.compile("^[A-Za-z0-9][A-Za-z0-9_.:-]{0,99}$");
     private static final String PREFIX = "proovy.run.coordinator.";

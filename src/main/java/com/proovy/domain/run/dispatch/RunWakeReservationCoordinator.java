@@ -91,9 +91,12 @@ public class RunWakeReservationCoordinator {
 
         while (true) {
             RunWakePayload payload = new RunWakePayload(
-                    reservation.reservationId(), reservation.operation(), reservation.generation());
-            CreateOutcome created = queue.createDelayedTask(
-                    reservation.taskName(), payload, properties.initialWakeDelay());
+                    reservation.reservationId(), reservation.runId(),
+                    reservation.operation(), reservation.generation());
+            java.time.Duration wakeDelay = reservation.operation() == RunWakeOperation.CANCEL_RUN
+                    ? properties.cancelWakeDelay()
+                    : properties.initialWakeDelay();
+            CreateOutcome created = queue.createDelayedTask(reservation.taskName(), payload, wakeDelay);
 
             if (created == CreateOutcome.CREATED) {
                 log.debug("proven live wake task (created): reservationId={}, op={}, gen={}",
@@ -116,10 +119,18 @@ public class RunWakeReservationCoordinator {
 
             if (lookup == GetOutcome.NOT_FOUND) {
                 // tombstone(409 + 404) 또는 미생성: 닫힌 이름은 절대 재사용하지 않고 사용자 쿼터 잠금 아래 새 세대를 발급한다.
-                AdvanceResult advanced = store.advanceGeneration(
-                        reservation.reservationId(), reservation.generation(), properties.queuePath(),
-                        properties.commitWindow(), properties.maxGenerations(),
-                        properties.maxOpenReservationsPerUser());
+                AdvanceResult advanced;
+                try {
+                    advanced = store.advanceGeneration(
+                            reservation.reservationId(), reservation.generation(), properties.queuePath(),
+                            properties.commitWindow(), properties.maxGenerations(),
+                            properties.maxOpenReservationsPerUser());
+                } catch (RuntimeException e) {
+                    if (RunDispatchReservationStore.isLockTimeout(e)) {
+                        throw new RunDispatchUnavailableException("wake reservation lock timed out");
+                    }
+                    throw e;
+                }
                 switch (advanced.status()) {
                     case ALREADY_COMMITTED -> {
                         return ProvenWake.committed(advanced.reservation().runId());
@@ -151,9 +162,21 @@ public class RunWakeReservationCoordinator {
                     properties.maxGenerations(), properties.maxOpenReservationsPerUser());
         } catch (DataIntegrityViolationException race) {
             // 동시 최초 INSERT 경합: 재조회해 승자 행을 검사한다.
-            result = store.acquireOrReuse(operation, bindingKey, userId, candidateRunId, requestFingerprint,
-                    properties.queuePath(), properties.commitWindow(),
-                    properties.maxGenerations(), properties.maxOpenReservationsPerUser());
+            try {
+                result = store.acquireOrReuse(operation, bindingKey, userId, candidateRunId, requestFingerprint,
+                        properties.queuePath(), properties.commitWindow(),
+                        properties.maxGenerations(), properties.maxOpenReservationsPerUser());
+            } catch (RuntimeException e) {
+                if (RunDispatchReservationStore.isLockTimeout(e)) {
+                    throw new RunDispatchUnavailableException("wake reservation lock timed out");
+                }
+                throw e;
+            }
+        } catch (RuntimeException e) {
+            if (RunDispatchReservationStore.isLockTimeout(e)) {
+                throw new RunDispatchUnavailableException("wake reservation lock timed out");
+            }
+            throw e;
         }
         return switch (result.status()) {
             case OPEN_READY, ALREADY_COMMITTED -> result.reservation();

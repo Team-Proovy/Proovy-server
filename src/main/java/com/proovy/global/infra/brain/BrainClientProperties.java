@@ -24,7 +24,7 @@ public record BrainClientProperties(
         URI baseUrl,
         Auth auth,
         @DefaultValue("5s") Duration connectTimeout,
-        @DefaultValue("10s") Duration requestTimeout,
+        @DefaultValue("25s") Duration requestTimeout,
         @DefaultValue("45s") Duration firstStatusTimeout,
         @DefaultValue("45s") Duration streamFirstFrameTimeout,
         @DefaultValue("30s") Duration streamIdleTimeout,

@@ -18,14 +18,17 @@ public record RunDispatchProperties(
         URI workerTargetUrl,
         String workerAudience,
         String allowedServiceAccountEmail,
+        String repairAllowedServiceAccountEmail,
         @DefaultValue("oidc") WorkerAuthMode authMode,
         String sharedToken,
+        String repairSharedToken,
         @DefaultValue("6s") Duration initialWakeDelay,
+        @DefaultValue("4s") Duration cancelWakeDelay,
         @DefaultValue("20s") Duration commitWindow,
         @DefaultValue("5") int maxGenerations,
         @DefaultValue("4") int maxOpenReservationsPerUser,
         @DefaultValue("3s") Duration queueRequestTimeout,
-        @DefaultValue("600s") Duration taskDispatchDeadline) {
+        @DefaultValue("300s") Duration taskDispatchDeadline) {
 
     public enum DispatchMode {
         /** 기존 단일 인스턴스 주기 폴링(로컬 개발·기존 테스트 호환). */
@@ -59,6 +62,7 @@ public record RunDispatchProperties(
             throw new IllegalArgumentException(PREFIX + "worker-target-url must be an absolute http(s) URL");
         }
         requireNotNegative(initialWakeDelay, "initial-wake-delay");
+        requireNotNegative(cancelWakeDelay, "cancel-wake-delay");
         requirePositive(commitWindow, "commit-window");
         requirePositive(queueRequestTimeout, "queue-request-timeout");
         requirePositive(taskDispatchDeadline, "task-dispatch-deadline");
@@ -79,10 +83,12 @@ public record RunDispatchProperties(
         return "RunDispatchProperties[mode=" + mode + ", queuePath=" + queuePath
                 + ", workerTargetUrl=" + workerTargetUrl + ", workerAudience=" + workerAudience
                 + ", allowedServiceAccountEmail=" + allowedServiceAccountEmail
+                + ", repairAllowedServiceAccountEmail=" + repairAllowedServiceAccountEmail
                 + ", authMode=" + authMode
                 + ", sharedToken=" + (sharedToken == null || sharedToken.isBlank() ? "absent" : "<redacted>")
-                + ", initialWakeDelay=" + initialWakeDelay + ", commitWindow=" + commitWindow
-                + ", maxGenerations=" + maxGenerations + "]";
+                + ", repairSharedToken=" + (repairSharedToken == null || repairSharedToken.isBlank() ? "absent" : "<redacted>")
+                + ", initialWakeDelay=" + initialWakeDelay + ", cancelWakeDelay=" + cancelWakeDelay
+                + ", commitWindow=" + commitWindow + ", maxGenerations=" + maxGenerations + "]";
     }
 
     private static void requirePositive(Duration value, String name) {

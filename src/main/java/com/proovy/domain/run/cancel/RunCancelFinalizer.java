@@ -102,6 +102,9 @@ public class RunCancelFinalizer implements SmartLifecycle {
     /** 확인이 실패한 run → 주기 확인에 다시 넣을 시각(System.nanoTime). */
     private final Map<UUID, Long> backoff = new ConcurrentHashMap<>();
     private final AtomicBoolean sweepFailing = new AtomicBoolean();
+    private final Object lifecycleLock = new Object();
+    private final Object syncFinishMonitor = new Object();
+    private int activeSyncChecks;
 
     private volatile ScheduledThreadPoolExecutor executor;
     private volatile Sinks.Empty<Void> stopSink = Sinks.empty();
@@ -129,48 +132,68 @@ public class RunCancelFinalizer implements SmartLifecycle {
     // ------------------------------------------------------------------
 
     @Override
-    public synchronized void start() {
-        if (executor != null) {
-            return;
+    public void start() {
+        synchronized (lifecycleLock) {
+            if (executor != null) {
+                return;
+            }
+            AtomicInteger sequence = new AtomicInteger();
+            ScheduledThreadPoolExecutor pool = new ScheduledThreadPoolExecutor(THREADS, runnable -> {
+                Thread thread = new Thread(runnable, "runCancel-" + sequence.incrementAndGet());
+                thread.setDaemon(true);
+                return thread;
+            });
+            pool.setRemoveOnCancelPolicy(true);
+            stopSink = Sinks.empty();
+            RunDispatchProperties dispatch = dispatchProperties == null ? null : dispatchProperties.getIfAvailable();
+            boolean periodicSweep = properties.enabled() && (dispatch == null || !dispatch.isCloudTasks());
+            if (periodicSweep) {
+                long period = properties.sweepInterval().toMillis();
+                pool.scheduleWithFixedDelay(this::sweep, period, period, TimeUnit.MILLISECONDS);
+            }
+            executor = pool;
+            log.info("run cancel finalizer started: sweep={}, sweepInterval={}, cleanupTimeout={}", periodicSweep,
+                    properties.sweepInterval(), properties.cleanupTimeout());
         }
-        AtomicInteger sequence = new AtomicInteger();
-        ScheduledThreadPoolExecutor pool = new ScheduledThreadPoolExecutor(THREADS, runnable -> {
-            Thread thread = new Thread(runnable, "runCancel-" + sequence.incrementAndGet());
-            thread.setDaemon(true);
-            return thread;
-        });
-        pool.setRemoveOnCancelPolicy(true);
-        stopSink = Sinks.empty();
-        RunDispatchProperties dispatch = dispatchProperties == null ? null : dispatchProperties.getIfAvailable();
-        boolean periodicSweep = properties.enabled() && (dispatch == null || !dispatch.isCloudTasks());
-        if (periodicSweep) {
-            long period = properties.sweepInterval().toMillis();
-            pool.scheduleWithFixedDelay(this::sweep, period, period, TimeUnit.MILLISECONDS);
-        }
-        executor = pool;
-        log.info("run cancel finalizer started: sweep={}, sweepInterval={}, cleanupTimeout={}", periodicSweep,
-                properties.sweepInterval(), properties.cleanupTimeout());
     }
 
-    /** 확인 중인 Brain 호출은 shutdown 신호로 즉시 취소하고 남은 CANCELING run은 다음 인스턴스의 sweep이 이어받는다. */
+    /** 확인 중인 Brain 호출(풀 스레드 + HTTP 동기 checkRun 모두)은 shutdown 신호로 취소하고 shutdownTimeout 안에서 종료한다. */
     @Override
-    public synchronized void stop() {
-        ScheduledThreadPoolExecutor pool = executor;
-        if (pool == null) {
-            return;
+    public void stop() {
+        ScheduledThreadPoolExecutor pool;
+        synchronized (lifecycleLock) {
+            pool = executor;
+            if (pool == null) {
+                return;
+            }
+            executor = null;
+            stopSink.tryEmitEmpty();
         }
-        executor = null;
-        stopSink.tryEmitEmpty();
+        long deadline = System.nanoTime() + properties.shutdownTimeout().toNanos();
         pool.shutdownNow();
-        // shutdownNow가 버린 queue 작업은 finally를 돌지 않는다 — 다시 start하면 그 run이 영구히 거부되지 않게 비운다
-        inFlight.clear();
         backoff.clear();
         try {
-            if (!pool.awaitTermination(properties.shutdownTimeout().toMillis(), TimeUnit.MILLISECONDS)) {
-                log.warn("run cancel finalizer did not stop in time: inFlight={}", inFlight.size());
+            long remPool = Math.max(0L, deadline - System.nanoTime());
+            if (!pool.awaitTermination(remPool, TimeUnit.NANOSECONDS)) {
+                log.warn("run cancel finalizer pool did not stop in time: inFlight={}", inFlight.size());
+            }
+            // 동기 HTTP checkRun 호출도 shutdownTimeout 예산 안에서 정리 완료를 대기한다.
+            synchronized (syncFinishMonitor) {
+                while (activeSyncChecks > 0) {
+                    long remMs = TimeUnit.NANOSECONDS.toMillis(Math.max(0L, deadline - System.nanoTime()));
+                    if (remMs <= 0) {
+                        log.warn("run cancel finalizer sync checks did not stop in time: activeSyncChecks={}",
+                                activeSyncChecks);
+                        break;
+                    }
+                    syncFinishMonitor.wait(Math.min(remMs, 50L));
+                }
             }
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
+        } finally {
+            // shutdownNow가 버린 queue 작업은 finally를 돌지 않는다 — 다시 start하면 그 run이 영구히 거부되지 않게 비운다
+            inFlight.clear();
         }
     }
 
@@ -195,11 +218,24 @@ public class RunCancelFinalizer implements SmartLifecycle {
 
     /**
      * cloud-tasks 인증 워커용 동기 단건 취소 확인 진입점(task 2.38).
-     * {@code cancel_requested_at + cleanup-timeout(2m)} 안전 timeout을 그대로 적용한다.
+     * {@code cancel_requested_at + cleanup-timeout(2m)} 안전 timeout을 그대로 적용하며,
+     * 로컬 failure backoff·종료 lifecycle gate를 함께 준수한다.
      */
     public boolean checkRun(UUID runId) {
-        if (!inFlight.add(runId)) {
-            return false;
+        Long until = backoff.get(runId);
+        if (until != null) {
+            if (until - System.nanoTime() > 0) {
+                return false;
+            }
+            backoff.remove(runId, until);
+        }
+        synchronized (lifecycleLock) {
+            if (executor == null || !inFlight.add(runId)) {
+                return false;
+            }
+            synchronized (syncFinishMonitor) {
+                activeSyncChecks++;
+            }
         }
         try {
             return check(runId);
@@ -208,6 +244,10 @@ public class RunCancelFinalizer implements SmartLifecycle {
             return false;
         } finally {
             inFlight.remove(runId);
+            synchronized (syncFinishMonitor) {
+                activeSyncChecks = Math.max(0, activeSyncChecks - 1);
+                syncFinishMonitor.notifyAll();
+            }
         }
     }
 

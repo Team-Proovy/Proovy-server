@@ -111,7 +111,7 @@ public class BrainRunClient {
             }
             AtomicBoolean terminal = new AtomicBoolean();
             AtomicBoolean boundCapped = new AtomicBoolean();
-            return bearer(operation)
+            return bearer(operation, bound, boundCapped)
                     .flatMapMany(token -> {
                         if (!clock.instant().isBefore(bound)) {
                             return Flux.error(BrainCallException.of(operation, BrainFailureKind.DEADLINE_EXCEEDED));
@@ -170,7 +170,7 @@ public class BrainRunClient {
                 return Mono.error(BrainCallException.of(operation, BrainFailureKind.DEADLINE_EXCEEDED));
             }
             AtomicBoolean boundCapped = new AtomicBoolean();
-            return bearer(operation)
+            return bearer(operation, deadline, boundCapped)
                     .flatMap(token -> {
                         if (deadline != null && !clock.instant().isBefore(deadline)) {
                             return Mono.error(BrainCallException.of(operation, BrainFailureKind.DEADLINE_EXCEEDED));
@@ -216,12 +216,49 @@ public class BrainRunClient {
                         .onErrorMap(error -> mapError(operation, error, null)));
     }
 
-    /** credential 발급은 request-timeout 안에서 끝나야 한다. 실패·초과는 요청을 보내기 전의 CREDENTIALS_UNAVAILABLE이다. */
+    /**
+     * credential 발급은 request-timeout 안에서, 그리고 고정 deadline/bound가 있으면 남은 시간 안에서 끝나야 한다.
+     * deadline 소진으로 끊겼으면 DEADLINE_EXCEEDED, 그 밖의 발급 실패·초과는 요청을 보내기 전의 CREDENTIALS_UNAVAILABLE이다.
+     */
     private Mono<String> bearer(RunOperation operation) {
-        return Mono.fromCallable(credentials::bearerToken)
-                .subscribeOn(Schedulers.boundedElastic())
-                .timeout(properties.requestTimeout())
-                .onErrorMap(error -> BrainCallException.of(operation, BrainFailureKind.CREDENTIALS_UNAVAILABLE));
+        return bearer(operation, null, null);
+    }
+
+    private Mono<String> bearer(RunOperation operation, Instant bound, AtomicBoolean boundCapped) {
+        return Mono.defer(() -> {
+            Duration limit = properties.requestTimeout();
+            boolean capped = false;
+            if (bound != null) {
+                Duration remaining = Duration.between(clock.instant(), bound);
+                if (remaining.isZero() || remaining.isNegative()) {
+                    if (boundCapped != null) {
+                        boundCapped.set(true);
+                    }
+                    return Mono.error(BrainCallException.of(operation, BrainFailureKind.DEADLINE_EXCEEDED));
+                }
+                if (remaining.compareTo(limit) < 0) {
+                    limit = remaining;
+                    capped = true;
+                }
+            }
+            final boolean deadlineCapped = capped;
+            if (boundCapped != null) {
+                boundCapped.set(deadlineCapped);
+            }
+            return Mono.fromCallable(credentials::bearerToken)
+                    .subscribeOn(Schedulers.boundedElastic())
+                    .timeout(limit)
+                    .onErrorMap(error -> {
+                        if (error instanceof BrainCallException) {
+                            return error;
+                        }
+                        if (error instanceof TimeoutException && bound != null
+                                && (deadlineCapped || !clock.instant().isBefore(bound))) {
+                            return BrainCallException.of(operation, BrainFailureKind.DEADLINE_EXCEEDED);
+                        }
+                        return BrainCallException.of(operation, BrainFailureKind.CREDENTIALS_UNAVAILABLE);
+                    });
+        });
     }
 
     private static void serviceHeaders(HttpHeaders headers, String token, MediaType accept) {

@@ -207,7 +207,29 @@ class RunDispatchUnitAndAuthTest {
                         "proovy.api.public-base-url=" + AUDIENCE)
                 .run(ctx -> assertThat(ctx).hasFailed());
 
-        // prod + cloud-tasks + 완전한 https + OIDC 설정은 정상 기동
+        // prod + cloud-tasks + coordinator.enabled=false 조합 거부(P2)
+        runner.withInitializer(ctx -> ctx.getEnvironment().setActiveProfiles("prod"))
+                .withPropertyValues(
+                        "proovy.run.coordinator.enabled=false",
+                        "proovy.run.dispatch.mode=cloud-tasks",
+                        "proovy.run.dispatch.auth-mode=oidc",
+                        "proovy.run.dispatch.queue-path=projects/p/locations/asia-northeast3/queues/q",
+                        "proovy.run.dispatch.allowed-service-account-email=" + ALLOWED_SA,
+                        "proovy.api.public-base-url=" + AUDIENCE)
+                .run(ctx -> assertThat(ctx).hasFailed());
+
+        // prod + cloud-tasks + repair SA가 worker SA와 동일하면 거부(P1#5)
+        runner.withInitializer(ctx -> ctx.getEnvironment().setActiveProfiles("prod"))
+                .withPropertyValues(
+                        "proovy.run.dispatch.mode=cloud-tasks",
+                        "proovy.run.dispatch.auth-mode=oidc",
+                        "proovy.run.dispatch.queue-path=projects/p/locations/asia-northeast3/queues/q",
+                        "proovy.run.dispatch.allowed-service-account-email=" + ALLOWED_SA,
+                        "proovy.run.dispatch.repair-allowed-service-account-email=" + ALLOWED_SA,
+                        "proovy.api.public-base-url=" + AUDIENCE)
+                .run(ctx -> assertThat(ctx).hasFailed());
+
+        // prod + cloud-tasks + 완전한 https + OIDC 설정은 정상 기동(repair 미설정 시 repair verifier 비활성)
         runner.withInitializer(ctx -> ctx.getEnvironment().setActiveProfiles("prod"))
                 .withPropertyValues(
                         "proovy.run.dispatch.mode=cloud-tasks",
@@ -217,7 +239,23 @@ class RunDispatchUnitAndAuthTest {
                         "proovy.api.public-base-url=" + AUDIENCE)
                 .run(ctx -> {
                     assertThat(ctx).hasNotFailed();
-                    assertThat(ctx.getBean(InternalOidcTokenVerifier.class))
+                    assertThat(ctx.getBean("internalOidcTokenVerifier"))
+                            .isInstanceOf(GoogleInternalOidcTokenVerifier.class);
+                    assertThat(ctx.getBean("internalRepairOidcTokenVerifier").toString()).isEqualTo("null");
+                });
+
+        // prod + cloud-tasks + 별도 repair SA 설정 시 별도 repair OIDC 검증기 생성
+        runner.withInitializer(ctx -> ctx.getEnvironment().setActiveProfiles("prod"))
+                .withPropertyValues(
+                        "proovy.run.dispatch.mode=cloud-tasks",
+                        "proovy.run.dispatch.auth-mode=oidc",
+                        "proovy.run.dispatch.queue-path=projects/p/locations/asia-northeast3/queues/q",
+                        "proovy.run.dispatch.allowed-service-account-email=" + ALLOWED_SA,
+                        "proovy.run.dispatch.repair-allowed-service-account-email=proovy-repair-sa@proovy-staging.iam.gserviceaccount.com",
+                        "proovy.api.public-base-url=" + AUDIENCE)
+                .run(ctx -> {
+                    assertThat(ctx).hasNotFailed();
+                    assertThat(ctx.getBean("internalRepairOidcTokenVerifier"))
                             .isInstanceOf(GoogleInternalOidcTokenVerifier.class);
                 });
     }
@@ -259,6 +297,7 @@ class RunDispatchUnitAndAuthTest {
         try {
             String queuePath = "projects/proovy-staging/locations/asia-northeast3/queues/proovy-run-wake";
             UUID reservationId = UUID.randomUUID();
+            UUID runId = UUID.randomUUID();
             String taskName = RunDispatchReservationStore.taskName(queuePath, RunWakeOperation.ADMIT_RUN,
                     reservationId, 1);
             Clock fixed = Clock.fixed(Instant.parse("2026-11-27T12:00:00Z"), ZoneOffset.UTC);
@@ -269,20 +308,20 @@ class RunDispatchUnitAndAuthTest {
                     URI.create(AUDIENCE + "/internal/v1/worker/wakes"),
                     AUDIENCE,
                     ALLOWED_SA,
-                    Duration.ofSeconds(2),
-                    Duration.ofSeconds(600),
+                    Duration.ofSeconds(10),
+                    Duration.ofSeconds(300),
                     JSON,
                     () -> "gcp-access-token",
                     fixed);
 
-            RunWakePayload payload = new RunWakePayload(reservationId, RunWakeOperation.ADMIT_RUN, 1);
+            RunWakePayload payload = new RunWakePayload(reservationId, runId, RunWakeOperation.ADMIT_RUN, 1);
             assertThat(client.createDelayedTask(taskName, payload, Duration.ofSeconds(2)))
                     .isEqualTo(RunWakeQueue.CreateOutcome.CREATED);
 
             JsonNode sent = JSON.readTree(receivedBodies.get(0));
             assertThat(sent.at("/task/name").asText()).isEqualTo(taskName);
             assertThat(sent.at("/task/scheduleTime").asText()).isEqualTo("2026-11-27T12:00:02Z");
-            assertThat(sent.at("/task/dispatchDeadline").asText()).isEqualTo("600s");
+            assertThat(sent.at("/task/dispatchDeadline").asText()).isEqualTo("300s");
             assertThat(sent.at("/task/httpRequest/url").asText()).isEqualTo(AUDIENCE + "/internal/v1/worker/wakes");
             assertThat(sent.at("/task/httpRequest/oidcToken/serviceAccountEmail").asText()).isEqualTo(ALLOWED_SA);
             assertThat(sent.at("/task/httpRequest/oidcToken/audience").asText()).isEqualTo(AUDIENCE);
@@ -291,10 +330,18 @@ class RunDispatchUnitAndAuthTest {
                     Base64.getDecoder().decode(sent.at("/task/httpRequest/body").asText()), StandardCharsets.UTF_8);
             JsonNode payloadNode = JSON.readTree(decodedBody);
             assertThat(payloadNode.fieldNames()).toIterable()
-                    .containsExactlyInAnyOrder("reservationId", "operation", "generation");
+                    .containsExactlyInAnyOrder("reservationId", "runId", "operation", "generation");
             assertThat(payloadNode.get("reservationId").asText()).isEqualTo(reservationId.toString());
-            assertThat(payloadNode.get("operation").asText()).isEqualTo("admit_run");
+            assertThat(payloadNode.get("runId").asText()).isEqualTo(runId.toString());
+            assertThat(payloadNode.get("operation").asText()).isEqualTo("EXECUTE_RUN");
             assertThat(payloadNode.get("generation").asInt()).isEqualTo(1);
+
+            // 구 별칭(admit_run/cancel_run) 역직렬화 하위 호환 검증
+            RunWakePayload legacy = JSON.readValue(
+                    "{\"reservationId\":\"" + reservationId + "\",\"operation\":\"admit_run\",\"generation\":2}",
+                    RunWakePayload.class);
+            assertThat(legacy.operation()).isEqualTo(RunWakeOperation.ADMIT_RUN);
+            assertThat(legacy.runId()).isNull();
 
             nextPostStatus.set(409);
             assertThat(client.createDelayedTask(taskName, payload, Duration.ofSeconds(2)))

@@ -41,8 +41,8 @@ spring:
           max-idle: 8
           min-idle: ${REDIS_POOL_MIN_IDLE:0}
 
-  # Cloud Run 10초 SIGTERM 유예 안에 단계별 합계가 끝나도록 정렬한다:
-  # Tomcat graceful(2.5s) + RunCoordinator(3.5s) + RunCancelFinalizer(1.5s) + @Async(1.5s) = 9.0s (+ pool close 1.0s)
+  # Cloud Run 10초 SIGTERM 유예 안에 단계별 합계가 8.5s 이하로 끝나도록 정렬한다(S13/Rev 2):
+  # Tomcat graceful(2.5s) + RunCoordinator(3.0s) + RunCancelFinalizer(1.5s) + @Async(1.5s) = 8.5s (+ pool close 1.5s)
   lifecycle:
     timeout-per-shutdown-phase: 2500ms
 
@@ -152,8 +152,10 @@ proovy:
       worker-target-url: ${RUN_WORKER_TARGET_URL:}
       worker-audience: ${RUN_WORKER_AUDIENCE:}
       allowed-service-account-email: ${PROOVY_TASKS_SA_EMAIL:}
+      repair-allowed-service-account-email: ${PROOVY_REPAIR_SA_EMAIL:}
       auth-mode: ${RUN_WORKER_AUTH_MODE:oidc}
       shared-token: ${RUN_WORKER_SHARED_TOKEN:}
+      repair-shared-token: ${RUN_WORKER_REPAIR_SHARED_TOKEN:}
     coordinator:
       enabled: ${RUN_COORDINATOR_ENABLED:false}
       max-concurrent-runs: ${RUN_COORDINATOR_MAX_CONCURRENT_RUNS:4}

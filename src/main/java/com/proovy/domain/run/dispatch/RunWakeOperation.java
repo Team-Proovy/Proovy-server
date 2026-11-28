@@ -7,8 +7,8 @@ import com.fasterxml.jackson.annotation.JsonValue;
  * 영속 지연 wake 작업 유형. Cloud Tasks 본문에는 이 유형과 불투명 예약 ID·세대만 실린다.
  */
 public enum RunWakeOperation {
-    ADMIT_RUN("admit_run"),
-    CANCEL_RUN("cancel_run");
+    ADMIT_RUN("EXECUTE_RUN"),
+    CANCEL_RUN("CANCEL_FINALIZE");
 
     private final String wireValue;
 

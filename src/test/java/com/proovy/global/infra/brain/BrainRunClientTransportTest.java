@@ -228,6 +228,33 @@ class BrainRunClientTransportTest {
     }
 
     @Test
+    @DisplayName("P1#6: 남은 status deadline이 짧으면 느린 credential 발급까지 남은 시간으로 클램프돼 DEADLINE_EXCEEDED로 끝난다")
+    void credentialFetchIsBoundedByRemainingStatusDeadline() {
+        BrainServiceCredentials slow = () -> {
+            try {
+                Thread.sleep(1_500);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            return TOKEN;
+        };
+        Clock live = Clock.systemUTC();
+        BrainClientProperties props = new BrainClientProperties(brain.baseUrl(), sharedAuth(),
+                Duration.ofSeconds(2), Duration.ofSeconds(5), Duration.ofSeconds(5),
+                Duration.ofSeconds(5), Duration.ofSeconds(3), Duration.ofMinutes(3), DataSize.ofMegabytes(4));
+        BrainRunClient client = new BrainRunClient(props, slow, live);
+        RunStatusQuery query = RunStatusQuery.of("run-441", 1, "fence-a1b2");
+
+        int before = brain.received().size();
+        long started = System.nanoTime();
+        assertThatThrownBy(() -> client.firstStatus(query, live.instant().plusMillis(220)).block(WAIT))
+                .isInstanceOfSatisfying(BrainCallException.class,
+                        error -> assertThat(error.kind()).isEqualTo(BrainFailureKind.DEADLINE_EXCEEDED));
+        assertThat(Duration.ofNanos(System.nanoTime() - started)).isLessThan(Duration.ofMillis(900));
+        assertThat(brain.received()).hasSize(before);
+    }
+
+    @Test
     @DisplayName("분류하지 못한 예외도 kind로 감싸고 URL·fence_token이 담긴 원래 message·cause를 버린다")
     void unknownErrorsAreWrapped() {
         Throwable mapped = client(BEFORE_DEADLINE).mapError(RunOperation.STATUS,

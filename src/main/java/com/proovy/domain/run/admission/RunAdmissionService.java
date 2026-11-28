@@ -6,7 +6,9 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.proovy.domain.run.contract.BrowserRequestFingerprint;
 import com.proovy.domain.run.contract.ConversationRunRequest;
 import com.proovy.domain.run.contract.ConversationRunRequestValidator;
+import com.proovy.domain.run.dispatch.RunDispatchReservationStore;
 import com.proovy.domain.run.dispatch.RunDispatchReservationStore.ReservationFence;
+import com.proovy.domain.run.dispatch.RunDispatchUnavailableException;
 import com.proovy.domain.run.dispatch.RunWakeReservationCoordinator;
 import com.proovy.domain.run.dispatch.RunWakeReservationCoordinator.ProvenWake;
 import com.proovy.global.response.ErrorCode;
@@ -97,6 +99,12 @@ public class RunAdmissionService {
                 throw e;
             } catch (RuntimeException e) {
                 if (attempt >= properties.maxTransactions() || !isRetryable(e)) {
+                    if (fence != null && RunDispatchReservationStore.isLockTimeout(e)) {
+                        if (wakeCoordinator != null) {
+                            wakeCoordinator.releaseUncommitted(fence);
+                        }
+                        throw new RunDispatchUnavailableException("run admission lock timed out before commit");
+                    }
                     throw e;
                 }
                 log.info("run admission transaction {} failed, retrying with the same request binding: requestId={}, "

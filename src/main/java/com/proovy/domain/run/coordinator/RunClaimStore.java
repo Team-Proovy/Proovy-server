@@ -103,6 +103,16 @@ public class RunClaimStore {
                 """, COORDINATOR, owner);
     }
 
+    /** 종료 예산 안에서 statement/lock timeout을 적용해 coordinator lease를 즉시 만료시킨다. */
+    public void releaseCoordinatorLeaseBounded(String owner, Duration timeout) {
+        long ms = Math.max(50L, timeout == null ? 500L : timeout.toMillis());
+        tx.executeWithoutResult(status -> {
+            jdbc.execute("SET LOCAL lock_timeout = '" + ms + "ms'");
+            jdbc.execute("SET LOCAL statement_timeout = '" + ms + "ms'");
+            releaseCoordinatorLease(owner);
+        });
+    }
+
     /**
      * 전역 슬롯을 차지하는 실행 수(모든 Server 인스턴스): Brain에 위임됐을 수 있는 비terminal run
      * ({@code attempt >= 1 AND status IN (RUNNING, RETRYING, CANCELING)}). lease 상태와 무관하다 — 종료·crash·OBSOLETE로
@@ -222,9 +232,20 @@ public class RunClaimStore {
      */
     public boolean expireLease(ClaimedRun run, String owner) {
         return jdbc.update("""
-                UPDATE ai_runs SET lease_expires_at = now()
+                UPDATE ai_runs SET lease_expires_at = clock_timestamp()
                 WHERE status IN ('RUNNING', 'RETRYING', 'CANCELING') AND
                 """ + OWNED, run.runId(), run.attempt(), run.fenceToken(), owner) == 1;
+    }
+
+    /** 종료 예산 안에서 statement/lock timeout을 적용해 run lease를 즉시 만료시킨다. */
+    public boolean expireLeaseBounded(ClaimedRun run, String owner, Duration timeout) {
+        long ms = Math.max(50L, timeout == null ? 500L : timeout.toMillis());
+        Boolean updated = tx.execute(status -> {
+            jdbc.execute("SET LOCAL lock_timeout = '" + ms + "ms'");
+            jdbc.execute("SET LOCAL statement_timeout = '" + ms + "ms'");
+            return expireLease(run, owner);
+        });
+        return Boolean.TRUE.equals(updated);
     }
 
     /**

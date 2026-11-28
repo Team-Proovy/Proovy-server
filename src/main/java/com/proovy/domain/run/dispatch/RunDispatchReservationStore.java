@@ -1,5 +1,6 @@
 package com.proovy.domain.run.dispatch;
 
+import java.sql.SQLException;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.OffsetDateTime;
@@ -97,7 +98,18 @@ public class RunDispatchReservationStore {
      */
     public static String taskName(String queuePath, RunWakeOperation operation, UUID reservationId, int generation) {
         String base = queuePath.startsWith("/") ? queuePath.substring(1) : queuePath;
-        return base + "/tasks/proovy-" + operation.wireValue().replace('_', '-') + "-" + reservationId + "-g" + generation;
+        return base + "/tasks/proovy-" + operation.wireValue().toLowerCase().replace('_', '-')
+                + "-" + reservationId + "-g" + generation;
+    }
+
+    /** PostgreSQL {@code lock_timeout}(SQLSTATE 55P03)인지 원인 사슬에서 판정한다. */
+    public static boolean isLockTimeout(Throwable failure) {
+        for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
+            if (cause instanceof SQLException sql && "55P03".equals(sql.getSQLState())) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /** 현재 트랜잭션의 DB 행 잠금 대기 상한({@code SET LOCAL lock_timeout})을 설정한다. */
@@ -145,6 +157,28 @@ public class RunDispatchReservationStore {
                 }
                 int nextGen = row.generation() + 1;
                 if (nextGen > maxGenerations) {
+                    // 이전 commit window가 완전히 만료된 CLOSED 미커밋 행은 새 reservationId·새 taskName으로 복구할 수 있다
+                    // (구 reservationId의 모든 태스크 이름은 테이블에서 제거되므로 영구 불활성·재사용 금지 유지).
+                    if (row.state() == State.CLOSED && row.wakeProvenAt() == null
+                            && isCommitWindowExpired(row.reservationId())) {
+                        if (countOpenForUser(userId) >= maxOpenPerUser) {
+                            return new AcquireResult(AcquireStatus.QUOTA_EXCEEDED, row);
+                        }
+                        UUID freshReservationId = UUID.randomUUID();
+                        UUID freshRunId = candidateRunId != null ? candidateRunId : row.runId();
+                        String freshTask = taskName(queuePath, operation, freshReservationId, 1);
+                        jdbc.update("""
+                                UPDATE run_dispatch_reservations
+                                SET reservation_id = ?, run_id = ?, generation = 1, state = 'OPEN',
+                                    task_name = ?, wake_proven_at = NULL,
+                                    commit_expires_at = clock_timestamp() + make_interval(secs => ?),
+                                    updated_at = clock_timestamp()
+                                WHERE reservation_id = ? AND state = 'CLOSED'
+                                """, freshReservationId, freshRunId, freshTask, seconds(commitWindow),
+                                row.reservationId());
+                        return new AcquireResult(AcquireStatus.OPEN_READY,
+                                lockById(freshReservationId).orElseThrow());
+                    }
                     return new AcquireResult(AcquireStatus.GENERATION_EXHAUSTED, row);
                 }
                 if (countOpenForUser(userId) >= maxOpenPerUser) {
@@ -355,6 +389,14 @@ public class RunDispatchReservationStore {
                 FROM run_dispatch_reservations WHERE reservation_id = ?
                 """, Boolean.class, reservationId);
         return Boolean.TRUE.equals(live);
+    }
+
+    private boolean isCommitWindowExpired(UUID reservationId) {
+        Boolean expired = jdbc.queryForObject("""
+                SELECT commit_expires_at <= clock_timestamp()
+                FROM run_dispatch_reservations WHERE reservation_id = ?
+                """, Boolean.class, reservationId);
+        return Boolean.TRUE.equals(expired);
     }
 
     private int countOpenForUser(long userId) {

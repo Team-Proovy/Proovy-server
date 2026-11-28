@@ -5,6 +5,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import com.proovy.domain.run.cancel.RunCancelFinalizer;
 import com.proovy.domain.run.cancel.RunCancelProperties;
+import com.proovy.global.infra.brain.BrainClientProperties;
 import java.time.Duration;
 import java.util.Map;
 import org.junit.jupiter.api.Test;
@@ -83,6 +84,42 @@ class RunCoordinatorPropertiesTest {
     }
 
     @Test
+    void coordinatorStopRemainsBoundedUnderBlockedDbAndRejectsLateSyncWake() {
+        RunClaimStore blockedDbClaims = new RunClaimStore(null, null) {
+            @Override
+            public void releaseCoordinatorLeaseBounded(String owner, Duration timeout) {
+                try {
+                    Thread.sleep(3_000);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+        };
+        RunCoordinatorProperties shortStopProps = new RunCoordinatorProperties(
+                true, "t238-blocked-db", 1,
+                new RunCoordinatorProperties.BrainCapacity(1, 1),
+                Duration.ofSeconds(10), Duration.ofSeconds(10), Duration.ofSeconds(30),
+                Duration.ofSeconds(10), Duration.ZERO,
+                new RunCoordinatorProperties.Redelivery(1, 1, Duration.ofMillis(100), Duration.ofMillis(500)),
+                new RunCoordinatorProperties.Recovery(Duration.ofSeconds(10), 1, 1),
+                Duration.ZERO, Duration.ofMillis(600));
+        RunCoordinatorMetrics metrics = new RunCoordinatorMetrics(
+                new io.micrometer.core.instrument.simple.SimpleMeterRegistry());
+        RunExecution.Dependencies deps = new RunExecution.Dependencies(
+                null, null, null, blockedDbClaims, null, null, shortStopProps, metrics,
+                "t238-blocked-db", java.time.Clock.systemUTC());
+        RunCoordinator boundedCoordinator = new RunCoordinator(
+                shortStopProps, blockedDbClaims, null, deps, metrics, true);
+
+        boundedCoordinator.start();
+        long started = System.nanoTime();
+        boundedCoordinator.stop();
+        assertThat(Duration.ofNanos(System.nanoTime() - started)).isLessThan(Duration.ofMillis(1_500));
+        assertThat(boundedCoordinator.executeSynchronouslyForWake(java.util.UUID.randomUUID()))
+                .isEqualTo(RunCoordinator.WakeExecutionOutcome.NONTERMINAL_RETRY);
+    }
+
+    @Test
     void gracefulShutdownPhasesAndBudgetsFitInsideCloudRun10SecondGrace() {
         RunCoordinatorProperties coordinator = bind(Map.of());
         RunCancelProperties cancel = new Binder(new MapConfigurationPropertySource(Map.of()))
@@ -91,8 +128,19 @@ class RunCoordinatorPropertiesTest {
         // 종료 순서는 높은 phase부터: Tomcat graceful(-1024) → Tomcat stop(-2048) → RunCoordinator(-3072) → RunCancelFinalizer(-4096)
         assertThat(RunCoordinator.LIFECYCLE_PHASE).isLessThan(SmartLifecycle.DEFAULT_PHASE - 2048);
         assertThat(RunCoordinator.LIFECYCLE_PHASE).isGreaterThan(RunCancelFinalizer.LIFECYCLE_PHASE);
-        assertThat(coordinator.shutdownTimeout()).isEqualTo(Duration.ofMillis(3500));
+        assertThat(coordinator.shutdownTimeout()).isEqualTo(Duration.ofMillis(3000));
         assertThat(cancel.shutdownTimeout()).isEqualTo(Duration.ofMillis(1500));
+
+        // S13/Rev 2 기본값: 일반 Brain requestTimeout = 25s
+        BrainClientProperties brainProps = new Binder(new MapConfigurationPropertySource(Map.of(
+                "proovy.brain.base-url", "https://proovy-brain.example",
+                "proovy.brain.auth.mode", "id-token",
+                "proovy.brain.auth.audience", "https://proovy-brain.example")))
+                .bindOrCreate("proovy.brain", BrainClientProperties.class);
+        assertThat(brainProps.requestTimeout()).isEqualTo(Duration.ofSeconds(25));
+        assertThat(brainProps.firstStatusTimeout()).isEqualTo(Duration.ofSeconds(45));
+        assertThat(brainProps.streamFirstFrameTimeout()).isEqualTo(Duration.ofSeconds(45));
+        assertThat(brainProps.streamIdleTimeout()).isEqualTo(Duration.ofSeconds(30));
 
         new ApplicationContextRunner(() -> {
             AnnotationConfigApplicationContext ctx = new AnnotationConfigApplicationContext();
@@ -124,8 +172,8 @@ class RunCoordinatorPropertiesTest {
                     Duration totalBudget = webPhase.plus(coordinator.shutdownTimeout())
                             .plus(cancel.shutdownTimeout())
                             .plus(asyncAwait);
-                    // Cloud Run 10초 SIGTERM→SIGKILL 유예 안에서 DB/Redis pool 정리 여유(>=1s)까지 남긴다
-                    assertThat(totalBudget).isLessThanOrEqualTo(Duration.ofSeconds(9));
+                    // S13/Rev 2: Cloud Run 10초 SIGTERM→SIGKILL 유예 안에서 Server 단계 합계 <= 8.5s (+ pool close >= 1.5s)
+                    assertThat(totalBudget).isLessThanOrEqualTo(Duration.ofMillis(8500));
                 });
     }
 

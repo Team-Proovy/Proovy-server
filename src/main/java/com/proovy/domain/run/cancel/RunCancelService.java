@@ -84,14 +84,45 @@ public class RunCancelService {
         }
 
         // cloud-tasks 모드: PENDING은 큐 없이 원자적 CANCELED 확정, RUNNING|RETRYING은 사전 CANCEL_RUN wake 예약 뒤 CANCELING 커밋.
-        Decision quick = applyCancelTransaction(userId, id, null, true);
+        return cancelCloudTasks(userId, id, RunCancelCause.USER_REQUESTED, true);
+    }
+
+    /**
+     * 자산 삭제(S13 {@code DELETING} 전환) 유발 취소 경로(P1#5).
+     * 사용자 취소와 동일한 사전 커밋 {@code CANCEL_RUN} wake 예약·DB clock 펜스·{@code PENDING} 0-큐 원자 확정 규칙을 따른다.
+     * (기존 hard-delete 경로는 {@code RunAssetDeletionGuard}의 {@code ASSET4092} 정책을 유지하며,
+     * 향후 S13 soft-deleting 전환 시 이 메서드가 영속 취소 트리거로 사용된다.)
+     */
+    public RunCancelResult cancelForAssetDeletion(long ownerUserId, UUID runId) {
+        boolean cloudTasks = wakeCoordinator != null && wakeCoordinator.isCloudTasksEnabled();
+        if (!cloudTasks) {
+            Decision decision = applyCancelTransaction(ownerUserId, runId, RunCancelCause.ASSET_DELETING,
+                    null, false, false, false);
+            if (decision.canceling()) {
+                finalizer.wake(runId);
+            }
+            return new RunCancelResult(runId.toString(), decision.status(), decision.outcome());
+        }
+        return cancelCloudTasks(ownerUserId, runId, RunCancelCause.ASSET_DELETING, false);
+    }
+
+    private RunCancelResult cancelCloudTasks(long userId, UUID id, RunCancelCause cause, boolean requireActiveNote) {
+        Decision quick;
+        try {
+            quick = applyCancelTransaction(userId, id, cause, null, true, true, requireActiveNote);
+        } catch (RuntimeException e) {
+            if (RunDispatchReservationStore.isLockTimeout(e)) {
+                throw new RunDispatchUnavailableException("cancel classification lock timed out");
+            }
+            throw e;
+        }
         if (!quick.needsWakeReservation()) {
             return new RunCancelResult(id.toString(), quick.status(), quick.outcome());
         }
         ProvenWake proven = wakeCoordinator.reserveForCancel(userId, id);
         ReservationFence fence = proven.alreadyCommitted() ? null : proven.fence();
         try {
-            Decision decision = applyCancelTransaction(userId, id, fence, false);
+            Decision decision = applyCancelTransaction(userId, id, cause, fence, false, true, requireActiveNote);
             if (decision.outcome() != CancelOutcome.ACCEPTED || decision.status() != PublicRunStatus.CANCELING) {
                 wakeCoordinator.releaseUncommitted(fence);
             }
@@ -100,22 +131,33 @@ public class RunCancelService {
             if (!(e instanceof RunDispatchUnavailableException)) {
                 wakeCoordinator.releaseUncommitted(fence);
             }
+            if (RunDispatchReservationStore.isLockTimeout(e)) {
+                throw new RunDispatchUnavailableException("cancel commit lock timed out");
+            }
             throw e;
         }
     }
 
     private Decision applyCancelTransaction(long userId, UUID id, ReservationFence cancelFence,
                                             boolean deferRunningForWake) {
+        return applyCancelTransaction(userId, id, RunCancelCause.USER_REQUESTED, cancelFence,
+                deferRunningForWake, cancelFence != null, true);
+    }
+
+    private Decision applyCancelTransaction(long userId, UUID id, RunCancelCause cause,
+                                            ReservationFence cancelFence, boolean deferRunningForWake,
+                                            boolean applyLockTimeout, boolean requireActiveNote) {
         return store.inTransactions(() -> {
-            if (cancelFence != null && reservationStore != null) {
+            if (applyLockTimeout && reservationStore != null) {
                 reservationStore.applyLocalLockTimeout(RunDispatchReservationStore.DEFAULT_LOCK_TIMEOUT);
             }
-            // 사전 조회와 잠금 사이에 Note 삭제가 시작됐으면 없는 run과 같다
-            LockedRun run = store.lock(id).filter(locked -> locked.userId() == userId && locked.noteActive())
+            // 사전 조회와 잠금 사이에 Note 삭제가 시작됐으면 공개 경로는 없는 run과 같다
+            LockedRun run = store.lock(id)
+                    .filter(locked -> locked.userId() == userId && (!requireActiveNote || locked.noteActive()))
                     .orElseThrow(() -> new BusinessException(ErrorCode.RUN4041));
             return switch (run.status()) {
                 case PENDING -> {
-                    store.cancelPending(run, RunCancelCause.USER_REQUESTED);
+                    store.cancelPending(run, cause);
                     yield new Decision(PublicRunStatus.CANCELED, CancelOutcome.ACCEPTED, false, false);
                 }
                 case RUNNING, RETRYING -> {
@@ -127,7 +169,7 @@ public class RunCancelService {
                         throw new RunDispatchUnavailableException(
                                 "cancel wake reservation expired or closed before CANCELING commit");
                     }
-                    store.markCanceling(run, RunCancelCause.USER_REQUESTED);
+                    store.markCanceling(run, cause);
                     yield new Decision(PublicRunStatus.CANCELING, CancelOutcome.ACCEPTED, true, false);
                 }
                 case CANCELING -> new Decision(PublicRunStatus.CANCELING, CancelOutcome.ALREADY_CANCELING, true, false);
