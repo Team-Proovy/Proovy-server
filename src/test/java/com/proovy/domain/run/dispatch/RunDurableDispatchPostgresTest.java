@@ -15,17 +15,22 @@ import com.proovy.domain.run.admission.RunAdmissionService;
 import com.proovy.domain.run.admission.RunAdmissionTransaction;
 import com.proovy.domain.run.brain.InternalRunRequest;
 import com.proovy.domain.run.brain.InternalRunWire;
+import com.proovy.domain.run.cancel.RunCancelFinalizer;
 import com.proovy.domain.run.cancel.RunCancelService;
 import com.proovy.domain.run.contract.BrowserRequestFingerprint;
 import com.proovy.domain.run.contract.CancelOutcome;
 import com.proovy.domain.run.contract.ConversationRunRequest;
 import com.proovy.domain.run.contract.PublicRunStatus;
 import com.proovy.domain.run.contract.RunCancelResult;
+import com.proovy.domain.run.coordinator.RunClaimStore;
 import com.proovy.domain.run.coordinator.RunCoordinator;
+import com.proovy.domain.run.coordinator.RunCoordinatorProperties;
 import com.proovy.domain.run.dispatch.RunDispatchReservationStore.ReservationFence;
 import com.proovy.domain.run.dispatch.RunWakeQueue.CreateOutcome;
 import com.proovy.domain.run.dispatch.RunWakeQueue.GetOutcome;
 import com.proovy.domain.run.entity.RunFailureCode;
+import com.proovy.domain.run.terminal.RunTerminalService;
+import com.proovy.domain.run.terminal.TerminalSettlement;
 import com.proovy.domain.usage.service.RequestUsageService;
 import com.proovy.global.response.ErrorCode;
 import com.proovy.support.db.PostgresTestDatabase;
@@ -69,12 +74,15 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.context.TestConfiguration;
 import org.springframework.boot.test.web.server.LocalServerPort;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Primary;
+import org.springframework.dao.DataAccessResourceFailureException;
+import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.annotation.DirtiesContext;
 import org.springframework.test.context.ActiveProfiles;
@@ -390,7 +398,12 @@ class RunDurableDispatchPostgresTest {
     @Autowired RunAdmissionService admission;
     @Autowired RunAdmissionTransaction admissionTransaction;
     @Autowired RunCancelService cancelService;
+    @Autowired RunCancelFinalizer cancelFinalizer;
     @Autowired RunCoordinator coordinator;
+    @Autowired RunClaimStore claimStore;
+    @Autowired RunTerminalService terminalService;
+    @Autowired ObjectProvider<RunCoordinator> coordinatorProvider;
+    @Autowired ObjectProvider<RunCoordinatorProperties> coordinatorPropertiesProvider;
     @Autowired RunDispatchReservationStore reservationStore;
     @Autowired RunWakeReservationCoordinator wakeCoordinator;
     @Autowired ScriptedWakeQueue queue;
@@ -1005,6 +1018,158 @@ class RunDurableDispatchPostgresTest {
                 .satisfies(e -> assertThat(((RunAdmissionRejectedException) e).getErrorCode())
                         .isEqualTo(ErrorCode.RUN4221));
         assertThat(queue.createCalls()).isEmpty();
+    }
+
+    @Test
+    @DisplayName("P1#2: 다중 워커 동시 claim 경합에서도 공유 DB 잠금으로 전역 슬롯 상한(maxConcurrentRuns)을 절대 초과하지 않는다")
+    void concurrentMultiWorkerClaimsEnforceGlobalDbSlotCapAtomically() throws Exception {
+        // 외부 워커가 DB 슬롯 1개를 이미 점유 중(로컬 semaphore permit은 소비하지 않은 상태) -> 남은 전역 슬롯은 1개(max=2)
+        long externalUser = newUser();
+        RunAdmission externalRun = admit(externalUser, UUID.randomUUID().toString());
+        var externalClaim = claimStore.claimById(
+                externalRun.runId(), "external-worker", "fence-ext-" + UUID.randomUUID(),
+                Duration.ofSeconds(60), Duration.ZERO, 2);
+        assertThat(externalClaim.outcome()).isEqualTo(RunClaimStore.ClaimByIdOutcome.CLAIMED);
+
+        // 3개의 서로 다른 PENDING run을 3개 스레드가 동시에 claim 경합
+        List<UUID> pendingIds = new ArrayList<>();
+        for (int i = 0; i < 3; i++) {
+            pendingIds.add(admit(newUser(), UUID.randomUUID().toString()).runId());
+        }
+
+        CyclicBarrier barrier = new CyclicBarrier(3);
+        AtomicInteger claimedCount = new AtomicInteger();
+        AtomicInteger saturatedCount = new AtomicInteger();
+        List<UUID> winners = new CopyOnWriteArrayList<>();
+        ExecutorService pool = Executors.newFixedThreadPool(3);
+        List<Future<?>> futures = new ArrayList<>();
+        try {
+            for (int i = 0; i < 3; i++) {
+                final int idx = i;
+                final UUID runId = pendingIds.get(i);
+                futures.add(pool.submit(() -> {
+                    try {
+                        barrier.await(5, TimeUnit.SECONDS);
+                        var res = claimStore.claimById(runId, "worker-" + idx, "fence-" + idx + "-" + UUID.randomUUID(),
+                                Duration.ofSeconds(60), Duration.ZERO, 2);
+                        if (res.outcome() == RunClaimStore.ClaimByIdOutcome.CLAIMED) {
+                            claimedCount.incrementAndGet();
+                            winners.add(runId);
+                        } else if (res.outcome() == RunClaimStore.ClaimByIdOutcome.SATURATED) {
+                            saturatedCount.incrementAndGet();
+                        }
+                    } catch (Exception e) {
+                        throw new RuntimeException(e);
+                    }
+                }));
+            }
+            for (Future<?> f : futures) {
+                f.get(15, TimeUnit.SECONDS);
+            }
+
+            assertThat(claimedCount.get()).isEqualTo(1);
+            assertThat(saturatedCount.get()).isEqualTo(2);
+            assertThat(claimStore.countActiveExecutions()).isEqualTo(2);
+
+            // HTTP 워커로 남은 PENDING run을 깨우면 전역 슬롯 포화로 429를 반환한다.
+            UUID remainingPending = pendingIds.stream().filter(id -> !winners.contains(id)).findFirst().orElseThrow();
+            UUID resId = jdbc.queryForObject(
+                    "SELECT reservation_id FROM run_dispatch_reservations WHERE run_id = ? AND operation = 'ADMIT_RUN'",
+                    UUID.class, remainingPending);
+            HttpResponse<String> satResp = postWake(new RunWakePayload(resId, RunWakeOperation.ADMIT_RUN, 1), WORKER_TOKEN);
+            assertThat(satResp.statusCode()).isEqualTo(429);
+        } finally {
+            pool.shutdownNow();
+            // 다른 테스트에 슬롯이 남지 않도록 정리한다.
+            terminalService.failByServer(externalRun.runId(), 1, externalClaim.claim().fenceToken(),
+                    "external-worker", RunFailureCode.INTERNAL_ERROR, true);
+            for (UUID winner : winners) {
+                Map<String, Object> r = runRow(winner);
+                terminalService.failByServer(winner, (int) r.get("attempt"), (String) r.get("fence_token"),
+                        (String) r.get("lease_owner"), RunFailureCode.INTERNAL_ERROR, true);
+            }
+        }
+    }
+
+    @Test
+    @DisplayName("P1#2: lease 만료 후 새 소유자가 인수한 run을 구 소유자의 지연 Server 실패가 덮어쓸 수 없다")
+    void staleLeaseOwnerCannotOverwriteTakeoverWithServerFailure() throws Exception {
+        long user = newUser();
+        String reqId = UUID.randomUUID().toString();
+        RunAdmission admitted = admit(user, reqId);
+        RunWakePayload wake = queue.createCalls().get(queue.createCalls().size() - 1).payload();
+
+        String fence = "fence-stale-" + UUID.randomUUID();
+        var oldClaim = claimStore.claimById(admitted.runId(), "worker-old", fence,
+                Duration.ofSeconds(30), Duration.ZERO, 2);
+        assertThat(oldClaim.outcome()).isEqualTo(RunClaimStore.ClaimByIdOutcome.CLAIMED);
+
+        // worker-old lease 만료 → worker-new가 동일 attempt·fence로 인수
+        jdbc.update("UPDATE ai_runs SET lease_expires_at = clock_timestamp() - interval '1 second' WHERE run_id = ?",
+                admitted.runId());
+        var takeover = claimStore.takeOverById(admitted.runId(), "worker-new", Duration.ofSeconds(30));
+        assertThat(takeover).isPresent();
+        assertThat(takeover.get().claim().attempt()).isEqualTo(1);
+        assertThat(takeover.get().claim().fenceToken()).isEqualTo(fence);
+
+        // 지연된 worker-old가 같은 attempt·fence로 Server 실패 확정을 시도해도 lease_owner 불일치로 STALE_FENCE 거부된다
+        TerminalSettlement staleAttempt = terminalService.failByServer(
+                admitted.runId(), 1, fence, "worker-old", RunFailureCode.PROVIDER_ERROR, true);
+        assertThat(staleAttempt.outcome()).isEqualTo(TerminalSettlement.Outcome.STALE_FENCE);
+        assertThat(runRow(admitted.runId()).get("status")).isEqualTo("RUNNING");
+        assertThat(runRow(admitted.runId()).get("lease_owner")).isEqualTo("worker-new");
+
+        // 현재 소유자(worker-new)가 lease를 넘긴 뒤 정상 복구/완료 가능
+        jdbc.update("UPDATE ai_runs SET lease_expires_at = clock_timestamp() - interval '1 second' WHERE run_id = ?",
+                admitted.runId());
+        HttpResponse<String> recovered = postWake(wake, WORKER_TOKEN);
+        assertThat(recovered.statusCode()).isEqualTo(200);
+        assertThat(runRow(admitted.runId()).get("status")).isEqualTo("COMPLETED");
+        assertThat(runRow(admitted.runId()).get("runtime_cleanup_at")).isNotNull();
+    }
+
+    @Test
+    @DisplayName("P1#3: terminal 확정 시 runtime_cleanup_at이 원자 기록되며, 누락 행의 인계 실패 시 200 ACK 대신 503을 반환한다")
+    void terminalCleanupHandoffIsAtomicAndWorkerReturns503OnHandoffFailure() throws Exception {
+        long user = newUser();
+        String reqId = UUID.randomUUID().toString();
+        RunAdmission admitted = admit(user, reqId);
+        RunWakePayload wake = queue.createCalls().get(queue.createCalls().size() - 1).payload();
+
+        // 1) 정상 완료 시 RunTerminalService 트랜잭션 안에서 runtime_cleanup_at이 원자적으로 기록된다.
+        HttpResponse<String> ok = postWake(wake, WORKER_TOKEN);
+        assertThat(ok.statusCode()).isEqualTo(200);
+        assertThat(runRow(admitted.runId()).get("status")).isEqualTo("COMPLETED");
+        assertThat(runRow(admitted.runId()).get("runtime_cleanup_at")).isNotNull();
+
+        // 2) terminal 직후 cleanup 인계가 누락된 상태(attempt=1, runtime_cleanup_at=NULL) + DB 장애 주입 시
+        //    워커는 절대 200으로 삼키지 않고 503을 반환해 재시도를 유지한다.
+        jdbc.update("UPDATE ai_runs SET runtime_cleanup_at = NULL WHERE run_id = ?", admitted.runId());
+        RunClaimStore failingClaimStore = new RunClaimStore(jdbc, tx) {
+            @Override
+            public boolean reserveRuntimeCleanup(UUID runId, Duration delay) {
+                throw new DataAccessResourceFailureException("injected cleanup handoff failure");
+            }
+        };
+        ObjectProvider<RunClaimStore> failingProvider = new ObjectProvider<>() {
+            @Override public RunClaimStore getObject() { return failingClaimStore; }
+            @Override public RunClaimStore getObject(Object... args) { return failingClaimStore; }
+            @Override public RunClaimStore getIfAvailable() { return failingClaimStore; }
+            @Override public RunClaimStore getIfUnique() { return failingClaimStore; }
+        };
+        InternalRunWorkerService faultedWorker = new InternalRunWorkerService(
+                reservationStore, jdbc, coordinatorProvider, coordinatorPropertiesProvider,
+                failingProvider, terminalService, cancelFinalizer);
+
+        InternalRunWorkerService.WakeHttpResult failedAck = faultedWorker.handleWake(wake);
+        assertThat(failedAck.status()).isEqualTo(HttpStatus.SERVICE_UNAVAILABLE);
+        assertThat(failedAck.outcome()).isEqualTo("CLEANUP_HANDOFF_RETRY");
+        assertThat(runRow(admitted.runId()).get("runtime_cleanup_at")).isNull();
+
+        // 3) 장애 회복 후 재전달 시 워커가 ACK 경계에서 runtime_cleanup_at을 멱등 복구하고 200 OK를 반환한다.
+        HttpResponse<String> healed = postWake(wake, WORKER_TOKEN);
+        assertThat(healed.statusCode()).isEqualTo(200);
+        assertThat(runRow(admitted.runId()).get("runtime_cleanup_at")).isNotNull();
     }
 
     // ------------------------------------------------------------------

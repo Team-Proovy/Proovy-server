@@ -10,6 +10,7 @@ import com.proovy.domain.run.brain.SourceEventType;
 import com.proovy.domain.run.brain.StoredTerminal;
 import com.proovy.domain.run.brain.StoredTerminalType;
 import com.proovy.domain.run.contract.CanonicalJson;
+import com.proovy.domain.run.coordinator.RunCoordinatorProperties;
 import com.proovy.domain.run.entity.AiRunStatus;
 import com.proovy.domain.run.entity.RunFailureClass;
 import com.proovy.domain.run.entity.RunFailureCode;
@@ -25,6 +26,7 @@ import com.proovy.domain.usage.service.RunTerminalOutcome;
 import com.proovy.domain.usage.service.UsageCompensationResult;
 import com.proovy.global.util.HashUtils;
 import java.sql.SQLException;
+import java.time.Duration;
 import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
@@ -41,6 +43,8 @@ import java.util.function.Function;
 import java.util.function.Supplier;
 import jakarta.persistence.EntityManager;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
@@ -87,12 +91,16 @@ public class RunTerminalService {
     private static final String LOCK_RUN = """
             SELECT request_id, user_id, note_id, assistant_message_id, status, attempt, fence_token, request_deadline_at,
                    terminal_source_sha256, last_event_seq, request_snapshot::text, policy_snapshot::text,
-                   terminal_source_event_id, failure_code
+                   terminal_source_event_id, failure_code, lease_owner
             FROM ai_runs WHERE run_id = ? FOR UPDATE
             """;
     private static final String RELEASE = """
             completed_at = ?, lease_owner = NULL, lease_expires_at = NULL, grant_digest = NULL, grant_expires_at = NULL,
-            terminal_source_event_id = ?, terminal_source_sha256 = ?, last_event_seq = last_event_seq + ?
+            terminal_source_event_id = ?, terminal_source_sha256 = ?, last_event_seq = last_event_seq + ?,
+            runtime_cleanup_at = CASE
+                WHEN attempt >= 1 AND runtime_cleanup_at IS NULL THEN clock_timestamp() + make_interval(secs => ?)
+                ELSE runtime_cleanup_at
+            END
             """;
 
     private final JdbcTemplate jdbc;
@@ -102,10 +110,19 @@ public class RunTerminalService {
     private final RequestUsageService usageService;
     private final TerminalScopeReader scopeReader;
     private final EntityManager entityManager;
+    private final ObjectProvider<RunCoordinatorProperties> coordinatorProperties;
 
     public RunTerminalService(JdbcTemplate jdbc, TransactionTemplate tx, ObjectMapper objectMapper,
                               RunEventStore eventStore, RequestUsageService usageService,
                               EntityManager entityManager) {
+        this(jdbc, tx, objectMapper, eventStore, usageService, entityManager, null);
+    }
+
+    @Autowired
+    public RunTerminalService(JdbcTemplate jdbc, TransactionTemplate tx, ObjectMapper objectMapper,
+                              RunEventStore eventStore, RequestUsageService usageService,
+                              EntityManager entityManager,
+                              ObjectProvider<RunCoordinatorProperties> coordinatorProperties) {
         this.jdbc = jdbc;
         this.tx = tx;
         this.objectMapper = objectMapper;
@@ -113,6 +130,7 @@ public class RunTerminalService {
         this.usageService = usageService;
         this.scopeReader = new TerminalScopeReader(jdbc, objectMapper);
         this.entityManager = entityManager;
+        this.coordinatorProperties = coordinatorProperties;
     }
 
     // ------------------------------------------------------------------
@@ -151,6 +169,16 @@ public class RunTerminalService {
      */
     public TerminalSettlement failByServer(UUID runId, int attempt, String fenceToken, RunFailureCode code,
                                            boolean recoverable) {
+        return failByServer(runId, attempt, fenceToken, null, code, recoverable);
+    }
+
+    /**
+     * Brain terminal 없이 Server가 run을 최종 실패로 끝낸다(공개 message는 code별 고정 문구, 보상 포함).
+     * {@code expectedLeaseOwner}가 주어지면 run 행 잠금 아래 현재 live {@code lease_owner} 일치까지 검증해,
+     * lease 만료 후 인수된 run을 구 소유자가 뒤늦은 Server 실패로 덮어쓰는 것을 차단한다.
+     */
+    public TerminalSettlement failByServer(UUID runId, int attempt, String fenceToken, String expectedLeaseOwner,
+                                           RunFailureCode code, boolean recoverable) {
         Objects.requireNonNull(runId, "runId");
         Objects.requireNonNull(code, "code");
         if (code == RunFailureCode.INVALID_ATTACHMENT) {
@@ -172,12 +200,19 @@ public class RunTerminalService {
             if (run.attempt() != attempt || !Objects.equals(run.fenceToken(), fenceToken)) {
                 return TerminalSettlement.of(Outcome.STALE_FENCE, runId, run.status());
             }
+            if (expectedLeaseOwner != null && !Objects.equals(run.leaseOwner(), expectedLeaseOwner)) {
+                return TerminalSettlement.of(Outcome.STALE_FENCE, runId, run.status());
+            }
             Instant now = now();
             Failure failure = new Failure(code, PublicWording.failureClass(code), null,
                     PublicWording.failureMessage(code, null), recoverable);
-            return writeFailure(run, failure, null, null, now, new Guard(
-                    "attempt = ? AND fence_token IS NOT DISTINCT FROM ? AND status IN ('PENDING', 'RUNNING', 'RETRYING')",
-                    attempt, fenceToken));
+            Guard guard = expectedLeaseOwner == null
+                    ? new Guard("attempt = ? AND fence_token IS NOT DISTINCT FROM ? "
+                            + "AND status IN ('PENDING', 'RUNNING', 'RETRYING')", attempt, fenceToken)
+                    : new Guard("attempt = ? AND fence_token IS NOT DISTINCT FROM ? AND lease_owner = ? "
+                            + "AND status IN ('PENDING', 'RUNNING', 'RETRYING')", attempt, fenceToken,
+                            expectedLeaseOwner);
+            return writeFailure(run, failure, null, null, now, guard);
         });
     }
 
@@ -345,7 +380,7 @@ public class RunTerminalService {
         int events = pages.size() * 2 + 1;
         List<Object> args = Arrays.asList(completion.disposition().wireValue(),
                 completion.clarificationReason() == null ? null : completion.clarificationReason().wireValue(),
-                time(now), source.key(), source.digest(), events);
+                time(now), source.key(), source.digest(), events, cleanupDelaySeconds());
         long lastSeq = transition(run, "status = 'COMPLETED', response_disposition = ?, clarification_reason = ?, "
                 + RELEASE, args, guard);
 
@@ -384,7 +419,8 @@ public class RunTerminalService {
     private TerminalSettlement writeFailure(RunRow run, Failure failure, Source source, String eventSourceId,
                                             Instant now, Guard guard) {
         List<Object> args = Arrays.asList(failure.code().wireValue(), failure.failureClass().wireValue(), time(now),
-                source == null ? null : source.key(), source == null ? null : source.digest(), 1);
+                source == null ? null : source.key(), source == null ? null : source.digest(), 1,
+                cleanupDelaySeconds());
         long lastSeq = transition(run, "status = 'FAILED', failure_code = ?, failure_class = ?, " + RELEASE, args,
                 guard);
 
@@ -489,7 +525,8 @@ public class RunTerminalService {
     private record RunRow(UUID runId, String requestId, long userId, long noteId, UUID assistantMessageId,
                           AiRunStatus status, int attempt, String fenceToken, Instant deadline,
                           String terminalSourceSha256, long lastEventSeq, JsonNode requestSnapshot,
-                          JsonNode policySnapshot, String terminalSourceEventId, String failureCode) {
+                          JsonNode policySnapshot, String terminalSourceEventId, String failureCode,
+                          String leaseOwner) {
 
         /** Server가 만든(Brain source 없는) 같은 code의 실패로 이미 끝났다. */
         boolean isServerFailure(RunFailureCode code) {
@@ -505,8 +542,15 @@ public class RunTerminalService {
         return jdbc.query(LOCK_RUN, (rs, row) -> new RunRow(runId, rs.getString(1), rs.getLong(2), rs.getLong(3),
                 rs.getObject(4, UUID.class), AiRunStatus.valueOf(rs.getString(5)), rs.getInt(6), rs.getString(7),
                 rs.getObject(8, OffsetDateTime.class).toInstant(), rs.getString(9), rs.getLong(10),
-                readTree(rs.getString(11)), readTree(rs.getString(12)), rs.getString(13), rs.getString(14)), runId)
+                readTree(rs.getString(11)), readTree(rs.getString(12)), rs.getString(13), rs.getString(14),
+                rs.getString(15)), runId)
                 .stream().findFirst();
+    }
+
+    private double cleanupDelaySeconds() {
+        RunCoordinatorProperties props = coordinatorProperties == null ? null : coordinatorProperties.getIfAvailable();
+        Duration delay = props == null ? Duration.ZERO : props.runtimeCleanupDelay();
+        return delay.toNanos() / 1_000_000_000.0;
     }
 
     /** 같은 키가 이미 다른 event(예: Activity)에 쓰였으면 terminal은 source ID 없이 저장한다(1.80 인계). */

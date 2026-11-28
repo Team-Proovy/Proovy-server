@@ -40,7 +40,8 @@ public class InternalRunWorkerService {
     public record RepairSummary(int expiredDeadlines, int cancelingChecked, int closedOrphanReservations) {
     }
 
-    private record RunSnapshotRow(AiRunStatus status, int attempt, boolean deadlinePassed, boolean leaseExpired) {
+    private record RunSnapshotRow(AiRunStatus status, int attempt, boolean deadlinePassed,
+                                  boolean leaseExpired, boolean runtimeCleanupReserved) {
     }
 
     private final RunDispatchReservationStore reservationStore;
@@ -90,14 +91,20 @@ public class InternalRunWorkerService {
 
     private WakeHttpResult handleCancelRun(UUID runId) {
         Optional<RunSnapshotRow> found = readRun(runId);
-        if (found.isEmpty() || found.get().status().isTerminal()) {
+        if (found.isEmpty()) {
             return new WakeHttpResult(HttpStatus.OK, "TERMINAL", runId);
+        }
+        if (found.get().status().isTerminal()) {
+            return ackTerminalWithCleanupHandoff(runId, found.get(), "TERMINAL");
         }
         if (found.get().status() == AiRunStatus.CANCELING) {
             cancelFinalizer.checkRun(runId);
             Optional<RunSnapshotRow> after = readRun(runId);
-            if (after.isEmpty() || after.get().status().isTerminal()) {
+            if (after.isEmpty()) {
                 return new WakeHttpResult(HttpStatus.OK, "CANCELED", runId);
+            }
+            if (after.get().status().isTerminal()) {
+                return ackTerminalWithCleanupHandoff(runId, after.get(), "CANCELED");
             }
             return new WakeHttpResult(HttpStatus.SERVICE_UNAVAILABLE, "CANCELING_PENDING", runId);
         }
@@ -107,8 +114,11 @@ public class InternalRunWorkerService {
 
     private WakeHttpResult handleAdmitRun(UUID runId) {
         Optional<RunSnapshotRow> found = readRun(runId);
-        if (found.isEmpty() || found.get().status().isTerminal()) {
+        if (found.isEmpty()) {
             return new WakeHttpResult(HttpStatus.OK, "TERMINAL", runId);
+        }
+        if (found.get().status().isTerminal()) {
+            return ackTerminalWithCleanupHandoff(runId, found.get(), "TERMINAL");
         }
         RunSnapshotRow row = found.get();
 
@@ -117,20 +127,15 @@ public class InternalRunWorkerService {
             return handleCancelRun(runId);
         }
 
-        // 불변 3분 request_deadline_at 만료: 새 solve 없이 즉시 expireDeadline 확정 후 200 ACK.
+        // 불변 3분 request_deadline_at 만료: 새 solve 없이 즉시 expireDeadline 확정 후 cleanup 인계 확인 뒤 200 ACK.
         if (row.deadlinePassed()) {
-            TerminalSettlement settlement = terminalService.expireDeadline(runId);
-            if (settlement.isSettled()) {
-                RunClaimStore claims = claimStoreProvider.getIfAvailable();
-                if (claims != null) {
-                    RunCoordinatorProperties props = coordinatorPropertiesProvider.getIfAvailable();
-                    Duration delay = props == null ? Duration.ZERO : props.runtimeCleanupDelay();
-                    claims.reserveRuntimeCleanup(runId, delay);
-                }
-            }
+            terminalService.expireDeadline(runId);
             Optional<RunSnapshotRow> after = readRun(runId);
-            if (after.isEmpty() || after.get().status().isTerminal()) {
+            if (after.isEmpty()) {
                 return new WakeHttpResult(HttpStatus.OK, "EXPIRED", runId);
+            }
+            if (after.get().status().isTerminal()) {
+                return ackTerminalWithCleanupHandoff(runId, after.get(), "EXPIRED");
             }
             return new WakeHttpResult(HttpStatus.SERVICE_UNAVAILABLE, "EXPIRE_RETRY", runId);
         }
@@ -141,17 +146,23 @@ public class InternalRunWorkerService {
         }
 
         RunCoordinator.WakeExecutionOutcome outcome = coordinator.executeSynchronouslyForWake(runId);
-        // 실행 결과를 본 뒤 DB의 실제 최종 상태를 다시 확인한다 — 비terminal이면 절대 200을 반환하지 않는다.
+        // 실행 결과를 본 뒤 DB의 실제 최종 상태를 다시 확인한다 — 비terminal 또는 cleanup 인계 미완료면 절대 200을 반환하지 않는다.
         Optional<RunSnapshotRow> after = readRun(runId);
-        if (after.isEmpty() || after.get().status().isTerminal()) {
+        if (after.isEmpty()) {
             return new WakeHttpResult(HttpStatus.OK, "SETTLED", runId);
+        }
+        if (after.get().status().isTerminal()) {
+            return ackTerminalWithCleanupHandoff(runId, after.get(), "SETTLED");
         }
         if (after.get().status() == AiRunStatus.CANCELING) {
             // 실행 도중 취소로 전환됐다면 즉시 한 번 확인하고 미확정이면 503으로 wake를 유지한다.
             cancelFinalizer.checkRun(runId);
             Optional<RunSnapshotRow> postCancel = readRun(runId);
-            if (postCancel.isEmpty() || postCancel.get().status().isTerminal()) {
+            if (postCancel.isEmpty()) {
                 return new WakeHttpResult(HttpStatus.OK, "CANCELED", runId);
+            }
+            if (postCancel.get().status().isTerminal()) {
+                return ackTerminalWithCleanupHandoff(runId, postCancel.get(), "CANCELED");
             }
             return new WakeHttpResult(HttpStatus.SERVICE_UNAVAILABLE, "CANCELING_PENDING", runId);
         }
@@ -159,6 +170,34 @@ public class InternalRunWorkerService {
             return new WakeHttpResult(HttpStatus.TOO_MANY_REQUESTS, "SATURATED", runId);
         }
         return new WakeHttpResult(HttpStatus.SERVICE_UNAVAILABLE, outcome.name(), runId);
+    }
+
+    /**
+     * terminal ACK 경계 불변식(P1#3): {@code attempt >= 1}인 terminal run은 {@code runtime_cleanup_at} 영속 인계가
+     * DB에 기록된 것이 확인될 때만 200 OK를 반환한다. 누락 시 멱등 복구를 시도하고, 실패하면 503을 반환해 wake를 유지한다.
+     */
+    private WakeHttpResult ackTerminalWithCleanupHandoff(UUID runId, RunSnapshotRow row, String okOutcome) {
+        if (row.attempt() >= 1 && !row.runtimeCleanupReserved()) {
+            RunClaimStore claims = claimStoreProvider.getIfAvailable();
+            if (claims == null) {
+                log.warn("terminal cleanup handoff unavailable (missing claim store): runId={}", runId);
+                return new WakeHttpResult(HttpStatus.SERVICE_UNAVAILABLE, "CLEANUP_HANDOFF_RETRY", runId);
+            }
+            try {
+                RunCoordinatorProperties props = coordinatorPropertiesProvider.getIfAvailable();
+                Duration delay = props == null ? Duration.ZERO : props.runtimeCleanupDelay();
+                claims.reserveRuntimeCleanup(runId, delay);
+            } catch (RuntimeException e) {
+                log.warn("terminal cleanup handoff failed before ACK: runId={}, cause={}", runId,
+                        e.getClass().getSimpleName());
+                return new WakeHttpResult(HttpStatus.SERVICE_UNAVAILABLE, "CLEANUP_HANDOFF_RETRY", runId);
+            }
+            Optional<RunSnapshotRow> verified = readRun(runId);
+            if (verified.isPresent() && verified.get().attempt() >= 1 && !verified.get().runtimeCleanupReserved()) {
+                return new WakeHttpResult(HttpStatus.SERVICE_UNAVAILABLE, "CLEANUP_HANDOFF_RETRY", runId);
+            }
+        }
+        return new WakeHttpResult(HttpStatus.OK, okOutcome, runId);
     }
 
     /**
@@ -211,14 +250,16 @@ public class InternalRunWorkerService {
     private Optional<RunSnapshotRow> readRun(UUID runId) {
         return jdbc.query("""
                 SELECT status, attempt,
-                       request_deadline_at <= now(),
-                       lease_expires_at IS NULL OR lease_expires_at <= now()
+                       request_deadline_at <= clock_timestamp(),
+                       lease_expires_at IS NULL OR lease_expires_at <= clock_timestamp(),
+                       runtime_cleanup_at IS NOT NULL
                 FROM ai_runs
                 WHERE run_id = ?
                 """, (rs, rowNum) -> new RunSnapshotRow(
                 AiRunStatus.valueOf(rs.getString(1)),
                 rs.getInt(2),
                 rs.getBoolean(3),
-                rs.getBoolean(4)), runId).stream().findFirst();
+                rs.getBoolean(4),
+                rs.getBoolean(5)), runId).stream().findFirst();
     }
 }

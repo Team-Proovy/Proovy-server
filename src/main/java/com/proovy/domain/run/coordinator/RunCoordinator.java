@@ -321,7 +321,7 @@ public class RunCoordinator implements SmartLifecycle {
             Optional<ClaimedRun> claimed;
             try {
                 claimed = claims.claimNext(owner, newFence(), properties.leaseTtl(),
-                        properties.minDispatchRemaining());
+                        properties.minDispatchRemaining(), properties.maxConcurrentRuns());
             } catch (RuntimeException e) {
                 slots.release();
                 throw e;
@@ -463,18 +463,19 @@ public class RunCoordinator implements SmartLifecycle {
         }
         ClaimedRun claimed = null;
         Mode mode = null;
+        boolean saturated = false;
         boolean permitHandedOff = false;
         try {
-            // 1) 전역 슬롯 여유가 있으면 PENDING 단건 claim 시도
-            if (claims.countActiveExecutions() < properties.maxConcurrentRuns()) {
-                Optional<ClaimedRun> pending = claims.claimById(runId, owner, newFence(),
-                        properties.leaseTtl(), properties.minDispatchRemaining());
-                if (pending.isPresent()) {
-                    claimed = pending.get();
-                    mode = Mode.DISPATCH;
-                    metrics.claimed();
-                    log.info("run claimed by wake worker: runId={}, attempt={}", claimed.runId(), claimed.attempt());
-                }
+            // 1) 공유 DB 잠금 아래 전역 슬롯 상한 + PENDING 단건 claim을 한 트랜잭션으로 원자 수행
+            RunClaimStore.ClaimByIdResult pending = claims.claimById(runId, owner, newFence(),
+                    properties.leaseTtl(), properties.minDispatchRemaining(), properties.maxConcurrentRuns());
+            if (pending.outcome() == RunClaimStore.ClaimByIdOutcome.CLAIMED) {
+                claimed = pending.claim();
+                mode = Mode.DISPATCH;
+                metrics.claimed();
+                log.info("run claimed by wake worker: runId={}, attempt={}", claimed.runId(), claimed.attempt());
+            } else if (pending.outcome() == RunClaimStore.ClaimByIdOutcome.SATURATED) {
+                saturated = true;
             }
             // 2) PENDING이 아니었으면 만료된 stale RUNNING|RETRYING 인수 시도(전역 슬롯은 이미 차지 중)
             if (claimed == null) {
@@ -489,8 +490,7 @@ public class RunCoordinator implements SmartLifecycle {
                 }
             }
             if (claimed == null) {
-                // PENDING이지만 전역 슬롯 포화인지, 아니면 다른 워커의 활성 lease가 살아 있는지 구분한다.
-                if (claims.countActiveExecutions() >= properties.maxConcurrentRuns()) {
+                if (saturated || claims.countActiveExecutions() >= properties.maxConcurrentRuns()) {
                     return WakeExecutionOutcome.SATURATED;
                 }
                 return WakeExecutionOutcome.LIVE_LEASE;

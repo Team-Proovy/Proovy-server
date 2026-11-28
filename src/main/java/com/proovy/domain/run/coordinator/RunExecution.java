@@ -508,7 +508,7 @@ final class RunExecution implements Runnable {
 
     private Result failByServer(RunFailureCode code, String reason) {
         TerminalSettlement settlement = deps.terminals().failByServer(claim.runId(), claim.attempt(),
-                claim.fenceToken(), code, true);
+                claim.fenceToken(), deps.owner(), code, true);
         log.warn("server failure: runId={}, attempt={}, code={}, reason={}, outcome={}", claim.runId(),
                 claim.attempt(), code.wireValue(), reason, settlement.outcome());
         if (settlement.isSettled()) {

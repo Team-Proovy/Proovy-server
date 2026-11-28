@@ -26,6 +26,19 @@ public class RunClaimStore {
 
     static final String COORDINATOR = "run";
 
+    /** 모든 claim 레인(local-poll·cloud-tasks)이 전역 슬롯 수 계산과 신규 PENDING→RUNNING claim을 한 트랜잭션으로 직렬화하는 공유 DB 잠금. */
+    private static final String LOCK_GLOBAL_CLAIM_SLOT =
+            "SELECT pg_advisory_xact_lock(hashtextextended('proovy:run:global-claim-slot', 0))";
+
+    public enum ClaimByIdOutcome {
+        CLAIMED,
+        SATURATED,
+        NOT_CLAIMABLE
+    }
+
+    public record ClaimByIdResult(ClaimByIdOutcome outcome, ClaimedRun claim) {
+    }
+
     private static final String ACQUIRE_LEASE = """
             INSERT INTO run_coordinator_leases AS l (coordinator, owner, epoch, acquired_at, renewed_at, expires_at)
             VALUES (?, ?, 1, now(), now(), now() + make_interval(secs => ?))
@@ -110,8 +123,21 @@ public class RunClaimStore {
      */
     public Optional<ClaimedRun> claimNext(String owner, String fenceToken, Duration leaseTtl,
             Duration minRemaining) {
+        return claimNext(owner, fenceToken, leaseTtl, minRemaining, Integer.MAX_VALUE);
+    }
+
+    /**
+     * 공유 DB advisory 잠금({@code LOCK_GLOBAL_CLAIM_SLOT}) 아래 활성 실행 수 검사와 PENDING→RUNNING claim을
+     * 단일 트랜잭션으로 직렬화한다.
+     */
+    public Optional<ClaimedRun> claimNext(String owner, String fenceToken, Duration leaseTtl,
+            Duration minRemaining, int maxConcurrentRuns) {
         return tx.execute(status -> {
             if (jdbc.queryForList(HOLD_LEASE, Integer.class, COORDINATOR, owner).isEmpty()) {
+                return Optional.<ClaimedRun>empty();
+            }
+            lockGlobalClaimSlot();
+            if (countActiveExecutions() >= maxConcurrentRuns) {
                 return Optional.<ClaimedRun>empty();
             }
             List<UUID> claimed = jdbc.queryForList(CLAIM, UUID.class, seconds(minRemaining), fenceToken, owner,
@@ -121,20 +147,39 @@ public class RunClaimStore {
     }
 
     /**
-     * cloud-tasks 워커용 단건 조건부 claim: coordinator lease 없이 {@code run_id} 하나만 {@code PENDING ∧ attempt=0} 조건으로
-     * 인수한다(전역 슬롯과 단건 조건부 UPDATE가 단일 실행 소유권을 보장).
+     * cloud-tasks 워커용 단건 조건부 claim: 공유 DB 잠금 아래 전역 활성 슬롯 상한({@code maxConcurrentRuns})과
+     * {@code PENDING ∧ attempt=0} 조건을 한 트랜잭션으로 원자적 검증·인수한다.
      */
+    public ClaimByIdResult claimById(UUID runId, String owner, String fenceToken, Duration leaseTtl,
+            Duration minRemaining, int maxConcurrentRuns) {
+        return tx.execute(status -> {
+            lockGlobalClaimSlot();
+            if (countActiveExecutions() >= maxConcurrentRuns) {
+                return new ClaimByIdResult(ClaimByIdOutcome.SATURATED, null);
+            }
+            List<UUID> claimed = jdbc.queryForList("""
+                    UPDATE ai_runs
+                    SET status = 'RUNNING', attempt = 1, fence_token = ?, started_at = clock_timestamp(),
+                        lease_owner = ?, lease_expires_at = clock_timestamp() + make_interval(secs => ?),
+                        heartbeat_at = clock_timestamp()
+                    WHERE run_id = ? AND status = 'PENDING' AND attempt = 0
+                      AND request_deadline_at > clock_timestamp() + make_interval(secs => ?)
+                    RETURNING run_id
+                    """, UUID.class, fenceToken, owner, seconds(leaseTtl), runId, seconds(minRemaining));
+            return claimed.stream().findFirst()
+                    .map(id -> new ClaimByIdResult(ClaimByIdOutcome.CLAIMED, new ClaimedRun(id, 1, fenceToken)))
+                    .orElseGet(() -> new ClaimByIdResult(ClaimByIdOutcome.NOT_CLAIMABLE, null));
+        });
+    }
+
     public Optional<ClaimedRun> claimById(UUID runId, String owner, String fenceToken, Duration leaseTtl,
             Duration minRemaining) {
-        List<UUID> claimed = jdbc.queryForList("""
-                UPDATE ai_runs
-                SET status = 'RUNNING', attempt = 1, fence_token = ?, started_at = now(), lease_owner = ?,
-                    lease_expires_at = now() + make_interval(secs => ?), heartbeat_at = now()
-                WHERE run_id = ? AND status = 'PENDING' AND attempt = 0
-                  AND request_deadline_at > now() + make_interval(secs => ?)
-                RETURNING run_id
-                """, UUID.class, fenceToken, owner, seconds(leaseTtl), runId, seconds(minRemaining));
-        return claimed.stream().findFirst().map(id -> new ClaimedRun(id, 1, fenceToken));
+        ClaimByIdResult result = claimById(runId, owner, fenceToken, leaseTtl, minRemaining, Integer.MAX_VALUE);
+        return Optional.ofNullable(result.claim());
+    }
+
+    private void lockGlobalClaimSlot() {
+        jdbc.query(LOCK_GLOBAL_CLAIM_SLOT, rs -> null);
     }
 
     /**
