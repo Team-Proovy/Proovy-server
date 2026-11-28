@@ -46,10 +46,14 @@ import com.proovy.global.response.ErrorCode;
 import com.proovy.support.db.PostgresTestDatabase;
 import java.io.ByteArrayOutputStream;
 import java.sql.Timestamp;
+import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.util.List;
+import java.util.UUID;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 import org.apache.pdfbox.pdmodel.PDDocument;
 import org.apache.pdfbox.pdmodel.PDPage;
 import org.junit.jupiter.api.AfterAll;
@@ -84,7 +88,7 @@ import org.springframework.web.context.WebApplicationContext;
 @Tag("postgres")
 @ActiveProfiles({"test", "maintenance-job"})
 @SpringBootTest(
-        classes = ProovyApiApplication.class,
+        classes = {ProovyApiApplication.class, MaintenanceJobPostgresTest.StubGcsConfig.class},
         webEnvironment = SpringBootTest.WebEnvironment.NONE,
         properties = {
                 "gcs.project-id=proovy-test",
@@ -131,12 +135,20 @@ class MaintenanceJobPostgresTest {
     @Autowired ThumbnailService thumbnailService;
     @Autowired SubscriptionService subscriptionService;
     @Autowired CreditBalanceService creditBalanceService;
+    @Autowired RunDispatchReservationRetentionService reservationRetentionService;
     @Autowired UserRepository userRepository;
     @Autowired UserPlanRepository userPlanRepository;
     @Autowired CreditBalanceRepository creditBalanceRepository;
     @Autowired PlatformTransactionManager transactionManager;
     @Autowired JdbcTemplate jdbcTemplate;
-    @MockitoBean GcsService gcsService;
+    @Autowired GcsService gcsService;
+
+    @org.junit.jupiter.api.BeforeEach
+    void resetDefaultGcsStub() {
+        org.mockito.Mockito.reset(gcsService);
+        when(gcsService.listObjectsPage(anyString(), any(), org.mockito.ArgumentMatchers.anyInt()))
+                .thenReturn(new GcsService.ListedBlobPage(List.of(), null));
+    }
 
     @Test
     void maintenanceJobContextBootsWithoutWebServerOrSchedulersAndRunsIdempotently() {
@@ -144,7 +156,7 @@ class MaintenanceJobPostgresTest {
         assertThat(applicationContext.getBeansOfType(InProcessMaintenanceSchedulers.class)).isEmpty();
         assertThat(applicationContext.getBeansOfType(RunCoordinator.class)).isEmpty();
 
-        // 기동 시 ApplicationRunner로 1회 실행되어 Exit 0을 기록한다
+        // 기동 시 ApplicationRunner로 1회 실행되어 Exit 0을 기록한다 (pre-V12 DB에서는 7단계가 skipped로 투명 보고)
         assertThat(maintenanceJobRunner.getExitCode()).isZero();
         MaintenanceJobRunner.MaintenanceRunReport firstReport = maintenanceJobRunner.getLastReport();
         assertThat(firstReport).isNotNull();
@@ -157,11 +169,37 @@ class MaintenanceJobPostgresTest {
                 "subscription-plan-transitions",
                 "subscription-auto-renewals",
                 "daily-credit-safety-sweep");
+        assertThat(firstReport.skippedSteps()).containsExactly("dispatch-reservation-retention");
 
         // 2회 재실행해도 멱등하게 Exit 0으로 완료된다
         MaintenanceJobRunner.MaintenanceRunReport secondReport = maintenanceJobRunner.executeMaintenancePass();
         assertThat(secondReport.exitCode()).isZero();
         assertThat(secondReport.failedSteps()).isEmpty();
+    }
+
+    @Test
+    void maintenanceJobEnabledFalseDisablesBothRunnerAndExitCoordinator() {
+        String dbUrl = db.jdbcUrl() + (db.jdbcUrl().contains("?") ? "&sslmode=disable" : "?sslmode=disable");
+        ConfigurableApplicationContext ctx = new SpringApplicationBuilder(
+                ProovyApiApplication.class, StubGcsConfig.class)
+                .run(
+                        "--spring.profiles.active=prod,maintenance-job",
+                        "--spring.datasource.url=" + dbUrl,
+                        "--spring.datasource.username=" + PostgresTestDatabase.adminUser(),
+                        "--spring.datasource.password=" + PostgresTestDatabase.adminPassword(),
+                        "--gcs.project-id=proovy-test",
+                        "--gcs.bucket=proovy-local-assets",
+                        "--gcs.endpoint=http://127.0.0.1:1",
+                        "--spring.data.redis.host=127.0.0.1",
+                        "--spring.data.redis.port=1",
+                        "--proovy.maintenance.job.enabled=false");
+        try {
+            assertThat(ctx).isNotInstanceOf(WebApplicationContext.class);
+            assertThat(ctx.getBeansOfType(MaintenanceJobRunner.class)).isEmpty();
+            assertThat(ctx.getBeansOfType(MaintenanceJobExitCoordinator.class)).isEmpty();
+        } finally {
+            SpringApplication.exit(ctx);
+        }
     }
 
     @Test
@@ -566,6 +604,758 @@ class MaintenanceJobPostgresTest {
         assertThat(bobBalanceAfterJob.getDailyExpiresAt()).isAfter(now);
     }
 
+    @Test
+    void delayedStaleThumbnailWorkerCannotOverrideWinnerAtIntentOrLinkAndCleansOwnAttemptOnly() throws Exception {
+        byte[] pdfBytes = createSimplePdf(1);
+        String confirmedKey1 = "users/1001/notes/2001/confirmed/uuid-stale-thumb-1_doc.pdf";
+        String confirmedKey2 = "users/1001/notes/2001/confirmed/uuid-stale-thumb-2_doc.pdf";
+
+        Asset pdf1 = assetRepository.saveAndFlush(Asset.builder()
+                .userId(ALICE).noteId(ALICE_NOTE).fileName("stale1.pdf").fileSize((long) pdfBytes.length)
+                .mimeType("application/pdf").objectKey(confirmedKey1)
+                .source(Asset.AssetSource.upload).status(AssetStatus.ACTIVE).build());
+        Asset pdf2 = assetRepository.saveAndFlush(Asset.builder()
+                .userId(ALICE).noteId(ALICE_NOTE).fileName("stale2.pdf").fileSize((long) pdfBytes.length)
+                .mimeType("application/pdf").objectKey(confirmedKey2)
+                .source(Asset.AssetSource.upload).status(AssetStatus.ACTIVE).build());
+
+        when(gcsService.readFileBytesBounded(eq(confirmedKey1), anyLong(), eq(ErrorCode.ASSET4002)))
+                .thenReturn(pdfBytes);
+        when(gcsService.readFileBytesBounded(eq(confirmedKey2), anyLong(), eq(ErrorCode.ASSET4002)))
+                .thenReturn(pdfBytes);
+
+        try {
+            // === Interleaving 1: 워커 A 선점 후 intent 기록 직전 멈춤 -> lease 만료 -> 워커 B 완료 -> A 재개 ===
+            thumbnailService.enqueuePdfThumbnailJobInCurrentTx(pdf1.getId());
+            ThumbnailService.ClaimedThumbnailJob claimA1 = thumbnailService.claimThumbnailJobByAssetId(pdf1.getId());
+            assertThat(claimA1).isNotNull();
+            assertThat(claimA1.generation()).isEqualTo(1);
+
+            // A의 lease 만료 -> B 선점·렌더·연결·SUCCEEDED 확정
+            jdbcTemplate.update(
+                    "UPDATE asset_thumbnail_jobs SET claimed_until = ? WHERE id = ?",
+                    Timestamp.valueOf(LocalDateTime.now().minusSeconds(5)),
+                    claimA1.jobId());
+            assertThat(thumbnailService.executeDurableThumbnailJob(claimA1.jobId())).isTrue();
+
+            Asset winner1 = assetRepository.findById(pdf1.getId()).orElseThrow();
+            String winner1Key = winner1.getThumbnailObjectKey();
+            assertThat(winner1Key).isNotNull().endsWith(ThumbnailService.TRACKED_THUMBNAIL_SUFFIX);
+            AssetThumbnailJob winner1Job = thumbnailJobRepository.findById(claimA1.jobId()).orElseThrow();
+            assertThat(winner1Job.getStatus()).isEqualTo(AssetThumbnailJob.Status.SUCCEEDED);
+            assertThat(winner1Job.getGeneration()).isEqualTo(2);
+
+            // 지연된 A가 intent 기록 시도 -> token/generation 펜스에 의해 ASSET4091 차단 (자산·outbox·작업 행 무변경)
+            String staleIntentKey = ThumbnailService.generateTrackedThumbnailS3Key(confirmedKey1, "aaaa1111");
+            assertThatThrownBy(() -> thumbnailService.claimAsyncThumbnailSafetyHandle(pdf1.getId(), staleIntentKey, claimA1))
+                    .isInstanceOf(BusinessException.class)
+                    .extracting(e -> ((BusinessException) e).getErrorCode())
+                    .isEqualTo(ErrorCode.ASSET4091);
+
+            // 지연된 A가 전체 파이프라인 재개 시에도 승자 B의 썸네일·outbox·SUCCEEDED 상태를 절대 건드리지 않는다
+            thumbnailService.executeClaimedThumbnailJob(claimA1);
+            Asset afterStale1 = assetRepository.findById(pdf1.getId()).orElseThrow();
+            assertThat(afterStale1.getThumbnailObjectKey()).isEqualTo(winner1Key);
+            assertThat(afterStale1.getPendingThumbnailObjectKey()).isNull();
+            assertThat(outboxRepository.findAll()).extracting("objectKey").doesNotContain(winner1Key, staleIntentKey);
+            AssetThumbnailJob afterStale1Job = thumbnailJobRepository.findById(claimA1.jobId()).orElseThrow();
+            assertThat(afterStale1Job.getStatus()).isEqualTo(AssetThumbnailJob.Status.SUCCEEDED);
+            assertThat(afterStale1Job.getGeneration()).isEqualTo(2);
+
+            // === Interleaving 2: 워커 A가 intent·업로드까지 마친 뒤 링크 직전 멈춤 -> B 완료 -> A 링크 시도 ===
+            thumbnailService.enqueuePdfThumbnailJobInCurrentTx(pdf2.getId());
+            ThumbnailService.ClaimedThumbnailJob claimA2 = thumbnailService.claimThumbnailJobByAssetId(pdf2.getId());
+            assertThat(claimA2).isNotNull();
+            String attemptA2Key = ThumbnailService.generateTrackedThumbnailS3Key(confirmedKey2, "aaaa2222");
+            var handleA2 = thumbnailService.claimAsyncThumbnailSafetyHandle(pdf2.getId(), attemptA2Key, claimA2);
+            assertThat(handleA2).isNotNull();
+
+            // A의 lease 만료 -> B 선점·렌더·연결·SUCCEEDED 확정
+            jdbcTemplate.update(
+                    "UPDATE asset_thumbnail_jobs SET claimed_until = ? WHERE id = ?",
+                    Timestamp.valueOf(LocalDateTime.now().minusSeconds(5)),
+                    claimA2.jobId());
+            assertThat(thumbnailService.executeDurableThumbnailJob(claimA2.jobId())).isTrue();
+
+            Asset winner2 = assetRepository.findById(pdf2.getId()).orElseThrow();
+            String winner2Key = winner2.getThumbnailObjectKey();
+            assertThat(winner2Key).isNotNull().isNotEqualTo(attemptA2Key);
+
+            // A가 이미 GCS에 올려둔 attemptA2Key로 최종 링크를 시도해도 원자적 lease/generation 펜스로 차단된다
+            assertThatThrownBy(() -> thumbnailService.updateAssetThumbnail(
+                    pdf2.getId(), attemptA2Key, handleA2.primaryOutboxId(), handleA2.followUpOutboxId(), claimA2))
+                    .isInstanceOf(BusinessException.class)
+                    .extracting(e -> ((BusinessException) e).getErrorCode())
+                    .isEqualTo(ErrorCode.ASSET4091);
+
+            // 승자 B의 썸네일과 SUCCEEDED 작업은 보존되고, A의 in-flight 시도 키(attemptA2Key)만 안전망 outbox로 수거된다
+            Asset afterStale2 = assetRepository.findById(pdf2.getId()).orElseThrow();
+            assertThat(afterStale2.getThumbnailObjectKey()).isEqualTo(winner2Key);
+            assertThat(outboxRepository.findAll()).extracting("objectKey")
+                    .contains(attemptA2Key)
+                    .doesNotContain(winner2Key);
+
+            jdbcTemplate.update(
+                    "UPDATE storage_cleanup_outbox SET not_before = ? WHERE object_key = ?",
+                    Timestamp.valueOf(LocalDateTime.now().minusSeconds(5)),
+                    attemptA2Key);
+            storageCleanupOutboxService.processDueOutboxItems();
+
+            verify(gcsService, times(2)).deleteFile(attemptA2Key);
+            verify(gcsService, never()).deleteFile(winner2Key);
+            assertThat(thumbnailJobRepository.findById(claimA2.jobId()).orElseThrow().getStatus())
+                    .isEqualTo(AssetThumbnailJob.Status.SUCCEEDED);
+        } finally {
+            jdbcTemplate.update("DELETE FROM storage_cleanup_outbox WHERE object_key LIKE ?",
+                    "users/1001/notes/2001/%uuid-stale-thumb%");
+            assetRepository.findById(pdf1.getId()).ifPresent(a -> assetRepository.deleteById(a.getId()));
+            assetRepository.findById(pdf2.getId()).ifPresent(a -> assetRepository.deleteById(a.getId()));
+        }
+    }
+
+    @Test
+    void overlappingReconcileWorkersEnforceExclusiveLeaseAndCasCursorWithoutRegression() {
+        jdbcTemplate.update("DELETE FROM storage_reconcile_state");
+        int pageSize = 200;
+
+        // 1) 배타적 lease 보유 중에는 중복 워커가 목록 조회·커서 덮어쓰기 없이 즉시 건너뛴다
+        GcsService overlapGcs = mock(GcsService.class);
+        StorageCleanupOutboxService workerA = new StorageCleanupOutboxService(
+                outboxRepository, assetRepository, turnAttachmentRepository,
+                reconcileStateRepository, overlapGcs, transactionManager);
+        StorageCleanupOutboxService workerB = new StorageCleanupOutboxService(
+                outboxRepository, assetRepository, turnAttachmentRepository,
+                reconcileStateRepository, overlapGcs, transactionManager);
+
+        LocalDateTime now = LocalDateTime.now();
+        reconcileStateRepository.saveAndFlush(new StorageReconcileState(
+                "orphan_storage_reconciler", "users/", "tok-page-2", 5L,
+                "active-other-worker", now.plusMinutes(2), now, null, now));
+
+        StorageCleanupOutboxService.ReconcileResult skipped = workerB.reconcileOrphanStorageObjects(2, 5_000L);
+        assertThat(skipped.leaseAcquired()).isFalse();
+        assertThat(skipped.pagesScanned()).isZero();
+        verify(overlapGcs, never()).listObjectsPage(anyString(), any(), any(Integer.class));
+
+        // 2) A가 page-2를 읽는 도중 lease가 만료되어 B가 page-4(cursor_version=7)까지 전진시킨 상황:
+        //    지연된 A가 page-3을 저장하려 할 때 CAS(expectedVersion=5)가 0건을 갱신하므로 page-4 커서가 역행하지 않는다
+        reconcileStateRepository.saveAndFlush(new StorageReconcileState(
+                "orphan_storage_reconciler", "users/", "tok-page-2", 5L,
+                null, null, now, null, now));
+
+        when(overlapGcs.listObjectsPage("users/", "tok-page-2", pageSize)).thenAnswer(inv -> {
+            // A가 GCS list 응답을 기다리는 사이 lease가 만료되고 B가 커서를 tok-page-4 (version=7)로 전진시킨다
+            LocalDateTime raceNow = LocalDateTime.now();
+            reconcileStateRepository.saveAndFlush(new StorageReconcileState(
+                    "orphan_storage_reconciler", "users/", "tok-page-4", 7L,
+                    "worker-b-lease", raceNow.plusMinutes(2), raceNow, null, raceNow));
+            return new GcsService.ListedBlobPage(List.of(), "tok-page-3");
+        });
+
+        StorageCleanupOutboxService.ReconcileResult staleA = workerA.reconcileOrphanStorageObjects(2, 5_000L);
+        assertThat(staleA.leaseAcquired()).isTrue();
+        assertThat(staleA.deferred()).isTrue();
+
+        StorageReconcileState stateAfterRace = reconcileStateRepository
+                .findById("orphan_storage_reconciler").orElseThrow();
+        assertThat(stateAfterRace.getPageToken()).isEqualTo("tok-page-4");
+        assertThat(stateAfterRace.getCursorVersion()).isEqualTo(7L);
+        assertThat(stateAfterRace.getLeaseToken()).isEqualTo("worker-b-lease");
+
+        // 테스트 정리
+        jdbcTemplate.update("DELETE FROM storage_reconcile_state");
+    }
+
+    @Test
+    void transientListFailurePreservesCursorAndFailsJobWhileInvalidTokenResetsCursor() {
+        jdbcTemplate.update("DELETE FROM storage_reconcile_state");
+        jdbcTemplate.update("""
+                INSERT INTO storage_reconcile_state (
+                    reconciler_name, prefix, page_token, cursor_version, updated_at
+                ) VALUES ('orphan_storage_reconciler', 'users/', 'tok-keep-me', 2, ?)
+                """, Timestamp.valueOf(LocalDateTime.now()));
+
+        int pageSize = 200;
+        String recoveredOrphan = "users/1001/notes/2001/confirmed/uuid-invalid-tok-rec_a.png";
+        when(gcsService.listObjectsPage("users/", "tok-keep-me", pageSize))
+                .thenThrow(new BusinessException(ErrorCode.COMMON500))
+                .thenThrow(new GcsService.InvalidPageTokenException("400 invalid pageToken", null));
+        when(gcsService.listObjectsPage("users/", null, pageSize))
+                .thenReturn(new GcsService.ListedBlobPage(
+                        List.of(new GcsService.ListedBlob(recoveredOrphan, 2101L, Instant.now())), null));
+
+        try {
+            // 1) 일시적 GCS 오류(COMMON500): 커서(tok-keep-me)는 보존되고 MaintenanceJobRunner는 Exit 1을 보고한다
+            MaintenanceJobRunner.MaintenanceRunReport failedReport = maintenanceJobRunner.executeMaintenancePass();
+            assertThat(failedReport.exitCode()).isEqualTo(1);
+            assertThat(failedReport.failedSteps()).containsExactly("storage-cleanup-and-reconcile");
+            assertThat(reconcileStateRepository.findById("orphan_storage_reconciler").orElseThrow().getPageToken())
+                    .isEqualTo("tok-keep-me");
+
+            // 2) 확정된 무효 토큰(InvalidPageTokenException): 커서만 null로 초기화하고 Exit 0으로 복구 가능 종료
+            MaintenanceJobRunner.MaintenanceRunReport resetReport = maintenanceJobRunner.executeMaintenancePass();
+            assertThat(resetReport.exitCode()).isZero();
+            assertThat(reconcileStateRepository.findById("orphan_storage_reconciler").orElseThrow().getPageToken())
+                    .isNull();
+
+            // 3) 다음 실행에서 첫 페이지부터 재스캔해 고아 객체를 generationMatch로 수거한다
+            MaintenanceJobRunner.MaintenanceRunReport sweepReport = maintenanceJobRunner.executeMaintenancePass();
+            assertThat(sweepReport.exitCode()).isZero();
+            verify(gcsService).deleteFile(recoveredOrphan, 2101L);
+        } finally {
+            jdbcTemplate.update("DELETE FROM storage_reconcile_state");
+        }
+    }
+
+    @Test
+    void missingGenerationOrphanBlobIsSkippedFailClosedWithoutUnconditionalDelete() {
+        jdbcTemplate.update("DELETE FROM storage_reconcile_state");
+        int pageSize = 200;
+        String noGenKey = "users/1001/notes/2001/confirmed/uuid-nogen-skip_a.png";
+        String withGenKey = "users/1001/notes/2001/confirmed/uuid-withgen-del_a.png";
+
+        GcsService genGcs = mock(GcsService.class);
+        when(genGcs.listObjectsPage("users/", null, pageSize))
+                .thenReturn(new GcsService.ListedBlobPage(List.of(
+                        new GcsService.ListedBlob(noGenKey, null, Instant.now()),
+                        new GcsService.ListedBlob(withGenKey, 3102L, Instant.now())), null));
+
+        StorageCleanupOutboxService svc = new StorageCleanupOutboxService(
+                outboxRepository, assetRepository, turnAttachmentRepository,
+                reconcileStateRepository, genGcs, transactionManager);
+
+        StorageCleanupOutboxService.ReconcileResult res = svc.reconcileOrphanStorageObjects(2, 5_000L);
+        assertThat(res.orphansDeleted()).isEqualTo(1);
+        assertThat(res.missingGenerationSkipped()).isEqualTo(1);
+        verify(genGcs).deleteFile(withGenKey, 3102L);
+        verify(genGcs, never()).deleteFile(noGenKey);
+        verify(genGcs, never()).deleteFile(noGenKey, null);
+    }
+
+    @Test
+    void crashOnlyThumbnailClaimsExhaustMaxAttemptsAndSupportExplicitReplay() throws Exception {
+        byte[] pdfBytes = createSimplePdf(1);
+        String confirmedKey = "users/1001/notes/2001/confirmed/uuid-crash-cap_doc.pdf";
+        Asset pdf = assetRepository.saveAndFlush(Asset.builder()
+                .userId(ALICE).noteId(ALICE_NOTE).fileName("crash-cap.pdf").fileSize((long) pdfBytes.length)
+                .mimeType("application/pdf").objectKey(confirmedKey)
+                .source(Asset.AssetSource.upload).status(AssetStatus.ACTIVE).build());
+
+        when(gcsService.readFileBytesBounded(eq(confirmedKey), anyLong(), eq(ErrorCode.ASSET4002)))
+                .thenReturn(pdfBytes);
+
+        try {
+            jdbcTemplate.update("""
+                    INSERT INTO asset_thumbnail_jobs (
+                        asset_id, status, generation, attempts, max_attempts, next_attempt_at
+                    ) VALUES (?, 'PENDING', 0, 0, 2, ?)
+                    """, pdf.getId(), Timestamp.valueOf(LocalDateTime.now().minusSeconds(5)));
+
+            // 1차 선점 후 recordFailure 없이 즉시 크래시 -> attempts=1, gen=1 소비
+            var c1 = thumbnailService.claimThumbnailJobByAssetId(pdf.getId());
+            assertThat(c1).isNotNull();
+            assertThat(c1.attempts()).isEqualTo(1);
+            assertThat(c1.generation()).isEqualTo(1);
+            jdbcTemplate.update("UPDATE asset_thumbnail_jobs SET claimed_until = ? WHERE id = ?",
+                    Timestamp.valueOf(LocalDateTime.now().minusSeconds(5)), c1.jobId());
+
+            // 2차 선점 후 또 크래시 -> attempts=2(=max_attempts), gen=2 소비
+            var c2 = thumbnailService.claimThumbnailJobByAssetId(pdf.getId());
+            assertThat(c2).isNotNull();
+            assertThat(c2.attempts()).isEqualTo(2);
+            assertThat(c2.generation()).isEqualTo(2);
+            jdbcTemplate.update("UPDATE asset_thumbnail_jobs SET claimed_until = ? WHERE id = ?",
+                    Timestamp.valueOf(LocalDateTime.now().minusSeconds(5)), c2.jobId());
+
+            // 3차 스윕: max_attempts 소진된 만료 RUNNING 행은 재선점되지 않고 FAILED로 확정된다
+            ThumbnailService.ThumbnailBatchResult res = thumbnailService.processDueThumbnailJobsBounded(5, 5_000L);
+            assertThat(res.exhaustedMarkedFailed()).isGreaterThanOrEqualTo(1);
+            AssetThumbnailJob failedJob = thumbnailJobRepository.findByAssetId(pdf.getId()).orElseThrow();
+            assertThat(failedJob.getStatus()).isEqualTo(AssetThumbnailJob.Status.FAILED);
+            assertThat(failedJob.getAttempts()).isEqualTo(2);
+            assertThat(failedJob.getGeneration()).isEqualTo(2);
+
+            // 명시적 복구 replay: attempts를 초기화하되 generation(>=2)은 단조 유지해 정상 복구 가능
+            assertThat(thumbnailService.replayFailedThumbnailJob(pdf.getId())).isTrue();
+            ThumbnailService.ThumbnailBatchResult recoveredRes = thumbnailService.processDueThumbnailJobsBounded(5, 10_000L);
+            assertThat(recoveredRes.processed()).isGreaterThanOrEqualTo(1);
+
+            AssetThumbnailJob succeededJob = thumbnailJobRepository.findByAssetId(pdf.getId()).orElseThrow();
+            assertThat(succeededJob.getStatus()).isEqualTo(AssetThumbnailJob.Status.SUCCEEDED);
+            assertThat(succeededJob.getGeneration()).isEqualTo(3);
+            assertThat(assetRepository.findById(pdf.getId()).orElseThrow().getThumbnailObjectKey())
+                    .isNotNull().endsWith(ThumbnailService.TRACKED_THUMBNAIL_SUFFIX);
+        } finally {
+            jdbcTemplate.update("DELETE FROM storage_cleanup_outbox WHERE object_key LIKE ?",
+                    "users/1001/notes/2001/%uuid-crash-cap%");
+            assetRepository.findById(pdf.getId()).ifPresent(a -> assetRepository.deleteById(a.getId()));
+        }
+    }
+
+    @Test
+    void realStorageCleanupAndOcrTimeoutStagesStopAtDeadlineAndReportDeferredWork() {
+        Asset ocr1 = assetRepository.saveAndFlush(Asset.builder()
+                .userId(ALICE).noteId(ALICE_NOTE).fileName("ocr-t1.pdf").fileSize(128L)
+                .mimeType("application/pdf").objectKey("users/1001/notes/2001/confirmed/uuid-ocr-t1.pdf")
+                .source(Asset.AssetSource.upload).status(AssetStatus.ACTIVE).build());
+        Asset ocr2 = assetRepository.saveAndFlush(Asset.builder()
+                .userId(ALICE).noteId(ALICE_NOTE).fileName("ocr-t2.pdf").fileSize(128L)
+                .mimeType("application/pdf").objectKey("users/1001/notes/2001/confirmed/uuid-ocr-t2.pdf")
+                .source(Asset.AssetSource.upload).status(AssetStatus.ACTIVE).build());
+        Asset ocr3 = assetRepository.saveAndFlush(Asset.builder()
+                .userId(ALICE).noteId(ALICE_NOTE).fileName("ocr-t3.pdf").fileSize(128L)
+                .mimeType("application/pdf").objectKey("users/1001/notes/2001/confirmed/uuid-ocr-t3.pdf")
+                .source(Asset.AssetSource.upload).status(AssetStatus.ACTIVE).build());
+
+        Timestamp twoHoursAgo = Timestamp.valueOf(LocalDateTime.now().minusHours(2));
+        jdbcTemplate.update(
+                "UPDATE assets SET ocr_status = 'processing', updated_at = ? WHERE id IN (?, ?, ?)",
+                twoHoursAgo, ocr1.getId(), ocr2.getId(), ocr3.getId());
+
+        Asset exp1 = assetRepository.saveAndFlush(Asset.builder()
+                .userId(ALICE).noteId(ALICE_NOTE).fileName("exp-b1.png").fileSize(64L)
+                .mimeType("image/png").objectKey("users/1001/notes/2001/assets/uuid-exp-b1.png")
+                .source(Asset.AssetSource.upload).status(AssetStatus.PENDING)
+                .uploadExpiresAt(LocalDateTime.now().minusMinutes(30)).build());
+        Asset exp2 = assetRepository.saveAndFlush(Asset.builder()
+                .userId(ALICE).noteId(ALICE_NOTE).fileName("exp-b2.png").fileSize(64L)
+                .mimeType("image/png").objectKey("users/1001/notes/2001/assets/uuid-exp-b2.png")
+                .source(Asset.AssetSource.upload).status(AssetStatus.PENDING)
+                .uploadExpiresAt(LocalDateTime.now().minusMinutes(30)).build());
+
+        try {
+            // 1) OCR 타임아웃 실제 스테이지: 매 clock 호출마다 10ms 전진해 25ms 예산에서 1건만 확정하고 중단·deferred 보고
+            AtomicLong ocrClock = new AtomicLong(1_000_000L);
+            java.util.function.LongSupplier advancingOcrClock = () ->
+                    ocrClock.addAndGet(TimeUnit.MILLISECONDS.toNanos(10L));
+
+            AssetsService.BoundedMaintenanceResult ocrRes = assetsService.markTimedOutOcrAsFailed(
+                    2, 25L, advancingOcrClock);
+            assertThat(ocrRes.processed()).isEqualTo(1);
+            assertThat(ocrRes.deferred()).isTrue();
+            long failedOcrCount = List.of(ocr1.getId(), ocr2.getId(), ocr3.getId()).stream()
+                    .map(id -> assetRepository.findById(id).orElseThrow().getOcrStatus())
+                    .filter(s -> s == Asset.OcrStatus.failed)
+                    .count();
+            assertThat(failedOcrCount).isEqualTo(1);
+
+            // 2) 스토리지 정리 실제 스테이지: batchSize=1로 1건만 처리하고 잔여 행(exp2)은 deferred 보고
+            AssetsService.BoundedMaintenanceResult storageRes = assetsService.cleanupFailedUploadAssetsBounded(
+                    1, 1, 5_000L, System::nanoTime);
+            assertThat(storageRes.deferred()).isTrue();
+            assertThat(assetRepository.findById(exp1.getId())).isEmpty();
+            assertThat(assetRepository.findById(exp2.getId())).isPresent();
+        } finally {
+            jdbcTemplate.update("DELETE FROM storage_cleanup_outbox WHERE object_key LIKE ?",
+                    "users/1001/notes/2001/%uuid-exp-b%");
+            for (Long id : List.of(ocr1.getId(), ocr2.getId(), ocr3.getId(), exp1.getId(), exp2.getId())) {
+                assetRepository.findById(id).ifPresent(a -> assetRepository.deleteById(a.getId()));
+            }
+        }
+    }
+
+    @Test
+    void boundedV12ReservationRetentionPrunesEligibleRowsOnlyAndHonorsBatchCap() {
+        // V12 run_dispatch_reservations 실제 DDL 적용 후 bounded 보존 정리 규칙 검증
+        jdbcTemplate.execute("""
+                CREATE TABLE IF NOT EXISTS run_dispatch_reservations (
+                    reservation_id      UUID         PRIMARY KEY,
+                    operation           VARCHAR(20)  NOT NULL
+                        CONSTRAINT ck_rdr_operation CHECK (operation IN ('ADMIT_RUN', 'CANCEL_RUN')),
+                    binding_key         VARCHAR(128) NOT NULL
+                        CONSTRAINT ck_rdr_binding_key CHECK (length(binding_key) BETWEEN 1 AND 128),
+                    user_id             BIGINT       NOT NULL,
+                    run_id              UUID         NOT NULL,
+                    request_fingerprint VARCHAR(64)
+                        CONSTRAINT ck_rdr_fingerprint CHECK (request_fingerprint IS NULL OR request_fingerprint ~ '^[0-9a-f]{64}$'),
+                    generation          INTEGER      NOT NULL
+                        CONSTRAINT ck_rdr_generation CHECK (generation >= 1),
+                    state               VARCHAR(20)  NOT NULL
+                        CONSTRAINT ck_rdr_state CHECK (state IN ('OPEN', 'COMMITTED', 'CLOSED')),
+                    task_name           VARCHAR(512) NOT NULL
+                        CONSTRAINT ck_rdr_task_name CHECK (length(task_name) BETWEEN 1 AND 512),
+                    wake_proven_at      TIMESTAMPTZ,
+                    commit_expires_at   TIMESTAMPTZ  NOT NULL,
+                    created_at          TIMESTAMPTZ  NOT NULL DEFAULT now(),
+                    updated_at          TIMESTAMPTZ  NOT NULL DEFAULT now(),
+                    CONSTRAINT uq_rdr_op_binding UNIQUE (operation, binding_key)
+                )
+                """);
+
+        Instant now = Instant.now();
+        Timestamp old48h = Timestamp.from(now.minus(Duration.ofHours(48)));
+        Timestamp recent1h = Timestamp.from(now.minus(Duration.ofHours(1)));
+
+        UUID activeRunId = UUID.randomUUID();
+        UUID recentCompletedRunId = UUID.randomUUID();
+        UUID oldCompletedRunId = UUID.randomUUID();
+        UUID oldCanceledRunId = UUID.randomUUID();
+
+        UUID openResId = UUID.randomUUID();
+        UUID recentClosedResId = UUID.randomUUID();
+        UUID oldClosed1 = UUID.randomUUID();
+        UUID oldClosed2 = UUID.randomUUID();
+        UUID oldClosed3 = UUID.randomUUID();
+        UUID activeCommittedResId = UUID.randomUUID();
+        UUID recentCompletedCommittedResId = UUID.randomUUID();
+        UUID oldCompletedCommittedResId = UUID.randomUUID();
+        UUID oldCanceledCommittedResId = UUID.randomUUID();
+
+        java.util.List<UUID> createdMsgIds = new java.util.ArrayList<>();
+        try {
+            insertAiRunRow(activeRunId, "RUNNING", old48h, null, createdMsgIds);
+            insertAiRunRow(recentCompletedRunId, "COMPLETED", old48h, recent1h, createdMsgIds);
+            insertAiRunRow(oldCompletedRunId, "COMPLETED", old48h, old48h, createdMsgIds);
+            insertAiRunRow(oldCanceledRunId, "CANCELED", old48h, old48h, createdMsgIds);
+
+            // 보존 대상 4건: OPEN(만료됐더라도 절대 미삭제), 최근 CLOSED, 활성 RUNNING의 COMMITTED, 최근 종결 COMMITTED
+            insertReservationRow(openResId, "ADMIT_RUN", "k-open", activeRunId, "OPEN", old48h, old48h);
+            insertReservationRow(recentClosedResId, "ADMIT_RUN", "k-closed-recent", UUID.randomUUID(), "CLOSED", recent1h, recent1h);
+            insertReservationRow(activeCommittedResId, "ADMIT_RUN", "k-comm-active", activeRunId, "COMMITTED", old48h, old48h);
+            insertReservationRow(recentCompletedCommittedResId, "ADMIT_RUN", "k-comm-recent", recentCompletedRunId, "COMMITTED", old48h, old48h);
+
+            // 삭제 적격 5건: 오래된 CLOSED 3건 + 오래된 terminal(COMPLETED/CANCELED) COMMITTED 2건
+            insertReservationRow(oldClosed1, "ADMIT_RUN", "k-closed-old-1", UUID.randomUUID(), "CLOSED", old48h, old48h);
+            insertReservationRow(oldClosed2, "ADMIT_RUN", "k-closed-old-2", UUID.randomUUID(), "CLOSED", old48h, old48h);
+            insertReservationRow(oldClosed3, "CANCEL_RUN", "k-closed-old-3", UUID.randomUUID(), "CLOSED", old48h, old48h);
+            insertReservationRow(oldCompletedCommittedResId, "ADMIT_RUN", "k-comm-old-done", oldCompletedRunId, "COMMITTED", old48h, old48h);
+            insertReservationRow(oldCanceledCommittedResId, "CANCEL_RUN", "k-comm-old-cancel", oldCanceledRunId, "COMMITTED", old48h, old48h);
+
+            // 1차 bounded 실행(batchSize=2, maxBatches=1): 정확히 2건만 삭제하고 deferred=true 보고
+            var pass1 = reservationRetentionService.pruneExpiredReservations(
+                    Duration.ofHours(24), Duration.ofHours(24), 2, 1, 5_000L);
+            assertThat(pass1.tablePresent()).isTrue();
+            assertThat(pass1.deleted()).isEqualTo(2);
+            assertThat(pass1.deferred()).isTrue();
+
+            // 2차 실행: 나머지 적격 3건 삭제 완료(deferred=false), 보호 대상 4건은 전부 유지
+            var pass2 = reservationRetentionService.pruneExpiredReservations(
+                    Duration.ofHours(24), Duration.ofHours(24), 10, 5, 5_000L);
+            assertThat(pass2.deleted()).isEqualTo(3);
+            assertThat(pass2.deferred()).isFalse();
+
+            List<UUID> remaining = jdbcTemplate.queryForList(
+                    "SELECT reservation_id FROM run_dispatch_reservations", UUID.class);
+            assertThat(remaining).containsExactlyInAnyOrder(
+                    openResId, recentClosedResId, activeCommittedResId, recentCompletedCommittedResId);
+
+            // 3차 검증: V12 테이블이 존재할 때 MaintenanceJobRunner는 해당 단계를 skipped가 아닌 completedSteps에 기록한다
+            UUID oldClosedForRunner = UUID.randomUUID();
+            insertReservationRow(oldClosedForRunner, "ADMIT_RUN", "k-closed-runner", UUID.randomUUID(), "CLOSED", old48h, old48h);
+            MaintenanceJobRunner.MaintenanceRunReport runnerReport = maintenanceJobRunner.executeMaintenancePass();
+            assertThat(runnerReport.exitCode()).isZero();
+            assertThat(runnerReport.completedSteps()).contains("dispatch-reservation-retention");
+            assertThat(runnerReport.skippedSteps()).doesNotContain("dispatch-reservation-retention");
+            assertThat(runnerReport.reservationsPruned()).isEqualTo(1);
+        } finally {
+            jdbcTemplate.execute("DROP TABLE IF EXISTS run_dispatch_reservations");
+            jdbcTemplate.update("DELETE FROM ai_runs WHERE run_id IN (?, ?, ?, ?)",
+                    activeRunId, recentCompletedRunId, oldCompletedRunId, oldCanceledRunId);
+            for (UUID msgId : createdMsgIds) {
+                jdbcTemplate.update("DELETE FROM chat_messages WHERE message_id = ?", msgId);
+            }
+        }
+    }
+
+    @Test
+    void thumbnailIntentAndLinkRejectLeaseThatExpiresWhileWaitingForRowLock() throws Exception {
+        byte[] pdfBytes = createSimplePdf(1);
+        String confirmedKey1 = "users/1001/notes/2001/confirmed/uuid-lockwait-1_doc.pdf";
+        String confirmedKey2 = "users/1001/notes/2001/confirmed/uuid-lockwait-2_doc.pdf";
+        Asset pdf1 = assetRepository.saveAndFlush(Asset.builder()
+                .userId(ALICE).noteId(ALICE_NOTE).fileName("lockwait1.pdf").fileSize((long) pdfBytes.length)
+                .mimeType("application/pdf").objectKey(confirmedKey1)
+                .source(Asset.AssetSource.upload).status(AssetStatus.ACTIVE).build());
+        Asset pdf2 = assetRepository.saveAndFlush(Asset.builder()
+                .userId(ALICE).noteId(ALICE_NOTE).fileName("lockwait2.pdf").fileSize((long) pdfBytes.length)
+                .mimeType("application/pdf").objectKey(confirmedKey2)
+                .source(Asset.AssetSource.upload).status(AssetStatus.ACTIVE).build());
+
+        java.util.concurrent.ExecutorService executor = java.util.concurrent.Executors.newSingleThreadExecutor();
+        try {
+            // 1) intent 기록 경로: 진입 시점에는 lease가 아직 유효하나 FOR UPDATE 대기 중 만료(소유자 미변경) -> ASSET4091 차단
+            thumbnailService.enqueuePdfThumbnailJobInCurrentTx(pdf1.getId());
+            ThumbnailService.ClaimedThumbnailJob claim1 = thumbnailService.claimThumbnailJobByAssetId(pdf1.getId());
+            assertThat(claim1).isNotNull();
+            AssetThumbnailJob j1 = thumbnailJobRepository.findById(claim1.jobId()).orElseThrow();
+            org.springframework.test.util.ReflectionTestUtils.setField(
+                    j1, "claimedUntil", LocalDateTime.now().plusNanos(TimeUnit.MILLISECONDS.toNanos(200L)));
+            thumbnailJobRepository.saveAndFlush(j1);
+
+            java.util.concurrent.CountDownLatch lock1Held = new java.util.concurrent.CountDownLatch(1);
+            var blocker1 = executor.submit(() -> {
+                var tx = new org.springframework.transaction.support.TransactionTemplate(transactionManager);
+                tx.setPropagationBehavior(org.springframework.transaction.TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+                tx.executeWithoutResult(status -> {
+                    thumbnailJobRepository.findByIdForUpdate(claim1.jobId()).orElseThrow();
+                    lock1Held.countDown();
+                    try {
+                        Thread.sleep(450L);
+                    } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                    }
+                });
+            });
+            assertThat(lock1Held.await(5, TimeUnit.SECONDS)).isTrue();
+
+            String attemptKey1 = ThumbnailService.generateTrackedThumbnailS3Key(confirmedKey1, "lw111111");
+            assertThatThrownBy(() -> thumbnailService.claimAsyncThumbnailSafetyHandle(pdf1.getId(), attemptKey1, claim1))
+                    .isInstanceOf(BusinessException.class)
+                    .extracting(e -> ((BusinessException) e).getErrorCode())
+                    .isEqualTo(ErrorCode.ASSET4091);
+            blocker1.get(5, TimeUnit.SECONDS);
+
+            assertThat(assetRepository.findById(pdf1.getId()).orElseThrow().getPendingThumbnailObjectKey()).isNull();
+            assertThat(outboxRepository.findAll()).extracting("objectKey").doesNotContain(attemptKey1);
+
+            // 2) 최종 링크 경로: intent는 정상 획득 후, 링크 진입 시 lease 유효하나 FOR UPDATE 대기 중 만료 -> ASSET4091 차단
+            thumbnailService.enqueuePdfThumbnailJobInCurrentTx(pdf2.getId());
+            ThumbnailService.ClaimedThumbnailJob claim2 = thumbnailService.claimThumbnailJobByAssetId(pdf2.getId());
+            assertThat(claim2).isNotNull();
+            String attemptKey2 = ThumbnailService.generateTrackedThumbnailS3Key(confirmedKey2, "lw222222");
+            var handle2 = thumbnailService.claimAsyncThumbnailSafetyHandle(pdf2.getId(), attemptKey2, claim2);
+            assertThat(handle2).isNotNull();
+
+            AssetThumbnailJob j2 = thumbnailJobRepository.findById(claim2.jobId()).orElseThrow();
+            org.springframework.test.util.ReflectionTestUtils.setField(
+                    j2, "claimedUntil", LocalDateTime.now().plusNanos(TimeUnit.MILLISECONDS.toNanos(200L)));
+            thumbnailJobRepository.saveAndFlush(j2);
+
+            java.util.concurrent.CountDownLatch lock2Held = new java.util.concurrent.CountDownLatch(1);
+            var blocker2 = executor.submit(() -> {
+                var tx = new org.springframework.transaction.support.TransactionTemplate(transactionManager);
+                tx.setPropagationBehavior(org.springframework.transaction.TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+                tx.executeWithoutResult(status -> {
+                    thumbnailJobRepository.findByIdForUpdate(claim2.jobId()).orElseThrow();
+                    lock2Held.countDown();
+                    try {
+                        Thread.sleep(450L);
+                    } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                    }
+                });
+            });
+            assertThat(lock2Held.await(5, TimeUnit.SECONDS)).isTrue();
+
+            assertThatThrownBy(() -> thumbnailService.updateAssetThumbnail(
+                    pdf2.getId(), attemptKey2, handle2.primaryOutboxId(), handle2.followUpOutboxId(), claim2))
+                    .isInstanceOf(BusinessException.class)
+                    .extracting(e -> ((BusinessException) e).getErrorCode())
+                    .isEqualTo(ErrorCode.ASSET4091);
+            blocker2.get(5, TimeUnit.SECONDS);
+
+            assertThat(assetRepository.findById(pdf2.getId()).orElseThrow().getThumbnailObjectKey()).isNull();
+            assertThat(thumbnailJobRepository.findById(claim2.jobId()).orElseThrow().getStatus())
+                    .isEqualTo(AssetThumbnailJob.Status.RUNNING);
+        } finally {
+            executor.shutdownNow();
+            jdbcTemplate.update("DELETE FROM storage_cleanup_outbox WHERE object_key LIKE ?",
+                    "users/1001/notes/2001/%uuid-lockwait%");
+            assetRepository.findById(pdf1.getId()).ifPresent(a -> assetRepository.deleteById(a.getId()));
+            assetRepository.findById(pdf2.getId()).ifPresent(a -> assetRepository.deleteById(a.getId()));
+        }
+    }
+
+    @Test
+    void invalidTokenResetChecksCasOwnershipAndNullPageFailsClosedWithoutFallback() {
+        jdbcTemplate.update("DELETE FROM storage_reconcile_state");
+        int pageSize = 200;
+        LocalDateTime now = LocalDateTime.now();
+
+        try {
+            // 1) listObjectsPage가 null을 반환하면 무제한 listObjects 폴백 없이 COMMON500 실패 전파 + 커서 보존
+            reconcileStateRepository.saveAndFlush(new StorageReconcileState(
+                    "orphan_storage_reconciler", "users/", "tok-keep-on-null", 3L,
+                    null, null, now, null, now));
+            when(gcsService.listObjectsPage("users/", "tok-keep-on-null", pageSize)).thenReturn(null);
+
+            MaintenanceJobRunner.MaintenanceRunReport nullPageReport = maintenanceJobRunner.executeMaintenancePass();
+            assertThat(nullPageReport.exitCode()).isEqualTo(1);
+            assertThat(nullPageReport.failedSteps()).containsExactly("storage-cleanup-and-reconcile");
+            assertThat(reconcileStateRepository.findById("orphan_storage_reconciler").orElseThrow().getPageToken())
+                    .isEqualTo("tok-keep-on-null");
+            verify(gcsService, never()).listObjects(anyString());
+
+            // 1-b) pageToken이 null일 때도 null 응답은 listObjects 폴백 대신 실패 전파
+            reconcileStateRepository.saveAndFlush(new StorageReconcileState(
+                    "orphan_storage_reconciler", "users/", null, 4L,
+                    null, null, now, null, now));
+            when(gcsService.listObjectsPage("users/", null, pageSize)).thenReturn(null);
+            assertThatThrownBy(() -> storageCleanupOutboxService.reconcileOrphanStorageObjects(2, 5_000L))
+                    .isInstanceOf(BusinessException.class)
+                    .extracting(e -> ((BusinessException) e).getErrorCode())
+                    .isEqualTo(ErrorCode.COMMON500);
+            verify(gcsService, never()).listObjects(anyString());
+
+            // 2) InvalidPageTokenException 처리 중 이미 다른 워커가 lease/cursor를 교체했다면
+            //    CAS reset은 0건을 갱신하고 cursorReset=false, deferred=true로 경합 이월만 보고한다
+            reconcileStateRepository.saveAndFlush(new StorageReconcileState(
+                    "orphan_storage_reconciler", "users/", "tok-race-invalid", 5L,
+                    null, null, now, null, now));
+            GcsService raceGcs = mock(GcsService.class);
+            when(raceGcs.listObjectsPage("users/", "tok-race-invalid", pageSize)).thenAnswer(inv -> {
+                LocalDateTime raceNow = LocalDateTime.now();
+                reconcileStateRepository.saveAndFlush(new StorageReconcileState(
+                        "orphan_storage_reconciler", "users/", "tok-winner-v9", 9L,
+                        "winner-worker-lease", raceNow.plusMinutes(2), raceNow, null, raceNow));
+                throw new GcsService.InvalidPageTokenException("400 invalid pageToken", null);
+            });
+            StorageCleanupOutboxService staleWorker = new StorageCleanupOutboxService(
+                    outboxRepository, assetRepository, turnAttachmentRepository,
+                    reconcileStateRepository, raceGcs, transactionManager);
+
+            StorageCleanupOutboxService.ReconcileResult raceRes = staleWorker.reconcileOrphanStorageObjects(2, 5_000L);
+            assertThat(raceRes.leaseAcquired()).isTrue();
+            assertThat(raceRes.cursorReset()).isFalse();
+            assertThat(raceRes.deferred()).isTrue();
+
+            StorageReconcileState winnerState = reconcileStateRepository.findById("orphan_storage_reconciler").orElseThrow();
+            assertThat(winnerState.getPageToken()).isEqualTo("tok-winner-v9");
+            assertThat(winnerState.getCursorVersion()).isEqualTo(9L);
+            assertThat(winnerState.getLeaseToken()).isEqualTo("winner-worker-lease");
+        } finally {
+            jdbcTemplate.update("DELETE FROM storage_reconcile_state");
+        }
+    }
+
+    @Test
+    void exhaustedThumbnailReapIsBoundedAndLastElementBudgetOverrunIsObserved() throws Exception {
+        byte[] pdfBytes = createSimplePdf(1);
+        Asset ex1 = assetRepository.saveAndFlush(Asset.builder()
+                .userId(ALICE).noteId(ALICE_NOTE).fileName("ex-reap-1.pdf").fileSize(64L)
+                .mimeType("application/pdf").objectKey("users/1001/notes/2001/confirmed/uuid-ex-reap-1.pdf")
+                .source(Asset.AssetSource.upload).status(AssetStatus.ACTIVE).build());
+        Asset ex2 = assetRepository.saveAndFlush(Asset.builder()
+                .userId(ALICE).noteId(ALICE_NOTE).fileName("ex-reap-2.pdf").fileSize(64L)
+                .mimeType("application/pdf").objectKey("users/1001/notes/2001/confirmed/uuid-ex-reap-2.pdf")
+                .source(Asset.AssetSource.upload).status(AssetStatus.ACTIVE).build());
+        Asset ex3 = assetRepository.saveAndFlush(Asset.builder()
+                .userId(ALICE).noteId(ALICE_NOTE).fileName("ex-reap-3.pdf").fileSize(64L)
+                .mimeType("application/pdf").objectKey("users/1001/notes/2001/confirmed/uuid-ex-reap-3.pdf")
+                .source(Asset.AssetSource.upload).status(AssetStatus.ACTIVE).build());
+
+        String lastKey = "users/1001/notes/2001/confirmed/uuid-last-overrun_doc.pdf";
+        Asset lastItem = assetRepository.saveAndFlush(Asset.builder()
+                .userId(ALICE).noteId(ALICE_NOTE).fileName("last-overrun.pdf").fileSize((long) pdfBytes.length)
+                .mimeType("application/pdf").objectKey(lastKey)
+                .source(Asset.AssetSource.upload).status(AssetStatus.ACTIVE).build());
+
+        try {
+            // 1) 만료·소진된 RUNNING 작업 3건에 대해 batchSize=2로 reap 실행 -> 정확히 2건만 FAILED, deferred=true
+            Timestamp expired = Timestamp.valueOf(LocalDateTime.now().minusMinutes(5));
+            for (Asset ex : List.of(ex1, ex2, ex3)) {
+                jdbcTemplate.update("""
+                        INSERT INTO asset_thumbnail_jobs (
+                            asset_id, status, generation, attempts, max_attempts, next_attempt_at, claim_token, claimed_until
+                        ) VALUES (?, 'RUNNING', 3, 3, 3, ?, ?, ?)
+                        """, ex.getId(), expired, "tok-" + ex.getId(), expired);
+            }
+
+            ThumbnailService.ThumbnailBatchResult reap1 = thumbnailService.processDueThumbnailJobsBounded(2, 5_000L);
+            assertThat(reap1.exhaustedMarkedFailed()).isEqualTo(2);
+            assertThat(reap1.deferred()).isTrue();
+            long failedAfterFirst = List.of(ex1.getId(), ex2.getId(), ex3.getId()).stream()
+                    .map(id -> thumbnailJobRepository.findByAssetId(id).orElseThrow().getStatus())
+                    .filter(s -> s == AssetThumbnailJob.Status.FAILED)
+                    .count();
+            assertThat(failedAfterFirst).isEqualTo(2);
+
+            ThumbnailService.ThumbnailBatchResult reap2 = thumbnailService.processDueThumbnailJobsBounded(2, 5_000L);
+            assertThat(reap2.exhaustedMarkedFailed()).isEqualTo(1);
+            long failedAfterSecond = List.of(ex1.getId(), ex2.getId(), ex3.getId()).stream()
+                    .map(id -> thumbnailJobRepository.findByAssetId(id).orElseThrow().getStatus())
+                    .filter(s -> s == AssetThumbnailJob.Status.FAILED)
+                    .count();
+            assertThat(failedAfterSecond).isEqualTo(3);
+
+            // 2) 배치의 마지막(유일한) 원소 실행 도중 시간 예산을 초과해도 deferred=true로 관측된다
+            thumbnailService.enqueuePdfThumbnailJobInCurrentTx(lastItem.getId());
+            AtomicLong overrunClock = new AtomicLong(1_000_000L);
+            when(gcsService.readFileBytesBounded(eq(lastKey), anyLong(), eq(ErrorCode.ASSET4002)))
+                    .thenAnswer(inv -> {
+                        // 마지막 항목의 GCS 읽기 도중 예산(20ms)을 넘기도록 시계를 50ms 전진
+                        overrunClock.addAndGet(TimeUnit.MILLISECONDS.toNanos(50L));
+                        return pdfBytes;
+                    });
+
+            ThumbnailService.ThumbnailBatchResult lastOverrunRes = thumbnailService.processDueThumbnailJobsBounded(
+                    5, 20L, overrunClock::get);
+            assertThat(lastOverrunRes.processed()).isEqualTo(1);
+            assertThat(lastOverrunRes.deferred()).isTrue();
+        } finally {
+            jdbcTemplate.update("DELETE FROM storage_cleanup_outbox WHERE object_key LIKE ?",
+                    "users/1001/notes/2001/%uuid-last-overrun%");
+            for (Long id : List.of(ex1.getId(), ex2.getId(), ex3.getId(), lastItem.getId())) {
+                assetRepository.findById(id).ifPresent(a -> assetRepository.deleteById(a.getId()));
+            }
+        }
+    }
+
+    private void insertReservationRow(UUID reservationId, String operation, String bindingKey, UUID runId,
+                                      String state, Timestamp commitExpiresAt, Timestamp updatedAt) {
+        jdbcTemplate.update("""
+                INSERT INTO run_dispatch_reservations (
+                    reservation_id, operation, binding_key, user_id, run_id,
+                    request_fingerprint, generation, state, task_name,
+                    wake_proven_at, commit_expires_at, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, NULL, 1, ?, ?, NULL, ?, ?, ?)
+                """,
+                reservationId, operation, bindingKey, ALICE, runId,
+                state, "projects/p/locations/asia-northeast3/queues/q/tasks/" + reservationId,
+                commitExpiresAt, updatedAt, updatedAt);
+    }
+
+    private void insertAiRunRow(UUID runId, String status, Timestamp createdAt, Timestamp completedAt,
+                                java.util.List<UUID> createdMsgIds) {
+        UUID userMsgId = UUID.randomUUID();
+        UUID assistantMsgId = UUID.randomUUID();
+        createdMsgIds.add(userMsgId);
+        createdMsgIds.add(assistantMsgId);
+        jdbcTemplate.update("""
+                INSERT INTO chat_messages (
+                    message_id, note_id, role, status, user_input, plain_text, created_at
+                ) VALUES (?, ?, 'USER', 'COMPLETED', '{"text":"q"}'::jsonb, ?, ?)
+                """, userMsgId, ALICE_NOTE, "v12-retention-u-" + runId, createdAt);
+        jdbcTemplate.update("""
+                INSERT INTO chat_messages (
+                    message_id, note_id, role, status, created_at
+                ) VALUES (?, ?, 'ASSISTANT', 'STREAMING', ?)
+                """, assistantMsgId, ALICE_NOTE, createdAt);
+
+        int attempt = "PENDING".equals(status) ? 0 : 1;
+        String fenceToken = attempt >= 1 ? "fence-" + runId.toString().substring(0, 8) : null;
+        Timestamp startedAt = attempt >= 1 ? createdAt : null;
+        String disposition = "COMPLETED".equals(status) ? "substantive" : null;
+        String cancelCause = "CANCELED".equals(status) ? "user_requested" : null;
+        String cancelFrom = "CANCELED".equals(status) ? "RUNNING" : null;
+        Timestamp cancelAt = "CANCELED".equals(status) ? createdAt : null;
+        jdbcTemplate.update("""
+                INSERT INTO ai_runs (
+                    run_id, request_id, user_id, note_id,
+                    user_message_id, user_message_role, assistant_message_id, assistant_message_role,
+                    status, attempt, fence_token, request_fingerprint,
+                    request_snapshot, policy_snapshot, budget_policy_version,
+                    request_deadline_at, response_disposition,
+                    cancel_cause, cancel_requested_from, cancel_requested_at,
+                    created_at, started_at, completed_at
+                ) VALUES (
+                    ?, ?, ?, ?,
+                    ?, 'USER', ?, 'ASSISTANT',
+                    ?, ?, ?, ?,
+                    '{"input":{"text":"q"}}'::jsonb, '{"budget_policy_version":"budget-v1"}'::jsonb, 'budget-v1',
+                    ?, ?,
+                    ?, ?, ?,
+                    ?, ?, ?
+                )
+                """,
+                runId, "req-" + runId, ALICE, ALICE_NOTE,
+                userMsgId, assistantMsgId,
+                status, attempt, fenceToken, "a".repeat(64),
+                Timestamp.from(createdAt.toInstant().plusSeconds(180)), disposition,
+                cancelCause, cancelFrom, cancelAt,
+                createdAt, startedAt, completedAt);
+    }
+
     private static byte[] createSimplePdf(int pages) throws Exception {
         try (PDDocument doc = new PDDocument()) {
             for (int i = 0; i < pages; i++) {
@@ -582,7 +1372,10 @@ class MaintenanceJobPostgresTest {
         @Bean
         @Primary
         GcsService stubGcsService() {
-            return mock(GcsService.class);
+            GcsService mock = mock(GcsService.class);
+            when(mock.listObjectsPage(anyString(), any(), org.mockito.ArgumentMatchers.anyInt()))
+                    .thenReturn(new GcsService.ListedBlobPage(List.of(), null));
+            return mock;
         }
     }
 }

@@ -208,11 +208,27 @@ public class TurnAttachmentStagingService {
         }
     }
 
+    public record ExpiredCleanupResult(int cleaned, boolean deferred) {
+    }
+
     /**
      * 24시간 TTL이 지난 미귀속 {@code turn_attachment_staging}을 Note 잠금으로 직렬화해 정리하고
      * 자산 삭제와 영속 cleanup outbox 등록을 한 트랜잭션에서 수행한다. 이미 귀속된 건은 제외한다.
      */
     public int cleanupExpiredUnboundAttachments(StorageCleanupOutboxService outboxService) {
+        return cleanupExpiredUnboundAttachmentsBounded(
+                outboxService, CLEANUP_BATCH_SIZE, Long.MAX_VALUE, null).cleaned();
+    }
+
+    public ExpiredCleanupResult cleanupExpiredUnboundAttachmentsBounded(
+            StorageCleanupOutboxService outboxService,
+            int batchSize,
+            long deadlineNanos,
+            java.util.function.LongSupplier nanoTimeSupplier) {
+        int boundedBatch = Math.max(1, batchSize);
+        if (nanoTimeSupplier != null && nanoTimeSupplier.getAsLong() >= deadlineNanos) {
+            return new ExpiredCleanupResult(0, true);
+        }
         Timestamp cutoff = Timestamp.from(clock.instant());
         List<ExpiredCandidate> candidates = jdbc.query("""
                 SELECT attachment_id, asset_id, note_id
@@ -227,12 +243,19 @@ public class TurnAttachmentStagingService {
                         rs.getObject("attachment_id", UUID.class),
                         rs.getLong("asset_id"),
                         rs.getLong("note_id")),
-                cutoff, CLEANUP_BATCH_SIZE);
+                cutoff, boundedBatch + 1);
         if (candidates.isEmpty()) {
-            return 0;
+            return new ExpiredCleanupResult(0, false);
         }
+        boolean hasMore = candidates.size() > boundedBatch;
+        List<ExpiredCandidate> slice = hasMore ? candidates.subList(0, boundedBatch) : candidates;
         int cleaned = 0;
-        for (ExpiredCandidate candidate : candidates) {
+        boolean deferred = hasMore;
+        for (ExpiredCandidate candidate : slice) {
+            if (nanoTimeSupplier != null && nanoTimeSupplier.getAsLong() >= deadlineNanos) {
+                deferred = true;
+                break;
+            }
             try {
                 if (cleanupOneExpiredCandidate(candidate, cutoff, outboxService)) {
                     cleaned++;
@@ -242,7 +265,7 @@ public class TurnAttachmentStagingService {
                         candidate.assetId(), e.getMessage());
             }
         }
-        return cleaned;
+        return new ExpiredCleanupResult(cleaned, deferred);
     }
 
     private boolean cleanupOneExpiredCandidate(

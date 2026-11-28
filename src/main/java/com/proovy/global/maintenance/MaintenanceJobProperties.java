@@ -17,11 +17,20 @@ public class MaintenanceJobProperties {
     /** 단일 유지보수 Job 실행의 전체 상한 시간 예산(ms). */
     private long totalTimeBudgetMs = 120_000L;
 
+    /** 스토리지 하위 정리(만료 PENDING·FAILED·staging·outbox) 배치당 최대 행 수. */
+    private int storageBatchSize = 100;
+
     /** 고아 GCS 대조 1회 실행당 최대 스캔 페이지 수. */
     private int reconcileMaxPages = 10;
 
-    /** 고아 GCS 대조 시간 예산(ms). */
+    /** 스토리지 정리 및 고아 GCS 대조 단계 전체 시간 예산(ms). */
     private long reconcileTimeBudgetMs = 30_000L;
+
+    /** OCR 타임아웃 배치당 최대 처리 건수. */
+    private int ocrBatchSize = 100;
+
+    /** OCR 타임아웃 스윕 시간 예산(ms). */
+    private long ocrTimeBudgetMs = 15_000L;
 
     /** 영속 비동기 PDF 썸네일 재개 1회 실행당 최대 처리 건수. */
     private int thumbnailMaxJobs = 20;
@@ -37,6 +46,21 @@ public class MaintenanceJobProperties {
 
     /** 일일 크레딧 잔여 만료 안전 스윕 시간 예산(ms). */
     private long dailyCreditSweepTimeBudgetMs = 15_000L;
+
+    /** V12 run_dispatch_reservations CLOSED 행 최소 보존 시간(시간). */
+    private long reservationClosedRetentionHours = 24L;
+
+    /** V12 run_dispatch_reservations COMMITTED(종결 run) 행 최소 보존 시간(시간). */
+    private long reservationCommittedRetentionHours = 24L;
+
+    /** V12 예약 메타데이터 정리 배치당 최대 삭제 행 수. */
+    private int reservationRetentionBatchSize = 200;
+
+    /** V12 예약 메타데이터 정리 1회 실행당 최대 배치 수. */
+    private int reservationRetentionMaxBatches = 10;
+
+    /** V12 예약 메타데이터 정리 시간 예산(ms). */
+    private long reservationRetentionTimeBudgetMs = 15_000L;
 
     /** ApplicationReadyEvent 시 Spring ApplicationContext를 자동 종료할지 여부. */
     private boolean autoCloseContext = true;

@@ -52,10 +52,22 @@ public interface AssetsService {
      */
     void markOcrFailed(Long assetId);
 
+    record BoundedMaintenanceResult(int processed, boolean deferred) {
+    }
+
     /**
      * 타임아웃된 OCR 처리 자산들을 실패로 변경
      */
     void markTimedOutOcrAsFailed();
+
+    /**
+     * 지정된 배치 크기와 절대 시간 예산 내에서 타임아웃된 OCR 처리 자산을 실패로 전이한다.
+     */
+    default BoundedMaintenanceResult markTimedOutOcrAsFailed(
+            int batchSize, long timeBudgetMs, java.util.function.LongSupplier nanoTimeSupplier) {
+        markTimedOutOcrAsFailed();
+        return new BoundedMaintenanceResult(0, false);
+    }
 
     /**
      * Asset 썸네일 정보 업데이트 (별도 트랜잭션)
@@ -73,4 +85,14 @@ public interface AssetsService {
      * 지정된 bounded 페이지/시간 예산 내에서 FAILED·만료 PENDING·staging·outbox·고아 GCS 대조를 수행한다.
      */
     void cleanupFailedUploadAssets(int reconcileMaxPages, long reconcileTimeBudgetMs);
+
+    /**
+     * 모든 하위 스토리지 정리 단계와 고아 GCS 대조를 단일 절대 시간 예산 및 배치 상한 내에서 실행한다.
+     */
+    default BoundedMaintenanceResult cleanupFailedUploadAssetsBounded(
+            int reconcileMaxPages, int batchSize, long stageTimeBudgetMs,
+            java.util.function.LongSupplier nanoTimeSupplier) {
+        cleanupFailedUploadAssets(reconcileMaxPages, stageTimeBudgetMs);
+        return new BoundedMaintenanceResult(0, false);
+    }
 }

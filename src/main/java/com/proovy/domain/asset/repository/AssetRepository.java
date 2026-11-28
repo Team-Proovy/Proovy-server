@@ -2,6 +2,7 @@ package com.proovy.domain.asset.repository;
 
 import com.proovy.domain.asset.entity.Asset;
 import com.proovy.domain.asset.entity.AssetStatus;
+import org.springframework.data.domain.Pageable;
 import org.springframework.data.jpa.repository.JpaRepository;
 import org.springframework.data.jpa.repository.Modifying;
 import org.springframework.data.jpa.repository.Query;
@@ -130,8 +131,20 @@ public interface AssetRepository extends JpaRepository<Asset, Long> {
            "AND a.uploadExpiresAt IS NOT NULL " +
            "AND a.uploadExpiresAt < :cutoff " +
            "AND ((a.pendingConfirmedObjectKey IS NULL AND a.promotionClaimedUntil IS NULL) " +
-           "     OR (a.promotionClaimedUntil IS NOT NULL AND a.promotionClaimedUntil < :now))")
+           "     OR (a.promotionClaimedUntil IS NOT NULL AND a.promotionClaimedUntil < :now)) " +
+           "ORDER BY a.id ASC")
     List<Asset> findExpiredPendingAssets(@Param("cutoff") LocalDateTime cutoff, @Param("now") LocalDateTime now);
+
+    @Query("SELECT a FROM Asset a " +
+           "WHERE a.status = com.proovy.domain.asset.entity.AssetStatus.PENDING " +
+           "AND a.uploadExpiresAt IS NOT NULL " +
+           "AND a.uploadExpiresAt < :cutoff " +
+           "AND ((a.pendingConfirmedObjectKey IS NULL AND a.promotionClaimedUntil IS NULL) " +
+           "     OR (a.promotionClaimedUntil IS NOT NULL AND a.promotionClaimedUntil < :now)) " +
+           "ORDER BY a.id ASC")
+    List<Asset> findExpiredPendingAssets(@Param("cutoff") LocalDateTime cutoff,
+                                         @Param("now") LocalDateTime now,
+                                         Pageable pageable);
 
     /**
      * 특정 사용자의 ACTIVE 상태 NOTE_ASSET 파일 크기 합계 조회 (TURN_ATTACHMENT 제외)
@@ -148,20 +161,29 @@ public interface AssetRepository extends JpaRepository<Asset, Long> {
      */
     List<Asset> findByOcrStatusAndUpdatedAtBefore(Asset.OcrStatus ocrStatus, LocalDateTime threshold);
 
+    List<Asset> findByOcrStatusAndUpdatedAtBeforeOrderByUpdatedAtAscIdAsc(
+            Asset.OcrStatus ocrStatus, LocalDateTime threshold, Pageable pageable);
+
     /**
      * 특정 상태의 자산 목록 조회 (FAILED 업로드 GCS 정리 재시도 등)
      */
     List<Asset> findByStatus(AssetStatus status);
+
+    List<Asset> findByStatusOrderByIdAsc(AssetStatus status, Pageable pageable);
 
     /**
      * 확정 승격 intent가 남아 있는 자산 목록 조회 (롤백/단절로 인한 고아 confirmed 객체 정리)
      */
     List<Asset> findByPendingConfirmedObjectKeyIsNotNull();
 
+    List<Asset> findByPendingConfirmedObjectKeyIsNotNullOrderByIdAsc(Pageable pageable);
+
     /**
      * staging 객체 정리가 아직 끝나지 않은 자산 목록 조회
      */
     List<Asset> findByStagingObjectKeyIsNotNull();
+
+    List<Asset> findByStagingObjectKeyIsNotNullOrderByIdAsc(Pageable pageable);
 
     /**
      * 특정 사용자의 모든 자산 삭제 (회원 탈퇴용)

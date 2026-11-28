@@ -58,6 +58,8 @@ public class AssetsServiceImpl implements AssetsService {
     private static final int PROMOTION_LATE_WRITE_GRACE_MINUTES = 10;
     private static final int PENDING_CONFIRM_GRACE_MINUTES = 15;
     private static final int OCR_TIMEOUT_MINUTES = 30; // OCR 처리 타임아웃
+    private static final int DEFAULT_MAINTENANCE_BATCH_SIZE = 100;
+    private static final long DEFAULT_OCR_TIMEOUT_BUDGET_MS = 15_000L;
     public static final long NOTE_STORAGE_LIMIT = 536_870_912L; // 512MB
 
     private record PromotionSafetyHandle(Long confirmedSafetyOutboxId, Long thumbSafetyOutboxId) {
@@ -630,25 +632,95 @@ public class AssetsServiceImpl implements AssetsService {
     }
 
     @Override
-    @Transactional
     public void markTimedOutOcrAsFailed() {
+        markTimedOutOcrAsFailed(DEFAULT_MAINTENANCE_BATCH_SIZE, DEFAULT_OCR_TIMEOUT_BUDGET_MS, System::nanoTime);
+    }
+
+    @Override
+    public BoundedMaintenanceResult markTimedOutOcrAsFailed(
+            int batchSize, long timeBudgetMs, java.util.function.LongSupplier nanoTimeSupplier) {
+        int boundedBatch = Math.max(1, batchSize);
+        long boundedBudgetMs = Math.max(1L, timeBudgetMs);
+        java.util.function.LongSupplier clock = nanoTimeSupplier != null ? nanoTimeSupplier : System::nanoTime;
+        long deadlineNanos = clock.getAsLong() + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(boundedBudgetMs);
         LocalDateTime timeoutThreshold = LocalDateTime.now().minusMinutes(OCR_TIMEOUT_MINUTES);
 
-        List<Asset> timedOutAssets = assetRepository.findByOcrStatusAndUpdatedAtBefore(
-                Asset.OcrStatus.processing,
-                timeoutThreshold
-        );
+        int totalProcessed = 0;
+        boolean deferred = false;
+        while (clock.getAsLong() < deadlineNanos) {
+            List<Asset> fetched = assetRepository.findByOcrStatusAndUpdatedAtBeforeOrderByUpdatedAtAscIdAsc(
+                    Asset.OcrStatus.processing,
+                    timeoutThreshold,
+                    org.springframework.data.domain.PageRequest.of(0, boundedBatch + 1));
+            if (fetched == null || fetched.isEmpty()) {
+                return new BoundedMaintenanceResult(totalProcessed, false);
+            }
+            boolean hasMoreBeyondBatch = fetched.size() > boundedBatch;
+            List<Asset> batch = hasMoreBeyondBatch ? fetched.subList(0, boundedBatch) : fetched;
+            log.info("[OCR] 타임아웃된 OCR 처리 자산 배치 발견 - batchSize: {}, hasMore: {}",
+                    batch.size(), hasMoreBeyondBatch);
 
-        if (!timedOutAssets.isEmpty()) {
-            log.info("[OCR] 타임아웃된 OCR 처리 자산 발견 - count: {}", timedOutAssets.size());
-
-            for (Asset asset : timedOutAssets) {
-                asset.failOcr();
-                assetRepository.save(asset);
-                log.warn("[OCR] OCR 타임아웃으로 failed 처리 - assetId: {}, updatedAt: {}",
-                        asset.getId(), asset.getUpdatedAt());
+            int batchUpdated = 0;
+            for (Asset asset : batch) {
+                long remainingNanos = deadlineNanos - clock.getAsLong();
+                if (remainingNanos <= 0L) {
+                    deferred = true;
+                    break;
+                }
+                Long assetId = asset.getId();
+                long remainingMs = Math.max(1L, java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(remainingNanos));
+                boolean failedNow = Boolean.TRUE.equals(executeRequiresNew(() -> {
+                    applyLocalStatementTimeouts(remainingMs);
+                    return assetRepository.findById(assetId)
+                            .filter(current -> current.getOcrStatus() == Asset.OcrStatus.processing
+                                    && current.getUpdatedAt() != null
+                                    && current.getUpdatedAt().isBefore(timeoutThreshold))
+                            .map(current -> {
+                                current.failOcr();
+                                assetRepository.saveAndFlush(current);
+                                log.warn("[OCR] OCR 타임아웃으로 failed 처리 - assetId: {}, updatedAt: {}",
+                                        current.getId(), current.getUpdatedAt());
+                                return true;
+                            })
+                            .orElse(false);
+                }));
+                if (failedNow) {
+                    batchUpdated++;
+                    totalProcessed++;
+                }
+            }
+            if (deferred) {
+                break;
+            }
+            if (clock.getAsLong() >= deadlineNanos) {
+                deferred = true;
+                break;
+            }
+            if (!hasMoreBeyondBatch) {
+                return new BoundedMaintenanceResult(totalProcessed, false);
+            }
+            if (batchUpdated == 0) {
+                deferred = true;
+                break;
             }
         }
+        if (clock.getAsLong() >= deadlineNanos) {
+            deferred = true;
+        }
+        return new BoundedMaintenanceResult(totalProcessed, deferred);
+    }
+
+    private void applyLocalStatementTimeouts(long remainingBudgetMs) {
+        if (entityManager == null) {
+            return;
+        }
+        long timeoutMs = Math.max(250L, Math.min(remainingBudgetMs, 30_000L));
+        entityManager.createNativeQuery("SELECT set_config('lock_timeout', :val, true)")
+                .setParameter("val", timeoutMs + "ms")
+                .getSingleResult();
+        entityManager.createNativeQuery("SELECT set_config('statement_timeout', :val, true)")
+                .setParameter("val", timeoutMs + "ms")
+                .getSingleResult();
     }
 
     @Override
@@ -877,39 +949,117 @@ public class AssetsServiceImpl implements AssetsService {
 
     @Override
     public void cleanupFailedUploadAssets() {
-        cleanupFailedUploadAssets(
+        cleanupFailedUploadAssetsBounded(
                 StorageCleanupOutboxService.RECONCILE_MAX_PAGES_PER_RUN,
-                StorageCleanupOutboxService.RECONCILE_TIME_BUDGET_MS);
+                DEFAULT_MAINTENANCE_BATCH_SIZE,
+                StorageCleanupOutboxService.RECONCILE_TIME_BUDGET_MS,
+                System::nanoTime);
     }
 
     @Override
     public void cleanupFailedUploadAssets(int reconcileMaxPages, long reconcileTimeBudgetMs) {
-        reconcilePendingPromotions();
-        reconcileExpiredPendingAssets();
-        reconcileFailedAssets();
-        reconcileActiveStagingCleanups();
+        cleanupFailedUploadAssetsBounded(
+                reconcileMaxPages,
+                DEFAULT_MAINTENANCE_BATCH_SIZE,
+                reconcileTimeBudgetMs,
+                System::nanoTime);
+    }
+
+    @Override
+    public BoundedMaintenanceResult cleanupFailedUploadAssetsBounded(
+            int reconcileMaxPages, int batchSize, long stageTimeBudgetMs,
+            java.util.function.LongSupplier nanoTimeSupplier) {
+        int boundedBatch = Math.max(1, batchSize);
+        long boundedBudgetMs = Math.max(1L, stageTimeBudgetMs);
+        java.util.function.LongSupplier clock = nanoTimeSupplier != null ? nanoTimeSupplier : System::nanoTime;
+        long deadlineNanos = clock.getAsLong() + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(boundedBudgetMs);
+
+        int totalProcessed = 0;
+        boolean deferred = false;
+
+        BoundedMaintenanceResult promoRes = reconcilePendingPromotions(boundedBatch, deadlineNanos, clock);
+        totalProcessed += promoRes.processed();
+        deferred |= promoRes.deferred();
+
+        BoundedMaintenanceResult pendingRes = reconcileExpiredPendingAssets(boundedBatch, deadlineNanos, clock);
+        totalProcessed += pendingRes.processed();
+        deferred |= pendingRes.deferred();
+
+        BoundedMaintenanceResult failedRes = reconcileFailedAssets(boundedBatch, deadlineNanos, clock);
+        totalProcessed += failedRes.processed();
+        deferred |= failedRes.deferred();
+
+        BoundedMaintenanceResult stagingRes = reconcileActiveStagingCleanups(boundedBatch, deadlineNanos, clock);
+        totalProcessed += stagingRes.processed();
+        deferred |= stagingRes.deferred();
+
         TurnAttachmentStagingService staging = applicationContext != null
                 ? applicationContext.getBeanProvider(TurnAttachmentStagingService.class).getIfAvailable()
                 : null;
         if (staging != null) {
-            staging.cleanupExpiredUnboundAttachments(storageCleanupOutboxService);
+            if (clock.getAsLong() < deadlineNanos) {
+                var turnRes = staging.cleanupExpiredUnboundAttachmentsBounded(
+                        storageCleanupOutboxService, boundedBatch, deadlineNanos, clock);
+                totalProcessed += turnRes.cleaned();
+                deferred |= turnRes.deferred();
+            } else {
+                deferred = true;
+            }
         }
-        storageCleanupOutboxService.processDueOutboxItems();
-        storageCleanupOutboxService.reconcileOrphanStorageObjects(reconcileMaxPages, reconcileTimeBudgetMs);
+
+        if (clock.getAsLong() < deadlineNanos) {
+            var outboxRes = storageCleanupOutboxService.processDueOutboxItemsBounded(
+                    boundedBatch, deadlineNanos, clock);
+            totalProcessed += outboxRes.processed();
+            deferred |= outboxRes.deferred();
+        } else {
+            deferred = true;
+        }
+
+        if (clock.getAsLong() < deadlineNanos) {
+            var reconcileRes = storageCleanupOutboxService.reconcileOrphanStorageObjectsUntil(
+                    reconcileMaxPages, deadlineNanos, clock);
+            totalProcessed += reconcileRes.orphansDeleted();
+            deferred |= reconcileRes.deferred();
+        } else {
+            deferred = true;
+        }
+
+        return new BoundedMaintenanceResult(totalProcessed, deferred);
     }
 
-    private void reconcileExpiredPendingAssets() {
+    private BoundedMaintenanceResult reconcileExpiredPendingAssets(
+            int batchSize, long deadlineNanos, java.util.function.LongSupplier clock) {
+        if (clock.getAsLong() >= deadlineNanos) {
+            return new BoundedMaintenanceResult(0, true);
+        }
         LocalDateTime now = LocalDateTime.now();
         LocalDateTime cutoff = now.minusMinutes(PENDING_CONFIRM_GRACE_MINUTES);
-        List<Asset> expired = assetRepository.findExpiredPendingAssets(cutoff, now);
+        List<Asset> fetched = assetRepository.findExpiredPendingAssets(
+                cutoff, now, org.springframework.data.domain.PageRequest.of(0, batchSize + 1));
+        if (fetched == null || fetched.isEmpty()) {
+            return new BoundedMaintenanceResult(0, false);
+        }
+        boolean hasMore = fetched.size() > batchSize;
+        List<Asset> expired = hasMore ? fetched.subList(0, batchSize) : fetched;
+        int processed = 0;
+        boolean deferred = hasMore;
         for (Asset candidate : expired) {
+            if (clock.getAsLong() >= deadlineNanos) {
+                deferred = true;
+                break;
+            }
             try {
-                executeRequiresNew(() -> expireSinglePendingAsset(candidate.getNoteId(), candidate.getId()));
+                if (Boolean.TRUE.equals(executeRequiresNew(
+                        () -> expireSinglePendingAsset(candidate.getNoteId(), candidate.getId())))) {
+                    processed++;
+                }
             } catch (Exception e) {
                 log.warn("[Asset] 만료 PENDING 예약 수거 실패 - assetId: {}, error: {}",
                         candidate.getId(), e.getMessage());
             }
         }
+        return new BoundedMaintenanceResult(processed, deferred);
     }
 
     private boolean expireSinglePendingAsset(Long noteId, Long assetId) {
@@ -931,16 +1081,34 @@ public class AssetsServiceImpl implements AssetsService {
                 .orElse(false);
     }
 
-    private void reconcilePendingPromotions() {
-        List<Asset> pendingPromotions = assetRepository.findByPendingConfirmedObjectKeyIsNotNull();
+    private BoundedMaintenanceResult reconcilePendingPromotions(
+            int batchSize, long deadlineNanos, java.util.function.LongSupplier clock) {
+        if (clock.getAsLong() >= deadlineNanos) {
+            return new BoundedMaintenanceResult(0, true);
+        }
+        List<Asset> fetched = assetRepository.findByPendingConfirmedObjectKeyIsNotNullOrderByIdAsc(
+                org.springframework.data.domain.PageRequest.of(0, batchSize + 1));
+        if (fetched == null || fetched.isEmpty()) {
+            return new BoundedMaintenanceResult(0, false);
+        }
+        boolean hasMore = fetched.size() > batchSize;
+        List<Asset> pendingPromotions = hasMore ? fetched.subList(0, batchSize) : fetched;
+        int processed = 0;
+        boolean deferred = hasMore;
         for (Asset asset : pendingPromotions) {
+            if (clock.getAsLong() >= deadlineNanos) {
+                deferred = true;
+                break;
+            }
             String pendingKey = asset.getPendingConfirmedObjectKey();
             if (pendingKey == null) {
                 continue;
             }
             if (asset.getStatus() == AssetStatus.ACTIVE && pendingKey.equals(asset.getObjectKey())) {
                 try {
-                    executeRequiresNew(() -> clearPendingConfirmedKey(asset.getId(), pendingKey));
+                    if (Boolean.TRUE.equals(executeRequiresNew(() -> clearPendingConfirmedKey(asset.getId(), pendingKey)))) {
+                        processed++;
+                    }
                 } catch (Exception e) {
                     log.warn("[Asset] 확정된 pending intent 해제 실패 - assetId: {}, error: {}",
                             asset.getId(), e.getMessage());
@@ -972,26 +1140,46 @@ public class AssetsServiceImpl implements AssetsService {
                 }
                 executeRequiresNew(() -> assetRepository.clearPendingPromotionIfTokenMatches(
                         asset.getId(), reconcileToken) > 0);
+                processed++;
             } catch (Exception e) {
                 log.warn("[Asset] 고아 confirmed 객체 정리 실패 - assetId: {}, key: {}, error: {}",
                         asset.getId(), pendingKey, e.getMessage());
             }
         }
+        return new BoundedMaintenanceResult(processed, deferred);
     }
 
-    private void reconcileFailedAssets() {
-        List<Asset> failedAssets = assetRepository.findByStatus(AssetStatus.FAILED);
+    private BoundedMaintenanceResult reconcileFailedAssets(
+            int batchSize, long deadlineNanos, java.util.function.LongSupplier clock) {
+        if (clock.getAsLong() >= deadlineNanos) {
+            return new BoundedMaintenanceResult(0, true);
+        }
+        List<Asset> fetched = assetRepository.findByStatusOrderByIdAsc(
+                AssetStatus.FAILED, org.springframework.data.domain.PageRequest.of(0, batchSize + 1));
+        if (fetched == null || fetched.isEmpty()) {
+            return new BoundedMaintenanceResult(0, false);
+        }
+        boolean hasMore = fetched.size() > batchSize;
+        List<Asset> failedAssets = hasMore ? fetched.subList(0, batchSize) : fetched;
+        int processed = 0;
+        boolean deferred = hasMore;
         for (Asset failed : failedAssets) {
+            if (clock.getAsLong() >= deadlineNanos) {
+                deferred = true;
+                break;
+            }
             String key = failed.getStagingObjectKey() != null ? failed.getStagingObjectKey() : failed.getObjectKey();
             Long generation = failed.getStagingGeneration();
             try {
                 if (generation != null) {
                     s3Service.deleteFile(key, generation);
                     executeRequiresNew(() -> clearStagingGeneration(failed.getId(), generation));
+                    processed++;
                 }
                 if (isUploadWriteWindowExpired(failed)) {
                     s3Service.deleteFile(key);
                     executeRequiresNew(() -> deleteFailedAssetById(failed.getId()));
+                    processed++;
                     log.info("[Asset] FAILED 업로드 GCS/DB 지연 정리 완료 - assetId: {}", failed.getId());
                 }
             } catch (Exception e) {
@@ -999,11 +1187,28 @@ public class AssetsServiceImpl implements AssetsService {
                         failed.getId(), e.getMessage());
             }
         }
+        return new BoundedMaintenanceResult(processed, deferred);
     }
 
-    private void reconcileActiveStagingCleanups() {
-        List<Asset> stagingAssets = assetRepository.findByStagingObjectKeyIsNotNull();
+    private BoundedMaintenanceResult reconcileActiveStagingCleanups(
+            int batchSize, long deadlineNanos, java.util.function.LongSupplier clock) {
+        if (clock.getAsLong() >= deadlineNanos) {
+            return new BoundedMaintenanceResult(0, true);
+        }
+        List<Asset> fetched = assetRepository.findByStagingObjectKeyIsNotNullOrderByIdAsc(
+                org.springframework.data.domain.PageRequest.of(0, batchSize + 1));
+        if (fetched == null || fetched.isEmpty()) {
+            return new BoundedMaintenanceResult(0, false);
+        }
+        boolean hasMore = fetched.size() > batchSize;
+        List<Asset> stagingAssets = hasMore ? fetched.subList(0, batchSize) : fetched;
+        int processed = 0;
+        boolean deferred = hasMore;
         for (Asset asset : stagingAssets) {
+            if (clock.getAsLong() >= deadlineNanos) {
+                deferred = true;
+                break;
+            }
             if (asset.getStatus() != AssetStatus.ACTIVE) {
                 continue;
             }
@@ -1016,10 +1221,12 @@ public class AssetsServiceImpl implements AssetsService {
                 if (generation != null) {
                     s3Service.deleteFile(key, generation);
                     executeRequiresNew(() -> clearStagingGeneration(asset.getId(), generation));
+                    processed++;
                 }
                 if (isUploadWriteWindowExpired(asset)) {
                     s3Service.deleteFile(key);
                     executeRequiresNew(() -> clearStagingTracking(asset.getId(), key));
+                    processed++;
                     log.info("[Asset] ACTIVE 만료 staging GCS 정리 완료 - assetId: {}", asset.getId());
                 }
             } catch (Exception e) {
@@ -1027,6 +1234,7 @@ public class AssetsServiceImpl implements AssetsService {
                         asset.getId(), e.getMessage());
             }
         }
+        return new BoundedMaintenanceResult(processed, deferred);
     }
 
     private static boolean isUploadWriteWindowExpired(Asset asset) {
