@@ -545,6 +545,102 @@ class RunCoordinatorPostgresTest {
         await(coordinator::isLeader);
     }
 
+    @Test
+    void stopDuringRealHikariConnectionWaitAbortsClaimWithZeroWritesAndBoundedPoolClose() throws Exception {
+        // 별도 1-커넥션 HikariDataSource를 포화시켜 실제 HikariPool.getConnection() 대기 중 stop() 경합을 강제한다.
+        // Spring 공용 coordinator가 PENDING run을 가로채지 않게 일시 중지 후 복원한다.
+        coordinator.stop();
+        com.zaxxer.hikari.HikariConfig cfg = new com.zaxxer.hikari.HikariConfig();
+        cfg.setJdbcUrl(db.jdbcUrl());
+        cfg.setUsername(PostgresTestDatabase.adminUser());
+        cfg.setPassword(PostgresTestDatabase.adminPassword());
+        cfg.setMaximumPoolSize(1);
+        cfg.setMinimumIdle(1);
+        // 의도적으로 shutdownTimeout(600ms)보다 훨씬 긴 5s connectionTimeout을 설정해 stop() 인터럽트 경로를 검증한다.
+        cfg.setConnectionTimeout(5_000);
+        cfg.setValidationTimeout(1_000);
+        cfg.addDataSourceProperty("connectTimeout", "2");
+        cfg.addDataSourceProperty("socketTimeout", "5");
+        cfg.addDataSourceProperty("cancelSignalTimeout", "1");
+
+        UUID runId = insertPendingRun(newUser(), Instant.now().plusSeconds(300));
+        com.zaxxer.hikari.HikariDataSource ds = new com.zaxxer.hikari.HikariDataSource(cfg);
+        ExecutorService pool = Executors.newSingleThreadExecutor();
+        Connection heldConnection = null;
+        try {
+            JdbcTemplate isolatedJdbc = new JdbcTemplate(ds);
+            TransactionTemplate isolatedTx = new TransactionTemplate(
+                    new org.springframework.jdbc.datasource.DataSourceTransactionManager(ds));
+            RunClaimStore isolatedClaims = new RunClaimStore(isolatedJdbc, isolatedTx);
+            RunCoordinatorProperties shortStopProps = new RunCoordinatorProperties(
+                    true, "t238-hikari-stop", 1,
+                    new RunCoordinatorProperties.BrainCapacity(1, 1),
+                    Duration.ofSeconds(10), Duration.ofSeconds(10), Duration.ofSeconds(30),
+                    Duration.ofSeconds(10), Duration.ZERO,
+                    new RunCoordinatorProperties.Redelivery(1, 1, Duration.ofMillis(100), Duration.ofMillis(500)),
+                    new RunCoordinatorProperties.Recovery(Duration.ofSeconds(10), 1, 1),
+                    Duration.ZERO, Duration.ofMillis(600));
+            RunCoordinatorMetrics isolatedMetrics = new RunCoordinatorMetrics(
+                    new io.micrometer.core.instrument.simple.SimpleMeterRegistry());
+            RunExecution.Dependencies deps = new RunExecution.Dependencies(
+                    null, null, null, isolatedClaims, null, null, shortStopProps, isolatedMetrics,
+                    "t238-hikari-stop", java.time.Clock.systemUTC());
+            RunCoordinator isolatedCoordinator = new RunCoordinator(
+                    shortStopProps, isolatedClaims, null, deps, isolatedMetrics, false);
+            isolatedCoordinator.start();
+
+            // 1) 유일한 Hikari 커넥션을 점유해 풀을 완전히 고갈시킨다.
+            heldConnection = ds.getConnection();
+            java.util.concurrent.atomic.AtomicReference<Thread> wakeThread = new java.util.concurrent.atomic.AtomicReference<>();
+            Future<RunCoordinator.WakeExecutionOutcome> wakeFuture = pool.submit(() -> {
+                wakeThread.set(Thread.currentThread());
+                return isolatedCoordinator.executeSynchronouslyForWake(runId);
+            });
+
+            // wake 스레드가 실제 HikariPool.getConnection() 대기에 진입할 때까지 대기
+            await(() -> {
+                Thread t = wakeThread.get();
+                return t != null && (t.getState() == Thread.State.TIMED_WAITING || t.getState() == Thread.State.WAITING);
+            });
+
+            // 2) 연결 획득 대기 중 stop() 호출: 5s connectionTimeout을 기다리지 않고 shutdownTimeout(600ms) 안에 끝나야 한다.
+            long stopStarted = System.nanoTime();
+            isolatedCoordinator.stop();
+            Duration stopElapsed = Duration.ofNanos(System.nanoTime() - stopStarted);
+            assertThat(stopElapsed).isLessThan(Duration.ofMillis(1_200));
+            assertThat(wakeFuture.get(3, java.util.concurrent.TimeUnit.SECONDS))
+                    .isEqualTo(RunCoordinator.WakeExecutionOutcome.NONTERMINAL_RETRY);
+            assertThat(isolatedCoordinator.slotsInUse()).isZero();
+
+            // 3) 커넥션을 반환한 뒤에도 늦은 RUNNING claim 쓰기가 커밋되지 않았음을 실제 DB에서 검증한다.
+            heldConnection.close();
+            heldConnection = null;
+            Map<String, Object> row = runRow(runId);
+            assertThat(row.get("status")).isEqualTo("PENDING");
+            assertThat(row.get("attempt")).isEqualTo(0);
+            assertThat(row.get("lease_owner")).isNull();
+
+            // 4) 실제 HikariDataSource.close()가 Cloud Run pool-close 예산(1.5s) 안에 완료된다.
+            long closeStarted = System.nanoTime();
+            ds.close();
+            assertThat(Duration.ofNanos(System.nanoTime() - closeStarted)).isLessThan(Duration.ofMillis(1_500));
+        } finally {
+            if (heldConnection != null) {
+                try {
+                    heldConnection.close();
+                } catch (Exception ignored) {
+                }
+            }
+            if (!ds.isClosed()) {
+                ds.close();
+            }
+            pool.shutdownNow();
+            terminals.failByServer(runId, 0, null, RunFailureCode.INTERNAL_ERROR, true);
+            coordinator.start();
+            await(coordinator::isLeader);
+        }
+    }
+
     // ------------------------------------------------------------------
     // helpers
     // ------------------------------------------------------------------

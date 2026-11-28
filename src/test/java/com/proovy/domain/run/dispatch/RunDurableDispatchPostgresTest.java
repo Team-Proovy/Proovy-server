@@ -912,6 +912,8 @@ class RunDurableDispatchPostgresTest {
                                     WHERE pid <> ?
                                       AND wait_event_type = 'Lock'
                                       AND ? = ANY(pg_blocking_pids(pid))
+                                      AND query ILIKE '%SELECT status FROM notes WHERE note_id%'
+                                      AND query ILIKE '%FOR NO KEY UPDATE%'
                                 )
                                 """, Boolean.class, bPid, bPid);
                         if (Boolean.TRUE.equals(blockedByExactPid)) {
@@ -1004,6 +1006,8 @@ class RunDurableDispatchPostgresTest {
                                             WHERE pid <> ?
                                               AND wait_event_type = 'Lock'
                                               AND ? = ANY(pg_blocking_pids(pid))
+                                              AND query ILIKE '%FROM ai_runs WHERE run_id%'
+                                              AND query ILIKE '%FOR UPDATE%'
                                         )
                                         """, Boolean.class, bPid, bPid);
                                 if (Boolean.TRUE.equals(blockedByExactPid)) {
@@ -1693,6 +1697,70 @@ class RunDurableDispatchPostgresTest {
         // releaseUncommitted 역시 55P03을 삼키고 호출자의 원래 도메인 예외를 보존한다
         coord.releaseUncommitted(new ReservationFence(UUID.randomUUID(), RunWakeOperation.ADMIT_RUN,
                 UUID.randomUUID(), 1));
+    }
+
+    @Test
+    @DisplayName("Slice C2 P1#1: claimById·takeOverById가 DB 잠금 대기 중 stop 신호를 받으면 늦은 RUNNING·takeover 쓰기를 커밋하지 않는다")
+    void claimAndTakeOverRollbackWhenStoppedAfterWaitingOnDbLock() throws Exception {
+        long user = newUser();
+        RunAdmission admitted = admit(user, UUID.randomUUID().toString());
+        UUID runId = admitted.runId();
+
+        CountDownLatch lockHeld = new CountDownLatch(1);
+        CountDownLatch releaseLock = new CountDownLatch(1);
+        java.util.concurrent.atomic.AtomicBoolean stopped = new java.util.concurrent.atomic.AtomicBoolean(false);
+        ExecutorService pool = Executors.newFixedThreadPool(2);
+        try {
+            // 1) 전역 claim advisory 잠금을 쥔 채로 claimById가 잠금 대기하도록 만든 뒤 stop 플래그를 켠다.
+            Future<?> holder = pool.submit(() -> tx.executeWithoutResult(status -> {
+                jdbc.query("SELECT pg_advisory_xact_lock(hashtextextended('proovy:run:global-claim-slot', 0))",
+                        rs -> null);
+                lockHeld.countDown();
+                try {
+                    releaseLock.await(5, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }));
+            assertThat(lockHeld.await(5, TimeUnit.SECONDS)).isTrue();
+
+            Future<RunClaimStore.ClaimByIdResult> claimFuture = pool.submit(() -> claimStore.claimById(
+                    runId, "w-stop-race", "fence-stop-" + UUID.randomUUID(),
+                    Duration.ofSeconds(30), Duration.ZERO, 4,
+                    stopped::get, Duration.ofMillis(1000)));
+            // claim 트랜잭션이 advisory lock 대기에 들어간 뒤 stop 신호를 켜고 잠금을 해제한다.
+            Thread.sleep(150);
+            stopped.set(true);
+            releaseLock.countDown();
+
+            RunClaimStore.ClaimByIdResult claimResult = claimFuture.get(5, TimeUnit.SECONDS);
+            holder.get(5, TimeUnit.SECONDS);
+            assertThat(claimResult.outcome()).isEqualTo(RunClaimStore.ClaimByIdOutcome.STOPPING);
+            // 늦은 RUNNING 커밋 0회: 행은 여전히 PENDING, attempt=0, lease_owner=NULL
+            Map<String, Object> afterClaim = runRow(runId);
+            assertThat(afterClaim.get("status")).isEqualTo("PENDING");
+            assertThat(afterClaim.get("attempt")).isEqualTo(0);
+            assertThat(afterClaim.get("lease_owner")).isNull();
+
+            // 2) 만료된 stale RUNNING에 대한 takeOverById도 stop 신호가 true면 인수 쓰기를 커밋하지 않는다.
+            String origFence = "fence-stale-" + UUID.randomUUID();
+            assertThat(claimStore.claimById(runId, "w-orig", origFence, Duration.ofSeconds(30), Duration.ZERO, 4)
+                    .outcome()).isEqualTo(RunClaimStore.ClaimByIdOutcome.CLAIMED);
+            jdbc.update("UPDATE ai_runs SET lease_expires_at = clock_timestamp() - interval '1 second' WHERE run_id = ?",
+                    runId);
+            assertThat(claimStore.takeOverById(runId, "w-stop-takeover", Duration.ofSeconds(30),
+                    () -> true, Duration.ofMillis(500))).isEmpty();
+            Map<String, Object> afterTakeOver = runRow(runId);
+            assertThat(afterTakeOver.get("lease_owner")).isEqualTo("w-orig");
+            assertThat(afterTakeOver.get("recovery_count")).isEqualTo(0);
+            // 다른 테스트에 활성 전역 슬롯을 남기지 않도록 정리한다.
+            jdbc.update("UPDATE ai_runs SET lease_expires_at = clock_timestamp() + interval '30 seconds' WHERE run_id = ?",
+                    runId);
+            terminalService.failByServer(runId, 1, origFence, "w-orig", RunFailureCode.INTERNAL_ERROR, true);
+        } finally {
+            releaseLock.countDown();
+            pool.shutdownNow();
+        }
     }
 
     // ------------------------------------------------------------------

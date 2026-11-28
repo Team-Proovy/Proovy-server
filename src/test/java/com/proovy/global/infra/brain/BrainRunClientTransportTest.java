@@ -187,12 +187,37 @@ class BrainRunClientTransportTest {
     }
 
     @Test
-    @DisplayName("stream: deadline은 지났지만 grace 안인 재전달은 보낸다(저장 terminal 회수)")
-    void withinGraceIsSentForTerminalRecovery() throws Exception {
+    @DisplayName("Slice C2 P1#2: 최초 stream 구독이 request_deadline_at 이후면 grace 안이라도 HTTP POST 0회로 DEADLINE_EXCEEDED")
+    void afterDeadlineEvenWithinGraceSendsZeroPosts() {
         brain.handle(exchange -> write(openSse(exchange), frame(storedTerminal("status-terminal"))));
-        Clock afterDeadline = Clock.fixed(Instant.parse("2026-10-02T09:31:00Z"), ZoneOffset.UTC);
-        List<SourceEvent> events = client(afterDeadline).stream(request).collectList().block(WAIT);
-        assertThat(events).extracting(SourceEvent::type).containsExactly(SourceEventType.RUN_COMPLETED);
+        for (Instant lateInstant : List.of(
+                Instant.parse("2026-10-02T09:30:00Z"),
+                Instant.parse("2026-10-02T09:31:00Z"))) {
+            Clock afterDeadline = Clock.fixed(lateInstant, ZoneOffset.UTC);
+            assertThatThrownBy(() -> client(afterDeadline).stream(request).blockLast(WAIT))
+                    .isInstanceOfSatisfying(BrainCallException.class,
+                            error -> assertThat(error.kind()).isEqualTo(BrainFailureKind.DEADLINE_EXCEEDED));
+        }
+        assertThat(brain.received()).isEmpty();
+    }
+
+    @Test
+    @DisplayName("Slice C2 P1#2: request_deadline_at 전에 이미 연 stream은 stream-deadline-grace 안에서 수신을 계속 완료한다")
+    void alreadyOpenedStreamContinuesReceivingIntoGraceWindow() throws Exception {
+        brain.handle(exchange -> {
+            OutputStream out = openSse(exchange);
+            write(out, frame(activity("activity.started", "r0:started")));
+            // request_deadline_at을 200ms 넘긴 시점(grace 600ms 안)에 terminal 전달
+            Thread.sleep(350);
+            write(out, frame(storedTerminal("status-terminal")));
+        });
+        Instant deadline = request.executionOptions().requestDeadlineAt().toInstant();
+        Clock beforeDeadline = Clock.offset(Clock.systemUTC(),
+                Duration.between(Instant.now(), deadline.minusMillis(150)));
+        List<SourceEvent> events = client(beforeDeadline, Duration.ofSeconds(2), Duration.ofMillis(700))
+                .stream(request).collectList().block(WAIT);
+        assertThat(events).extracting(SourceEvent::type)
+                .containsExactly(SourceEventType.ACTIVITY_STARTED, SourceEventType.RUN_COMPLETED);
         assertThat(brain.received()).hasSize(1);
     }
 

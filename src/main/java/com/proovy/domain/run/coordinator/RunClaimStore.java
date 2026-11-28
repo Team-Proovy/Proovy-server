@@ -6,6 +6,7 @@ import java.util.Collection;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.function.BooleanSupplier;
 import java.util.stream.Collectors;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.transaction.support.TransactionTemplate;
@@ -38,7 +39,8 @@ public class RunClaimStore {
         CLAIMED,
         SATURATED,
         NOT_CLAIMABLE,
-        LOCK_CONTENDED
+        LOCK_CONTENDED,
+        STOPPING
     }
 
     public record ClaimByIdResult(ClaimByIdOutcome outcome, ClaimedRun claim) {
@@ -117,11 +119,24 @@ public class RunClaimStore {
 
     /** 종료 예산 안에서 statement/lock timeout을 적용해 coordinator lease를 즉시 만료시킨다. */
     public void releaseCoordinatorLeaseBounded(String owner, Duration timeout) {
-        long ms = Math.max(50L, timeout == null ? 500L : timeout.toMillis());
+        releaseCoordinatorLeaseBounded(owner, timeout, () -> false);
+    }
+
+    /** 종료 예산과 중단 조건(연결 획득 후·커밋 직전 재검사)을 적용해 coordinator lease를 즉시 만료시킨다. */
+    public void releaseCoordinatorLeaseBounded(String owner, Duration timeout, BooleanSupplier shouldAbort) {
+        if (aborted(shouldAbort) || isExhausted(timeout)) {
+            return;
+        }
         tx.executeWithoutResult(status -> {
-            jdbc.execute("SET LOCAL lock_timeout = '" + ms + "ms'");
-            jdbc.execute("SET LOCAL statement_timeout = '" + ms + "ms'");
+            if (aborted(shouldAbort)) {
+                status.setRollbackOnly();
+                return;
+            }
+            applyBoundedTimeouts(timeout);
             releaseCoordinatorLease(owner);
+            if (aborted(shouldAbort)) {
+                status.setRollbackOnly();
+            }
         });
     }
 
@@ -154,22 +169,43 @@ public class RunClaimStore {
      */
     public Optional<ClaimedRun> claimNext(String owner, String fenceToken, Duration leaseTtl,
             Duration minRemaining, int maxConcurrentRuns) {
+        return claimNext(owner, fenceToken, leaseTtl, minRemaining, maxConcurrentRuns, () -> false, CLAIM_LOCK_TIMEOUT);
+    }
+
+    /** 종료 중단 조건(연결 획득 후·잠금 획득 후·커밋 직전 재검사 + rollback)과 DB timeout을 함께 적용하는 claimNext. */
+    public Optional<ClaimedRun> claimNext(String owner, String fenceToken, Duration leaseTtl,
+            Duration minRemaining, int maxConcurrentRuns, BooleanSupplier shouldAbort, Duration timeout) {
+        if (aborted(shouldAbort) || isExhausted(timeout)) {
+            return Optional.empty();
+        }
         try {
             return tx.execute(status -> {
-                applyClaimLockTimeout();
+                if (aborted(shouldAbort)) {
+                    status.setRollbackOnly();
+                    return Optional.<ClaimedRun>empty();
+                }
+                applyBoundedTimeouts(timeout);
                 if (jdbc.queryForList(HOLD_LEASE, Integer.class, COORDINATOR, owner).isEmpty()) {
                     return Optional.<ClaimedRun>empty();
                 }
                 lockGlobalClaimSlot();
+                if (aborted(shouldAbort)) {
+                    status.setRollbackOnly();
+                    return Optional.<ClaimedRun>empty();
+                }
                 if (countActiveExecutions() >= maxConcurrentRuns) {
                     return Optional.<ClaimedRun>empty();
                 }
                 List<UUID> claimed = jdbc.queryForList(CLAIM, UUID.class, seconds(minRemaining), fenceToken, owner,
                         seconds(leaseTtl));
+                if (aborted(shouldAbort)) {
+                    status.setRollbackOnly();
+                    return Optional.<ClaimedRun>empty();
+                }
                 return claimed.stream().findFirst().map(runId -> new ClaimedRun(runId, 1, fenceToken));
             });
         } catch (RuntimeException e) {
-            if (RunDispatchReservationStore.isLockTimeout(e)) {
+            if (aborted(shouldAbort) || RunDispatchReservationStore.isLockTimeout(e)) {
                 return Optional.empty();
             }
             throw e;
@@ -184,10 +220,28 @@ public class RunClaimStore {
      */
     public ClaimByIdResult claimById(UUID runId, String owner, String fenceToken, Duration leaseTtl,
             Duration minRemaining, int maxConcurrentRuns) {
+        return claimById(runId, owner, fenceToken, leaseTtl, minRemaining, maxConcurrentRuns,
+                () -> false, CLAIM_LOCK_TIMEOUT);
+    }
+
+    /** 종료 중단 조건(연결 획득 후·잠금 획득 후·커밋 직전 재검사 + rollback)과 DB timeout을 함께 적용하는 단건 claimById. */
+    public ClaimByIdResult claimById(UUID runId, String owner, String fenceToken, Duration leaseTtl,
+            Duration minRemaining, int maxConcurrentRuns, BooleanSupplier shouldAbort, Duration timeout) {
+        if (aborted(shouldAbort) || isExhausted(timeout)) {
+            return new ClaimByIdResult(ClaimByIdOutcome.STOPPING, null);
+        }
         try {
             return tx.execute(status -> {
-                applyClaimLockTimeout();
+                if (aborted(shouldAbort)) {
+                    status.setRollbackOnly();
+                    return new ClaimByIdResult(ClaimByIdOutcome.STOPPING, null);
+                }
+                applyBoundedTimeouts(timeout);
                 lockGlobalClaimSlot();
+                if (aborted(shouldAbort)) {
+                    status.setRollbackOnly();
+                    return new ClaimByIdResult(ClaimByIdOutcome.STOPPING, null);
+                }
                 if (countActiveExecutions() >= maxConcurrentRuns) {
                     return new ClaimByIdResult(ClaimByIdOutcome.SATURATED, null);
                 }
@@ -206,11 +260,18 @@ public class RunClaimStore {
                         WHERE r.run_id = picked.run_id AND r.status = 'PENDING' AND r.attempt = 0
                         RETURNING r.run_id
                         """, UUID.class, runId, seconds(minRemaining), fenceToken, owner, seconds(leaseTtl));
+                if (aborted(shouldAbort)) {
+                    status.setRollbackOnly();
+                    return new ClaimByIdResult(ClaimByIdOutcome.STOPPING, null);
+                }
                 return claimed.stream().findFirst()
                         .map(id -> new ClaimByIdResult(ClaimByIdOutcome.CLAIMED, new ClaimedRun(id, 1, fenceToken)))
                         .orElseGet(() -> new ClaimByIdResult(ClaimByIdOutcome.NOT_CLAIMABLE, null));
             });
         } catch (RuntimeException e) {
+            if (aborted(shouldAbort)) {
+                return new ClaimByIdResult(ClaimByIdOutcome.STOPPING, null);
+            }
             if (RunDispatchReservationStore.isLockTimeout(e)) {
                 return new ClaimByIdResult(ClaimByIdOutcome.LOCK_CONTENDED, null);
             }
@@ -228,8 +289,18 @@ public class RunClaimStore {
         jdbc.query(LOCK_GLOBAL_CLAIM_SLOT, rs -> null);
     }
 
-    private void applyClaimLockTimeout() {
-        jdbc.execute("SET LOCAL lock_timeout = '" + CLAIM_LOCK_TIMEOUT.toMillis() + "ms'");
+    private void applyBoundedTimeouts(Duration timeout) {
+        long ms = Math.max(50L, timeout == null ? CLAIM_LOCK_TIMEOUT.toMillis() : timeout.toMillis());
+        jdbc.execute("SET LOCAL lock_timeout = '" + ms + "ms'");
+        jdbc.execute("SET LOCAL statement_timeout = '" + ms + "ms'");
+    }
+
+    private static boolean aborted(BooleanSupplier shouldAbort) {
+        return Thread.currentThread().isInterrupted() || (shouldAbort != null && shouldAbort.getAsBoolean());
+    }
+
+    private static boolean isExhausted(Duration timeout) {
+        return timeout != null && (timeout.isZero() || timeout.isNegative());
     }
 
     /**
@@ -237,10 +308,37 @@ public class RunClaimStore {
      * 같은 attempt·fence로 인수하고 {@code recovery_count}를 1 올린다({@code SKIP LOCKED}로 연쇄 대기 차단).
      */
     public Optional<StaleRun> takeOverById(UUID runId, String owner, Duration leaseTtl) {
-        List<StaleRun> taken = jdbc.query(TAKE_OVER, (rs, i) -> new StaleRun(
-                new ClaimedRun(runId, rs.getInt("attempt"), rs.getString("fence_token")),
-                rs.getInt("recovery_count")), runId, owner, seconds(leaseTtl));
-        return taken.stream().findFirst();
+        return takeOverById(runId, owner, leaseTtl, () -> false, CLAIM_LOCK_TIMEOUT);
+    }
+
+    /** 종료 중단 조건(연결 획득 후·커밋 직전 재검사 + rollback)과 DB timeout을 적용하는 단건 stale 인수. */
+    public Optional<StaleRun> takeOverById(UUID runId, String owner, Duration leaseTtl,
+            BooleanSupplier shouldAbort, Duration timeout) {
+        if (aborted(shouldAbort) || isExhausted(timeout)) {
+            return Optional.empty();
+        }
+        try {
+            return tx.execute(status -> {
+                if (aborted(shouldAbort)) {
+                    status.setRollbackOnly();
+                    return Optional.<StaleRun>empty();
+                }
+                applyBoundedTimeouts(timeout);
+                List<StaleRun> taken = jdbc.query(TAKE_OVER, (rs, i) -> new StaleRun(
+                        new ClaimedRun(runId, rs.getInt("attempt"), rs.getString("fence_token")),
+                        rs.getInt("recovery_count")), runId, owner, seconds(leaseTtl));
+                if (aborted(shouldAbort)) {
+                    status.setRollbackOnly();
+                    return Optional.<StaleRun>empty();
+                }
+                return taken.stream().findFirst();
+            });
+        } catch (RuntimeException e) {
+            if (aborted(shouldAbort) || RunDispatchReservationStore.isLockTimeout(e)) {
+                return Optional.empty();
+            }
+            throw e;
+        }
     }
 
     /**
@@ -287,11 +385,26 @@ public class RunClaimStore {
 
     /** 종료 예산 안에서 statement/lock timeout을 적용해 run lease를 즉시 만료시킨다. */
     public boolean expireLeaseBounded(ClaimedRun run, String owner, Duration timeout) {
-        long ms = Math.max(50L, timeout == null ? 500L : timeout.toMillis());
+        return expireLeaseBounded(run, owner, timeout, () -> false);
+    }
+
+    /** 종료 예산과 중단 조건(연결 획득 후·커밋 직전 재검사 + rollback)을 적용해 run lease를 즉시 만료시킨다. */
+    public boolean expireLeaseBounded(ClaimedRun run, String owner, Duration timeout, BooleanSupplier shouldAbort) {
+        if (aborted(shouldAbort) || isExhausted(timeout)) {
+            return false;
+        }
         Boolean updated = tx.execute(status -> {
-            jdbc.execute("SET LOCAL lock_timeout = '" + ms + "ms'");
-            jdbc.execute("SET LOCAL statement_timeout = '" + ms + "ms'");
-            return expireLease(run, owner);
+            if (aborted(shouldAbort)) {
+                status.setRollbackOnly();
+                return false;
+            }
+            applyBoundedTimeouts(timeout);
+            boolean ok = expireLease(run, owner);
+            if (aborted(shouldAbort)) {
+                status.setRollbackOnly();
+                return false;
+            }
+            return ok;
         });
         return Boolean.TRUE.equals(updated);
     }
@@ -364,15 +477,40 @@ public class RunClaimStore {
      * 비어 있으면 인수하지 않았다(이미 다른 worker·경로가 맡음, lease 보유자 아님).
      */
     public Optional<StaleRun> takeOver(UUID runId, String owner, Duration leaseTtl) {
-        return tx.execute(status -> {
-            if (jdbc.queryForList(HOLD_LEASE, Integer.class, COORDINATOR, owner).isEmpty()) {
-                return Optional.<StaleRun>empty();
+        return takeOver(runId, owner, leaseTtl, () -> false, CLAIM_LOCK_TIMEOUT);
+    }
+
+    /** 종료 중단 조건(연결 획득 후·커밋 직전 재검사 + rollback)과 DB timeout을 적용하는 coordinator stale 인수. */
+    public Optional<StaleRun> takeOver(UUID runId, String owner, Duration leaseTtl,
+            BooleanSupplier shouldAbort, Duration timeout) {
+        if (aborted(shouldAbort) || isExhausted(timeout)) {
+            return Optional.empty();
+        }
+        try {
+            return tx.execute(status -> {
+                if (aborted(shouldAbort)) {
+                    status.setRollbackOnly();
+                    return Optional.<StaleRun>empty();
+                }
+                applyBoundedTimeouts(timeout);
+                if (jdbc.queryForList(HOLD_LEASE, Integer.class, COORDINATOR, owner).isEmpty()) {
+                    return Optional.<StaleRun>empty();
+                }
+                List<StaleRun> taken = jdbc.query(TAKE_OVER, (rs, i) -> new StaleRun(
+                        new ClaimedRun(runId, rs.getInt("attempt"), rs.getString("fence_token")),
+                        rs.getInt("recovery_count")), runId, owner, seconds(leaseTtl));
+                if (aborted(shouldAbort)) {
+                    status.setRollbackOnly();
+                    return Optional.<StaleRun>empty();
+                }
+                return taken.stream().findFirst();
+            });
+        } catch (RuntimeException e) {
+            if (aborted(shouldAbort) || RunDispatchReservationStore.isLockTimeout(e)) {
+                return Optional.empty();
             }
-            List<StaleRun> taken = jdbc.query(TAKE_OVER, (rs, i) -> new StaleRun(
-                    new ClaimedRun(runId, rs.getInt("attempt"), rs.getString("fence_token")),
-                    rs.getInt("recovery_count")), runId, owner, seconds(leaseTtl));
-            return taken.stream().findFirst();
-        });
+            throw e;
+        }
     }
 
     /**

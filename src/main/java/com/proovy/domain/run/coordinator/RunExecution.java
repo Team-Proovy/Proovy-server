@@ -27,6 +27,7 @@ import java.time.Instant;
 import java.util.Iterator;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.stream.Stream;
 import lombok.extern.slf4j.Slf4j;
@@ -121,6 +122,7 @@ final class RunExecution implements Runnable {
     private final CountDownLatch stopLatch = new CountDownLatch(1);
     private final Sinks.Empty<Void> stopSink = Sinks.empty();
     private volatile StopReason stopReason;
+    private volatile long shutdownDeadlineNanos;
     private volatile Result result;
     private int resends;
     private AiRun run;
@@ -149,6 +151,14 @@ final class RunExecution implements Runnable {
 
     /** 멈춤 신호: 열린 stream 구독을 끊고(Brain 실행은 계속된다) backoff 대기를 깨운다. */
     void stop(StopReason reason) {
+        stop(reason, 0L);
+    }
+
+    /** 종료 예산을 함께 전달하는 멈춤 신호: SHUTDOWN 정리(lease 만료)가 단일 종료 deadline을 넘지 않게 한다. */
+    void stop(StopReason reason, long shutdownDeadlineNanos) {
+        if (shutdownDeadlineNanos > 0L && this.shutdownDeadlineNanos == 0L) {
+            this.shutdownDeadlineNanos = shutdownDeadlineNanos;
+        }
         if (stopReason == null) {
             stopReason = reason;
         }
@@ -536,8 +546,21 @@ final class RunExecution implements Runnable {
     }
 
     private void expireLease() {
+        Duration budget = Duration.ofMillis(500);
+        BooleanSupplier shouldAbort = () -> false;
+        if (stopReason == StopReason.SHUTDOWN && shutdownDeadlineNanos > 0L) {
+            long remNs = shutdownDeadlineNanos - System.nanoTime();
+            if (remNs <= 0L) {
+                log.warn("skipping lease expiry: shutdown budget exhausted, runId={}", claim.runId());
+                return;
+            }
+            Duration remaining = Duration.ofNanos(remNs);
+            budget = remaining.compareTo(budget) < 0 ? remaining : budget;
+            long deadline = shutdownDeadlineNanos;
+            shouldAbort = () -> System.nanoTime() >= deadline;
+        }
         try {
-            deps.claims().expireLeaseBounded(claim, deps.owner(), Duration.ofMillis(500));
+            deps.claims().expireLeaseBounded(claim, deps.owner(), budget, shouldAbort);
         } catch (RuntimeException e) {
             log.warn("lease expiry failed: runId={}, cause={}", claim.runId(), e.getClass().getSimpleName());
         }

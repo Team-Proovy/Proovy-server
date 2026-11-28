@@ -86,12 +86,14 @@ public class RunCancelFinalizer implements SmartLifecycle {
     private enum Confirmation {
         CONFIRMED,
         ALREADY_DONE,
-        LEASE_LIVE
+        LEASE_LIVE,
+        ABORTED_STOPPING
     }
 
     private final RunCancelStore store;
     private final RunCancelProperties properties;
     private final JdbcTemplate jdbc;
+    private final TransactionTemplate tx;
     private final ObjectProvider<BrainRunClient> brain;
     private final ObjectProvider<RunCoordinator> coordinator;
     private final ObjectProvider<RunCoordinatorProperties> coordinatorProperties;
@@ -102,12 +104,15 @@ public class RunCancelFinalizer implements SmartLifecycle {
     /** 확인이 실패한 run → 주기 확인에 다시 넣을 시각(System.nanoTime). */
     private final Map<UUID, Long> backoff = new ConcurrentHashMap<>();
     private final AtomicBoolean sweepFailing = new AtomicBoolean();
+    private final AtomicBoolean stopping = new AtomicBoolean();
+    private final Set<Thread> activeSyncCheckThreads = ConcurrentHashMap.newKeySet();
     private final Object lifecycleLock = new Object();
     private final Object syncFinishMonitor = new Object();
     private int activeSyncChecks;
 
     private volatile ScheduledThreadPoolExecutor executor;
     private volatile Sinks.Empty<Void> stopSink = Sinks.empty();
+    private volatile long stopDeadlineNanos;
 
     public RunCancelFinalizer(RunCancelStore store, RunCancelProperties properties, JdbcTemplate jdbc,
                               TransactionTemplate tx, ObjectProvider<BrainRunClient> brain,
@@ -118,6 +123,7 @@ public class RunCancelFinalizer implements SmartLifecycle {
         this.store = store;
         this.properties = properties;
         this.jdbc = jdbc;
+        this.tx = tx;
         this.brain = brain;
         this.coordinator = coordinator;
         this.coordinatorProperties = coordinatorProperties;
@@ -144,6 +150,8 @@ public class RunCancelFinalizer implements SmartLifecycle {
                 return thread;
             });
             pool.setRemoveOnCancelPolicy(true);
+            stopping.set(false);
+            stopDeadlineNanos = 0L;
             stopSink = Sinks.empty();
             RunDispatchProperties dispatch = dispatchProperties == null ? null : dispatchProperties.getIfAvailable();
             boolean periodicSweep = properties.enabled() && (dispatch == null || !dispatch.isCloudTasks());
@@ -161,16 +169,23 @@ public class RunCancelFinalizer implements SmartLifecycle {
     @Override
     public void stop() {
         ScheduledThreadPoolExecutor pool;
+        List<Thread> syncThreads;
+        long deadline;
         synchronized (lifecycleLock) {
             pool = executor;
             if (pool == null) {
                 return;
             }
+            deadline = System.nanoTime() + properties.shutdownTimeout().toNanos();
+            stopDeadlineNanos = deadline;
+            stopping.set(true);
             executor = null;
             stopSink.tryEmitEmpty();
+            syncThreads = List.copyOf(activeSyncCheckThreads);
         }
-        long deadline = System.nanoTime() + properties.shutdownTimeout().toNanos();
         pool.shutdownNow();
+        // 동기 checkRun 스레드도 stopSink 취소 외에 DB 연결/쿼리 대기 중이면 즉시 인터럽트해 종료 예산을 넘지 않게 한다.
+        syncThreads.forEach(Thread::interrupt);
         backoff.clear();
         try {
             long remPool = Math.max(0L, deadline - System.nanoTime());
@@ -184,6 +199,7 @@ public class RunCancelFinalizer implements SmartLifecycle {
                     if (remMs <= 0) {
                         log.warn("run cancel finalizer sync checks did not stop in time: activeSyncChecks={}",
                                 activeSyncChecks);
+                        List.copyOf(activeSyncCheckThreads).forEach(Thread::interrupt);
                         break;
                     }
                     syncFinishMonitor.wait(Math.min(remMs, 50L));
@@ -191,6 +207,7 @@ public class RunCancelFinalizer implements SmartLifecycle {
             }
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
+            List.copyOf(activeSyncCheckThreads).forEach(Thread::interrupt);
         } finally {
             // shutdownNow가 버린 queue 작업은 finally를 돌지 않는다 — 다시 start하면 그 run이 영구히 거부되지 않게 비운다
             inFlight.clear();
@@ -229,10 +246,12 @@ public class RunCancelFinalizer implements SmartLifecycle {
             }
             backoff.remove(runId, until);
         }
+        Thread current = Thread.currentThread();
         synchronized (lifecycleLock) {
-            if (executor == null || !inFlight.add(runId)) {
+            if (executor == null || stopping.get() || !inFlight.add(runId)) {
                 return false;
             }
+            activeSyncCheckThreads.add(current);
             synchronized (syncFinishMonitor) {
                 activeSyncChecks++;
             }
@@ -240,9 +259,14 @@ public class RunCancelFinalizer implements SmartLifecycle {
         try {
             return check(runId);
         } catch (RuntimeException e) {
+            if (stopping.get()) {
+                Thread.interrupted();
+                return false;
+            }
             failed(runId, e);
             return false;
         } finally {
+            activeSyncCheckThreads.remove(current);
             inFlight.remove(runId);
             synchronized (syncFinishMonitor) {
                 activeSyncChecks = Math.max(0, activeSyncChecks - 1);
@@ -318,16 +342,35 @@ public class RunCancelFinalizer implements SmartLifecycle {
 
     /** 한 번 확인하고, 확정 조건이면 CANCELED로 바꾼다. 확정했으면 true. */
     boolean check(UUID runId) {
-        Optional<CancelingRun> found = jdbc.query("""
-                SELECT attempt, fence_token, cancel_cause,
-                       GREATEST(0, CEIL(EXTRACT(EPOCH FROM
-                           (cancel_requested_at + make_interval(secs => ?) - now())) * 1000))::bigint,
-                       lease_expires_at IS NULL OR lease_expires_at <= now()
-                FROM ai_runs WHERE run_id = ? AND status = 'CANCELING'
-                """, (rs, row) -> new CancelingRun(runId, rs.getInt(1), rs.getString(2), RunCancelStore.cause(rs.getString(3)),
-                Duration.ofMillis(rs.getLong(4)), rs.getBoolean(5)),
-                properties.cleanupTimeout().toMillis() / 1000.0, runId).stream().findFirst();
-        if (found.isEmpty()) {
+        if (isShutdownAbort()) {
+            return false;
+        }
+        Optional<CancelingRun> found = tx.execute(status -> {
+            if (isShutdownAbort()) {
+                status.setRollbackOnly();
+                return Optional.<CancelingRun>empty();
+            }
+            long timeoutMs = boundedDbTimeoutMs(500L);
+            if (timeoutMs <= 0L) {
+                status.setRollbackOnly();
+                return Optional.<CancelingRun>empty();
+            }
+            jdbc.execute("SET LOCAL lock_timeout = '" + timeoutMs + "ms'");
+            jdbc.execute("SET LOCAL statement_timeout = '" + timeoutMs + "ms'");
+            return jdbc.query("""
+                    SELECT attempt, fence_token, cancel_cause,
+                           GREATEST(0, CEIL(EXTRACT(EPOCH FROM
+                               (cancel_requested_at + make_interval(secs => ?) - clock_timestamp())) * 1000))::bigint,
+                           lease_expires_at IS NULL OR lease_expires_at <= clock_timestamp()
+                    FROM ai_runs WHERE run_id = ? AND status = 'CANCELING'
+                    """, (rs, row) -> new CancelingRun(runId, rs.getInt(1), rs.getString(2),
+                            RunCancelStore.cause(rs.getString(3)), Duration.ofMillis(rs.getLong(4)), rs.getBoolean(5)),
+                    properties.cleanupTimeout().toMillis() / 1000.0, runId).stream().findFirst();
+        });
+        if (isShutdownAbort()) {
+            return false;
+        }
+        if (found == null || found.isEmpty()) {
             backoff.remove(runId);
             return false;
         }
@@ -335,6 +378,9 @@ public class RunCancelFinalizer implements SmartLifecycle {
         long timeoutAt = System.nanoTime() + run.untilTimeout().toNanos();
         // timeout이 이미 지났으면 Brain 응답을 기다리지 않는다(hang인 Brain이 확정·다른 확인을 늦추지 않게)
         BrainView view = run.untilTimeout().isZero() ? BrainView.UNKNOWN : askBrain(run, run.untilTimeout());
+        if (isShutdownAbort()) {
+            return false;
+        }
         String reason = switch (view) {
             case TERMINAL -> "brain_terminal";
             case ABSENT -> run.leaseExpired() && !executingLocally(runId) ? "brain_absent" : null;
@@ -345,7 +391,7 @@ public class RunCancelFinalizer implements SmartLifecycle {
                     view);
             reason = "cleanup_timeout";
         }
-        return reason != null && confirm(runId, reason);
+        return reason != null && !isShutdownAbort() && confirm(runId, reason);
     }
 
     private BrainView askBrain(CancelingRun run, Duration wait) {
@@ -387,12 +433,26 @@ public class RunCancelFinalizer implements SmartLifecycle {
      * 이미 CANCELED를 보더라도 worker 정지는 한다.
      */
     private boolean confirm(UUID runId, String reason) {
+        if (isShutdownAbort()) {
+            return false;
+        }
         boolean requireExpiredLease = "brain_absent".equals(reason);
         Duration cleanupDelay = cleanupDelay();
         Confirmation result = store.inTransactions(() -> {
-            jdbc.execute("SET LOCAL lock_timeout = '500ms'");
-            jdbc.execute("SET LOCAL statement_timeout = '1000ms'");
+            if (isShutdownAbort()) {
+                return Confirmation.ABORTED_STOPPING;
+            }
+            long lockMs = boundedDbTimeoutMs(500L);
+            long stmtMs = boundedDbTimeoutMs(1000L);
+            if (lockMs <= 0L || stmtMs <= 0L) {
+                return Confirmation.ABORTED_STOPPING;
+            }
+            jdbc.execute("SET LOCAL lock_timeout = '" + lockMs + "ms'");
+            jdbc.execute("SET LOCAL statement_timeout = '" + stmtMs + "ms'");
             Optional<RunCancelStore.LockedRun> locked = store.lock(runId);
+            if (isShutdownAbort()) {
+                return Confirmation.ABORTED_STOPPING;
+            }
             if (locked.isEmpty() || locked.get().status() != AiRunStatus.CANCELING) {
                 return Confirmation.ALREADY_DONE;
             }
@@ -404,6 +464,9 @@ public class RunCancelFinalizer implements SmartLifecycle {
             log.info("cancellation confirmed: runId={}, reason={}, lastSeq={}", runId, reason, canceled.lastSeq());
             return Confirmation.CONFIRMED;
         });
+        if (result == Confirmation.ABORTED_STOPPING) {
+            return false;
+        }
         if (result == Confirmation.LEASE_LIVE) {
             log.info("brain record absent but the run lease was renewed, waiting: runId={}", runId);
             return false;
@@ -420,10 +483,25 @@ public class RunCancelFinalizer implements SmartLifecycle {
         return false;
     }
 
-    /** 잠근 run 행의 lease가 끝났는지(DB 시각). */
+    private boolean isShutdownAbort() {
+        return stopping.get() || Thread.currentThread().isInterrupted();
+    }
+
+    private long boundedDbTimeoutMs(long capMs) {
+        if (!stopping.get()) {
+            return capMs;
+        }
+        long remNs = stopDeadlineNanos - System.nanoTime();
+        if (remNs <= 0L) {
+            return 0L;
+        }
+        return Math.min(capMs, Math.max(1L, TimeUnit.NANOSECONDS.toMillis(remNs)));
+    }
+
+    /** 잠근 run 행의 lease가 끝났는지(DB 실제 시각). */
     private boolean leaseExpired(UUID runId) {
         return Boolean.TRUE.equals(jdbc.queryForObject(
-                "SELECT lease_expires_at IS NULL OR lease_expires_at <= now() FROM ai_runs WHERE run_id = ?",
+                "SELECT lease_expires_at IS NULL OR lease_expires_at <= clock_timestamp() FROM ai_runs WHERE run_id = ?",
                 Boolean.class, runId));
     }
 

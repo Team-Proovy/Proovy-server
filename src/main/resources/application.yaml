@@ -13,6 +13,12 @@ spring:
     hikari:
       minimum-idle: ${DB_HIKARI_MINIMUM_IDLE:1}
       maximum-pool-size: ${DB_HIKARI_MAXIMUM_POOL_SIZE:5}
+      connection-timeout: ${DB_HIKARI_CONNECTION_TIMEOUT:1500}
+      validation-timeout: ${DB_HIKARI_VALIDATION_TIMEOUT:1000}
+      data-source-properties:
+        connectTimeout: ${DB_PG_CONNECT_TIMEOUT_SECONDS:2}
+        socketTimeout: ${DB_PG_SOCKET_TIMEOUT_SECONDS:5}
+        cancelSignalTimeout: ${DB_PG_CANCEL_SIGNAL_TIMEOUT_SECONDS:1}
 
   jpa:
     open-in-view: false
@@ -34,12 +40,14 @@ spring:
       password: ${REDIS_PASSWORD:}
       ssl:
         enabled: ${REDIS_SSL_ENABLED:false}
-      timeout: 5000ms
+      timeout: ${REDIS_TIMEOUT:1500ms}
       lettuce:
+        shutdown-timeout: ${REDIS_LETTUCE_SHUTDOWN_TIMEOUT:500ms}
         pool:
           max-active: 8
           max-idle: 8
           min-idle: ${REDIS_POOL_MIN_IDLE:0}
+          max-wait: ${REDIS_POOL_MAX_WAIT:1000ms}
 
   # Cloud Run 10초 SIGTERM 유예 안에 단계별 합계가 8.5s 이하로 끝나도록 정렬한다(S13/Rev 2):
   # Tomcat graceful(2.5s) + RunCoordinator(3.0s) + RunCancelFinalizer(1.5s) + @Async(1.5s) = 8.5s (+ pool close 1.5s)

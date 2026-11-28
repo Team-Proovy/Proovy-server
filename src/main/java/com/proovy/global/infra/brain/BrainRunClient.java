@@ -58,10 +58,11 @@ import reactor.netty.http.client.PrematureCloseException;
  * <ul>
  *   <li>서비스 인증 header 하나만 보낸다. 사용자 JWT·쿠키·브라우저 header를 전달할 경로가 없다.</li>
  *   <li>재시도·redirect 추적·새 run 생성을 하지 않는다. 실패는 {@link BrainCallException#kind()}로 구별해 넘긴다.</li>
- *   <li>stream은 frame idle 상한과 요청의 고정 {@code request_deadline_at} + grace 상한을 지킨다. client가
- *       deadline을 늘리지 않으며, deadline + grace가 지난 요청은 보내지 않는다. grace는 stream 정리·status 확인
- *       용도다: grace 안에서 회수한 terminal(RETURN_TERMINAL·status)도 deadline 이후면 terminal 확정(1.82)이
- *       {@code DEADLINE_PASSED}로 버리고 run은 timeout 실패로 끝난다(deadline은 도착 시각 기준 절대값, 사용자 결정).</li>
+ *   <li>stream 구독 진입·credential 발급·HTTP POST 시작은 요청의 고정 {@code request_deadline_at}을 엄격히 지킨다
+ *       (deadline 이후에는 새 POST를 보내지 않는다). {@code stream-deadline-grace}는 이미 연 스트림의 frame 수신·정리
+ *       한도에만 적용한다. deadline 이후 저장 terminal 회수는 실행 시작이 불가능한 관찰 전용 {@link #status}로 수행한다.
+ *       (grace 안에서 회수한 terminal도 deadline 이후면 terminal 확정(1.82)이 {@code DEADLINE_PASSED}로 버리고 run은
+ *       timeout 실패로 끝난다 — deadline은 도착 시각 기준 절대값, 사용자 결정).</li>
  *   <li>오류에는 본문·token·grant·URL을 담지 않는다.</li>
  * </ul>
  */
@@ -97,8 +98,9 @@ public class BrainRunClient {
     /**
      * 실행을 등록(또는 같은 fingerprint면 기존 실행에 합류·저장 terminal 재전달)하고 source event를 받는다.
      * 같은 run의 재전달은 {@link InternalRunRequest#forRetry}로 만든 요청으로만 한다.
-     * 첫 응답/frame 대기는 {@code stream-first-frame-timeout}, 첫 frame 이후 공백은 {@code stream-idle-timeout}을 적용하며
-     * 둘 다 요청의 고정 {@code request_deadline_at + stream-deadline-grace}를 넘지 않는다.
+     * 구독 진입·credential 발급·HTTP POST 시작은 모두 요청의 고정 {@code request_deadline_at} 이전으로 제한하며,
+     * deadline 이후에는 새 POST를 시작하지 않는다. 이미 연 스트림의 첫 응답/frame 대기({@code stream-first-frame-timeout})와
+     * 후속 공백({@code stream-idle-timeout})은 {@code request_deadline_at + stream-deadline-grace}를 넘지 않는다.
      */
     public Flux<SourceEvent> stream(InternalRunRequest request) {
         RunOperation operation = RunOperation.STREAM;
@@ -106,19 +108,16 @@ public class BrainRunClient {
         Instant streamBound = requestDeadline.plus(properties.streamDeadlineGrace());
         byte[] body = InternalRunWire.write(request);
         return Flux.defer(() -> {
-            Instant enteredAt = clock.instant();
-            if (!enteredAt.isBefore(streamBound)) {
+            // 신규 구독 진입·credential 발급·HTTP POST 시작은 고정 request_deadline_at을 무조건 준수한다.
+            // streamDeadlineGrace는 이미 연 스트림의 frame 수신 한도에만 적용한다(deadline 이후 회수는 status() 전용).
+            if (!clock.instant().isBefore(requestDeadline)) {
                 return Flux.error(BrainCallException.of(operation, BrainFailureKind.DEADLINE_EXCEEDED));
             }
-            // deadline 전 진입한 신규 stream 요청은 credential 지연으로 고정 request_deadline_at을 넘겨
-            // 새 POST를 시작할 수 없다(열린 스트림의 수신 한도에만 streamDeadlineGrace 적용).
-            // 이미 grace 안에서 명시 호출된 저장 terminal 회수 경로는 streamBound를 유지한다.
-            Instant startBound = enteredAt.isBefore(requestDeadline) ? requestDeadline : streamBound;
             AtomicBoolean terminal = new AtomicBoolean();
             AtomicBoolean boundCapped = new AtomicBoolean();
-            return bearer(operation, startBound, boundCapped)
+            return bearer(operation, requestDeadline, boundCapped)
                     .flatMapMany(token -> {
-                        if (!clock.instant().isBefore(startBound)) {
+                        if (!clock.instant().isBefore(requestDeadline)) {
                             return Flux.error(BrainCallException.of(operation, BrainFailureKind.DEADLINE_EXCEEDED));
                         }
                         return webClient.post()
