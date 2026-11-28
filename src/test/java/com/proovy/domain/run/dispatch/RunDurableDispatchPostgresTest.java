@@ -171,8 +171,10 @@ class RunDurableDispatchPostgresTest {
         private final ExecutorService pool = Executors.newCachedThreadPool();
         private final Map<String, CountDownLatch> holds = new ConcurrentHashMap<>();
         private final Map<String, String> cancelStates = new ConcurrentHashMap<>();
+        private final Map<String, String> cleanupOutcomes = new ConcurrentHashMap<>();
         private final Map<String, JsonNode> lastByRun = new ConcurrentHashMap<>();
         private final Map<String, String> lastFingerprint = new ConcurrentHashMap<>();
+        private final List<String> cleanupCalls = new CopyOnWriteArrayList<>();
 
         DispatchFakeBrain() {
             try {
@@ -202,6 +204,14 @@ class RunDurableDispatchPostgresTest {
 
         void cancelAckState(String runId, String state) {
             cancelStates.put(runId, state);
+        }
+
+        void cleanupOutcome(String runId, String outcome) {
+            cleanupOutcomes.put(runId, outcome);
+        }
+
+        List<String> cleanupCalls() {
+            return List.copyOf(cleanupCalls);
         }
 
         private void handle(HttpExchange exchange) throws IOException {
@@ -236,6 +246,18 @@ class RunDurableDispatchPostgresTest {
                             .put("outcome", outcome)
                             .put("state", state);
                     json(exchange, 200, ack);
+                    return;
+                }
+                if (parts.length == 6 && "cleanup".equals(parts[5])) {
+                    cleanupCalls.add(runId);
+                    String outcome = cleanupOutcomes.getOrDefault(runId, "cleaned");
+                    String state = "protected".equals(outcome) ? "executing" : "absent";
+                    ObjectNode resp = JSON.createObjectNode()
+                            .put("contract_version", "internal-run-v1")
+                            .put("run_id", runId)
+                            .put("outcome", outcome)
+                            .put("state", state);
+                    json(exchange, 200, resp);
                     return;
                 }
                 if (parts.length == 6 && "stream".equals(parts[5])) {
@@ -406,6 +428,7 @@ class RunDurableDispatchPostgresTest {
     @Autowired RunCoordinator coordinator;
     @Autowired RunClaimStore claimStore;
     @Autowired RunTerminalService terminalService;
+    @Autowired RunRuntimeCleanupService runtimeCleanupService;
     @Autowired ObjectProvider<RunCoordinator> coordinatorProvider;
     @Autowired ObjectProvider<RunCoordinatorProperties> coordinatorPropertiesProvider;
     @Autowired RunDispatchReservationStore reservationStore;
@@ -1232,7 +1255,7 @@ class RunDurableDispatchPostgresTest {
         };
         InternalRunWorkerService faultedWorker = new InternalRunWorkerService(
                 reservationStore, jdbc, coordinatorProvider, coordinatorPropertiesProvider,
-                failingProvider, terminalService, cancelFinalizer);
+                failingProvider, terminalService, cancelFinalizer, runtimeCleanupService);
 
         InternalRunWorkerService.WakeHttpResult failedAck = faultedWorker.handleWake(wake);
         assertThat(failedAck.status()).isEqualTo(HttpStatus.SERVICE_UNAVAILABLE);
@@ -1370,6 +1393,177 @@ class RunDurableDispatchPostgresTest {
         // 재기동 후 재전달 wake로 정상 완료
         assertThat(postWake("/internal/v1/worker/runs/execute", wake, WORKER_TOKEN).statusCode()).isEqualTo(200);
         assertThat(runRow(admitted.runId()).get("status")).isEqualTo("COMPLETED");
+    }
+
+    @Test
+    @DisplayName("Slice B P1-a: lease 만료 후 아직 새 소유자 인수 전이라도 만료된 구 소유자는 Server 실패를 확정할 수 없다")
+    void expiredLeaseOwnerBeforeTakeoverCannotWriteServerFailure() throws Exception {
+        long user = newUser();
+        String reqId = UUID.randomUUID().toString();
+        RunAdmission admitted = admit(user, reqId);
+        RunWakePayload wake = queue.createCalls().get(queue.createCalls().size() - 1).payload();
+
+        String fence = "fence-exp-pre-" + UUID.randomUUID();
+        var claim = claimStore.claimById(admitted.runId(), "worker-expired", fence,
+                Duration.ofSeconds(30), Duration.ZERO, 2);
+        assertThat(claim.outcome()).isEqualTo(RunClaimStore.ClaimByIdOutcome.CLAIMED);
+
+        // lease만 만료시키고 아직 다른 워커가 인수하지 않은 상태(lease_owner는 여전히 "worker-expired")
+        jdbc.update("UPDATE ai_runs SET lease_expires_at = clock_timestamp() - interval '1 second' WHERE run_id = ?",
+                admitted.runId());
+
+        TerminalSettlement rejected = terminalService.failByServer(
+                admitted.runId(), 1, fence, "worker-expired", RunFailureCode.PROVIDER_ERROR, true);
+        assertThat(rejected.outcome()).isEqualTo(TerminalSettlement.Outcome.STALE_FENCE);
+        assertThat(runRow(admitted.runId()).get("status")).isEqualTo("RUNNING");
+        assertThat(runtimeCleanupService.hasDurableCleanupRecord(admitted.runId())).isFalse();
+
+        // 뒤따르는 wake가 정상 인수해 COMPLETED로 수습한다
+        HttpResponse<String> recovered = postWake(wake, WORKER_TOKEN);
+        assertThat(recovered.statusCode()).isEqualTo(200);
+        assertThat(runRow(admitted.runId()).get("status")).isEqualTo("COMPLETED");
+        assertThat(runtimeCleanupService.hasDurableCleanupRecord(admitted.runId())).isTrue();
+    }
+
+    @Test
+    @DisplayName("Slice B P1-b: 잠긴 PENDING run 행은 SKIP LOCKED로 즉시 건너뛰어 다른 Note의 전역 claim을 막지 않는다")
+    void lockedPendingRunDoesNotBlockGlobalClaimForOtherNotes() throws Exception {
+        RunAdmission runA = admit(newUser(), UUID.randomUUID().toString());
+        RunAdmission runB = admit(newUser(), UUID.randomUUID().toString());
+
+        CountDownLatch runALocked = new CountDownLatch(1);
+        CountDownLatch releaseRunA = new CountDownLatch(1);
+        ExecutorService pool = Executors.newSingleThreadExecutor();
+        try {
+            Future<?> holder = pool.submit(() -> tx.executeWithoutResult(status -> {
+                jdbc.queryForList("SELECT run_id FROM ai_runs WHERE run_id = ? FOR UPDATE", UUID.class, runA.runId());
+                runALocked.countDown();
+                try {
+                    releaseRunA.await(10, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }));
+            assertThat(runALocked.await(5, TimeUnit.SECONDS)).isTrue();
+
+            // runA가 잠겨 있는 동안 claimById(runA)는 전역 잠금을 붙잡고 대기하지 않고 즉시 NOT_CLAIMABLE 반환
+            long startA = System.nanoTime();
+            var resA = claimStore.claimById(runA.runId(), "w-a", "fence-a-" + UUID.randomUUID(),
+                    Duration.ofSeconds(30), Duration.ZERO, 2);
+            assertThat(resA.outcome()).isEqualTo(RunClaimStore.ClaimByIdOutcome.NOT_CLAIMABLE);
+            assertThat(Duration.ofNanos(System.nanoTime() - startA)).isLessThan(Duration.ofMillis(400));
+
+            // runA가 여전히 잠겨 있어도 다른 Note의 runB는 즉시 CLAIMED 성공
+            long startB = System.nanoTime();
+            var resB = claimStore.claimById(runB.runId(), "w-b", "fence-b-" + UUID.randomUUID(),
+                    Duration.ofSeconds(30), Duration.ZERO, 2);
+            assertThat(resB.outcome()).isEqualTo(RunClaimStore.ClaimByIdOutcome.CLAIMED);
+            assertThat(Duration.ofNanos(System.nanoTime() - startB)).isLessThan(Duration.ofMillis(400));
+
+            releaseRunA.countDown();
+            holder.get(5, TimeUnit.SECONDS);
+
+            // 슬롯 정리
+            terminalService.failByServer(runB.runId(), 1, resB.claim().fenceToken(), "w-b",
+                    RunFailureCode.INTERNAL_ERROR, true);
+            terminalService.failByServer(runA.runId(), 0, null, RunFailureCode.INTERNAL_ERROR, true);
+        } finally {
+            releaseRunA.countDown();
+            pool.shutdownNow();
+        }
+    }
+
+    @Test
+    @DisplayName("Slice B P1-c: Note 삭제 cascade 후에도 attempt>=1 run은 cascade 독립 outbox에 보존되고 실제 Brain cleanup 소비자가 정리한다")
+    void noteDeleteCascadePreservesDurableCleanupOutboxAndConsumerDrainsBrainCleanup() throws Exception {
+        // 1) attempt=1인 run을 생성·claim한 뒤 Note hard-delete cascade 수행
+        long user1 = newUser();
+        RunAdmission claimedRun = admit(user1, UUID.randomUUID().toString());
+        RunWakePayload claimedWake = queue.createCalls().get(queue.createCalls().size() - 1).payload();
+        long noteId1 = ((Number) runRow(claimedRun.runId()).get("note_id")).longValue();
+        assertThat(claimStore.claimById(claimedRun.runId(), "w-del", "fence-del-" + UUID.randomUUID(),
+                Duration.ofSeconds(30), Duration.ZERO, 2).outcome())
+                .isEqualTo(RunClaimStore.ClaimByIdOutcome.CLAIMED);
+
+        // 기존 Note hard-delete(FK cascade)
+        jdbc.update("DELETE FROM notes WHERE note_id = ?", noteId1);
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM ai_runs WHERE run_id = ?",
+                Long.class, claimedRun.runId())).isZero();
+        // BEFORE DELETE 트리거가 cascade 바깥 run_runtime_cleanup_outbox에 내구 보존
+        assertThat(runtimeCleanupService.hasDurableCleanupRecord(claimedRun.runId())).isTrue();
+        assertThat(runtimeCleanupService.hasPendingCleanupRecord(claimedRun.runId())).isTrue();
+
+        // Brain이 아직 protected를 응답하면 outbox를 유지(attempts=1)한 채 워커는 무한 503 고아 루프 없이 200 ACK
+        brain.cleanupOutcome(claimedRun.runId().toString(), "protected");
+        HttpResponse<String> handedOff = postWake(claimedWake, WORKER_TOKEN);
+        assertThat(handedOff.statusCode()).isEqualTo(200);
+        assertThat(handedOff.body()).contains("DELETED_CLEANUP_HANDED_OFF");
+        assertThat(runtimeCleanupService.hasPendingCleanupRecord(claimedRun.runId())).isTrue();
+
+        // Brain이 cleaned를 응답할 준비가 되고 backoff가 지나면 /runs/repair(소비자)가 실제 Brain /cleanup 호출 후 완료 표시
+        brain.cleanupOutcome(claimedRun.runId().toString(), "cleaned");
+        jdbc.update("UPDATE run_runtime_cleanup_outbox SET available_at = clock_timestamp() - interval '1 second' WHERE run_id = ?",
+                claimedRun.runId());
+        HttpRequest repairReq = HttpRequest.newBuilder()
+                .uri(URI.create("http://127.0.0.1:" + port + "/internal/v1/worker/runs/repair"))
+                .header("Authorization", "Bearer " + REPAIR_TOKEN)
+                .POST(HttpRequest.BodyPublishers.noBody())
+                .build();
+        HttpResponse<String> repairResp = http.send(repairReq, HttpResponse.BodyHandlers.ofString());
+        assertThat(repairResp.statusCode()).isEqualTo(200);
+        assertThat(runtimeCleanupService.hasPendingCleanupRecord(claimedRun.runId())).isFalse();
+        assertThat(brain.cleanupCalls()).contains(claimedRun.runId().toString());
+
+        // 2) attempt=0(PENDING) run은 Note 삭제 시 Brain cleanup outbox를 만들지 않고 200 DELETED_NO_CLEANUP ACK
+        long user2 = newUser();
+        RunAdmission pendingRun = admit(user2, UUID.randomUUID().toString());
+        RunWakePayload pendingWake = queue.createCalls().get(queue.createCalls().size() - 1).payload();
+        long noteId2 = ((Number) runRow(pendingRun.runId()).get("note_id")).longValue();
+        jdbc.update("DELETE FROM notes WHERE note_id = ?", noteId2);
+        assertThat(runtimeCleanupService.hasDurableCleanupRecord(pendingRun.runId())).isFalse();
+        HttpResponse<String> pendingDeleted = postWake(pendingWake, WORKER_TOKEN);
+        assertThat(pendingDeleted.statusCode()).isEqualTo(200);
+        assertThat(pendingDeleted.body()).contains("DELETED_NO_CLEANUP");
+    }
+
+    @Test
+    @DisplayName("Slice B P1-c 원자성: RunTerminalService 직접 호출 시 후속 쓰기 장애가 나면 상태·runtime_cleanup_at·outbox가 함께 롤백된다")
+    void directTerminalSettlementWritesOutboxAtomicallyAndRollsBackAllOnDownstreamFailure() {
+        long user = newUser();
+        RunAdmission admitted = admit(user, UUID.randomUUID().toString());
+        String fence = "fence-atom-" + UUID.randomUUID();
+        assertThat(claimStore.claimById(admitted.runId(), "w-atom", fence,
+                Duration.ofSeconds(30), Duration.ZERO, 2).outcome())
+                .isEqualTo(RunClaimStore.ClaimByIdOutcome.CLAIMED);
+
+        // assistant placeholder 상태를 미리 FAILED(종결)로 바꿔 writeFailure 안의 chat_messages UPDATE가 실패하게 주입
+        UUID assistantMsgId = (UUID) runRow(admitted.runId()).get("assistant_message_id");
+        jdbc.update("UPDATE chat_messages SET status = 'FAILED', completed_at = clock_timestamp() WHERE message_id = ?",
+                assistantMsgId);
+
+        assertThatThrownBy(() -> terminalService.failByServer(
+                admitted.runId(), 1, fence, "w-atom", RunFailureCode.INTERNAL_ERROR, true))
+                .isInstanceOf(IllegalStateException.class);
+
+        // ai_runs.status, runtime_cleanup_at, run_runtime_cleanup_outbox 모두 롤백되어야 한다
+        Map<String, Object> rolledBack = runRow(admitted.runId());
+        assertThat(rolledBack.get("status")).isEqualTo("RUNNING");
+        assertThat(rolledBack.get("runtime_cleanup_at")).isNull();
+        assertThat(runtimeCleanupService.hasDurableCleanupRecord(admitted.runId())).isFalse();
+        // 테스트 격리: 롤백된 run의 슬롯을 정리하기 위해 note 삭제로 정리
+        jdbc.update("DELETE FROM notes WHERE note_id = ?", ((Number) rolledBack.get("note_id")).longValue());
+
+        // 정상 placeholder가 열린 별도 run에 RunTerminalService를 직접 호출하면 워커 없이도 runtime_cleanup_at과 outbox가 한 트랜잭션으로 기록된다
+        RunAdmission admitted2 = admit(newUser(), UUID.randomUUID().toString());
+        String fence2 = "fence-atom2-" + UUID.randomUUID();
+        assertThat(claimStore.claimById(admitted2.runId(), "w-atom2", fence2,
+                Duration.ofSeconds(30), Duration.ZERO, 2).outcome())
+                .isEqualTo(RunClaimStore.ClaimByIdOutcome.CLAIMED);
+        TerminalSettlement settled = terminalService.failByServer(
+                admitted2.runId(), 1, fence2, "w-atom2", RunFailureCode.INTERNAL_ERROR, true);
+        assertThat(settled.outcome()).isEqualTo(TerminalSettlement.Outcome.COMMITTED);
+        assertThat(runRow(admitted2.runId()).get("runtime_cleanup_at")).isNotNull();
+        assertThat(runtimeCleanupService.hasDurableCleanupRecord(admitted2.runId())).isTrue();
     }
 
     // ------------------------------------------------------------------

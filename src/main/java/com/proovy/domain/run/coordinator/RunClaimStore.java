@@ -1,5 +1,6 @@
 package com.proovy.domain.run.coordinator;
 
+import com.proovy.domain.run.dispatch.RunDispatchReservationStore;
 import java.time.Duration;
 import java.util.Collection;
 import java.util.List;
@@ -26,6 +27,9 @@ public class RunClaimStore {
 
     static final String COORDINATOR = "run";
 
+    /** 전역 claim 잠금·행 잠금 대기 상한: 단일 run 행 대기가 전체 claim 경로를 막지 못하게 짧게 제한한다. */
+    static final Duration CLAIM_LOCK_TIMEOUT = Duration.ofMillis(500);
+
     /** 모든 claim 레인(local-poll·cloud-tasks)이 전역 슬롯 수 계산과 신규 PENDING→RUNNING claim을 한 트랜잭션으로 직렬화하는 공유 DB 잠금. */
     private static final String LOCK_GLOBAL_CLAIM_SLOT =
             "SELECT pg_advisory_xact_lock(hashtextextended('proovy:run:global-claim-slot', 0))";
@@ -33,7 +37,8 @@ public class RunClaimStore {
     public enum ClaimByIdOutcome {
         CLAIMED,
         SATURATED,
-        NOT_CLAIMABLE
+        NOT_CLAIMABLE,
+        LOCK_CONTENDED
     }
 
     public record ClaimByIdResult(ClaimByIdOutcome outcome, ClaimedRun claim) {
@@ -41,41 +46,48 @@ public class RunClaimStore {
 
     private static final String ACQUIRE_LEASE = """
             INSERT INTO run_coordinator_leases AS l (coordinator, owner, epoch, acquired_at, renewed_at, expires_at)
-            VALUES (?, ?, 1, now(), now(), now() + make_interval(secs => ?))
+            VALUES (?, ?, 1, clock_timestamp(), clock_timestamp(), clock_timestamp() + make_interval(secs => ?))
             ON CONFLICT (coordinator) DO UPDATE SET
                 owner = EXCLUDED.owner,
                 epoch = l.epoch + CASE WHEN l.owner = EXCLUDED.owner THEN 0 ELSE 1 END,
-                acquired_at = CASE WHEN l.owner = EXCLUDED.owner THEN l.acquired_at ELSE now() END,
-                renewed_at = now(),
+                acquired_at = CASE WHEN l.owner = EXCLUDED.owner THEN l.acquired_at ELSE clock_timestamp() END,
+                renewed_at = clock_timestamp(),
                 expires_at = EXCLUDED.expires_at
-            WHERE l.owner = EXCLUDED.owner OR l.expires_at <= now()
+            WHERE l.owner = EXCLUDED.owner OR l.expires_at <= clock_timestamp()
             RETURNING epoch
             """;
     private static final String HOLD_LEASE = """
-            SELECT 1 FROM run_coordinator_leases WHERE coordinator = ? AND owner = ? AND expires_at > now() FOR SHARE
+            SELECT 1 FROM run_coordinator_leases
+            WHERE coordinator = ? AND owner = ? AND expires_at > clock_timestamp() FOR SHARE
             """;
     private static final String CLAIM = """
             WITH picked AS (
                 SELECT run_id FROM ai_runs
-                WHERE status = 'PENDING' AND request_deadline_at > now() + make_interval(secs => ?)
+                WHERE status = 'PENDING' AND request_deadline_at > clock_timestamp() + make_interval(secs => ?)
                 ORDER BY created_at, run_id
                 LIMIT 1
                 FOR UPDATE SKIP LOCKED
             )
             UPDATE ai_runs r
-            SET status = 'RUNNING', attempt = 1, fence_token = ?, started_at = now(), lease_owner = ?,
-                lease_expires_at = now() + make_interval(secs => ?), heartbeat_at = now()
+            SET status = 'RUNNING', attempt = 1, fence_token = ?, started_at = clock_timestamp(), lease_owner = ?,
+                lease_expires_at = clock_timestamp() + make_interval(secs => ?), heartbeat_at = clock_timestamp()
             FROM picked
             WHERE r.run_id = picked.run_id AND r.status = 'PENDING' AND r.attempt = 0
             RETURNING r.run_id
             """;
     private static final String TAKE_OVER = """
-            UPDATE ai_runs
-            SET lease_owner = ?, lease_expires_at = now() + make_interval(secs => ?), heartbeat_at = now(),
-                recovery_count = recovery_count + 1
-            WHERE run_id = ? AND status IN ('RUNNING', 'RETRYING') AND attempt >= 1
-              AND lease_expires_at <= now() AND request_deadline_at > now()
-            RETURNING attempt, fence_token, recovery_count
+            WITH picked AS (
+                SELECT run_id FROM ai_runs
+                WHERE run_id = ? AND status IN ('RUNNING', 'RETRYING') AND attempt >= 1
+                  AND lease_expires_at <= clock_timestamp() AND request_deadline_at > clock_timestamp()
+                FOR UPDATE SKIP LOCKED
+            )
+            UPDATE ai_runs r
+            SET lease_owner = ?, lease_expires_at = clock_timestamp() + make_interval(secs => ?),
+                heartbeat_at = clock_timestamp(), recovery_count = recovery_count + 1
+            FROM picked
+            WHERE r.run_id = picked.run_id
+            RETURNING r.attempt, r.fence_token, r.recovery_count
             """;
     private static final String OWNED = """
             run_id = ? AND attempt = ? AND fence_token = ? AND lease_owner = ?
@@ -138,48 +150,72 @@ public class RunClaimStore {
 
     /**
      * 공유 DB advisory 잠금({@code LOCK_GLOBAL_CLAIM_SLOT}) 아래 활성 실행 수 검사와 PENDING→RUNNING claim을
-     * 단일 트랜잭션으로 직렬화한다.
+     * 단일 트랜잭션으로 직렬화한다. 짧은 {@code lock_timeout}과 {@code SKIP LOCKED}·잠금 후 {@code clock_timestamp()}를 쓴다.
      */
     public Optional<ClaimedRun> claimNext(String owner, String fenceToken, Duration leaseTtl,
             Duration minRemaining, int maxConcurrentRuns) {
-        return tx.execute(status -> {
-            if (jdbc.queryForList(HOLD_LEASE, Integer.class, COORDINATOR, owner).isEmpty()) {
-                return Optional.<ClaimedRun>empty();
+        try {
+            return tx.execute(status -> {
+                applyClaimLockTimeout();
+                if (jdbc.queryForList(HOLD_LEASE, Integer.class, COORDINATOR, owner).isEmpty()) {
+                    return Optional.<ClaimedRun>empty();
+                }
+                lockGlobalClaimSlot();
+                if (countActiveExecutions() >= maxConcurrentRuns) {
+                    return Optional.<ClaimedRun>empty();
+                }
+                List<UUID> claimed = jdbc.queryForList(CLAIM, UUID.class, seconds(minRemaining), fenceToken, owner,
+                        seconds(leaseTtl));
+                return claimed.stream().findFirst().map(runId -> new ClaimedRun(runId, 1, fenceToken));
+            });
+        } catch (RuntimeException e) {
+            if (RunDispatchReservationStore.isLockTimeout(e)) {
+                return Optional.empty();
             }
-            lockGlobalClaimSlot();
-            if (countActiveExecutions() >= maxConcurrentRuns) {
-                return Optional.<ClaimedRun>empty();
-            }
-            List<UUID> claimed = jdbc.queryForList(CLAIM, UUID.class, seconds(minRemaining), fenceToken, owner,
-                    seconds(leaseTtl));
-            return claimed.stream().findFirst().map(runId -> new ClaimedRun(runId, 1, fenceToken));
-        });
+            throw e;
+        }
     }
 
     /**
      * cloud-tasks 워커용 단건 조건부 claim: 공유 DB 잠금 아래 전역 활성 슬롯 상한({@code maxConcurrentRuns})과
      * {@code PENDING ∧ attempt=0} 조건을 한 트랜잭션으로 원자적 검증·인수한다.
+     * 대상 행은 {@code FOR UPDATE SKIP LOCKED}로 잡아, 다른 트랜잭션이 한 run 행을 잠그고 있더라도
+     * 전역 잠금을 쥔 채 대기하거나 다른 Note의 claim을 연쇄 차단하지 않는다.
      */
     public ClaimByIdResult claimById(UUID runId, String owner, String fenceToken, Duration leaseTtl,
             Duration minRemaining, int maxConcurrentRuns) {
-        return tx.execute(status -> {
-            lockGlobalClaimSlot();
-            if (countActiveExecutions() >= maxConcurrentRuns) {
-                return new ClaimByIdResult(ClaimByIdOutcome.SATURATED, null);
+        try {
+            return tx.execute(status -> {
+                applyClaimLockTimeout();
+                lockGlobalClaimSlot();
+                if (countActiveExecutions() >= maxConcurrentRuns) {
+                    return new ClaimByIdResult(ClaimByIdOutcome.SATURATED, null);
+                }
+                List<UUID> claimed = jdbc.queryForList("""
+                        WITH picked AS (
+                            SELECT run_id FROM ai_runs
+                            WHERE run_id = ? AND status = 'PENDING' AND attempt = 0
+                              AND request_deadline_at > clock_timestamp() + make_interval(secs => ?)
+                            FOR UPDATE SKIP LOCKED
+                        )
+                        UPDATE ai_runs r
+                        SET status = 'RUNNING', attempt = 1, fence_token = ?, started_at = clock_timestamp(),
+                            lease_owner = ?, lease_expires_at = clock_timestamp() + make_interval(secs => ?),
+                            heartbeat_at = clock_timestamp()
+                        FROM picked
+                        WHERE r.run_id = picked.run_id AND r.status = 'PENDING' AND r.attempt = 0
+                        RETURNING r.run_id
+                        """, UUID.class, runId, seconds(minRemaining), fenceToken, owner, seconds(leaseTtl));
+                return claimed.stream().findFirst()
+                        .map(id -> new ClaimByIdResult(ClaimByIdOutcome.CLAIMED, new ClaimedRun(id, 1, fenceToken)))
+                        .orElseGet(() -> new ClaimByIdResult(ClaimByIdOutcome.NOT_CLAIMABLE, null));
+            });
+        } catch (RuntimeException e) {
+            if (RunDispatchReservationStore.isLockTimeout(e)) {
+                return new ClaimByIdResult(ClaimByIdOutcome.LOCK_CONTENDED, null);
             }
-            List<UUID> claimed = jdbc.queryForList("""
-                    UPDATE ai_runs
-                    SET status = 'RUNNING', attempt = 1, fence_token = ?, started_at = clock_timestamp(),
-                        lease_owner = ?, lease_expires_at = clock_timestamp() + make_interval(secs => ?),
-                        heartbeat_at = clock_timestamp()
-                    WHERE run_id = ? AND status = 'PENDING' AND attempt = 0
-                      AND request_deadline_at > clock_timestamp() + make_interval(secs => ?)
-                    RETURNING run_id
-                    """, UUID.class, fenceToken, owner, seconds(leaseTtl), runId, seconds(minRemaining));
-            return claimed.stream().findFirst()
-                    .map(id -> new ClaimByIdResult(ClaimByIdOutcome.CLAIMED, new ClaimedRun(id, 1, fenceToken)))
-                    .orElseGet(() -> new ClaimByIdResult(ClaimByIdOutcome.NOT_CLAIMABLE, null));
-        });
+            throw e;
+        }
     }
 
     public Optional<ClaimedRun> claimById(UUID runId, String owner, String fenceToken, Duration leaseTtl,
@@ -192,14 +228,18 @@ public class RunClaimStore {
         jdbc.query(LOCK_GLOBAL_CLAIM_SLOT, rs -> null);
     }
 
+    private void applyClaimLockTimeout() {
+        jdbc.execute("SET LOCAL lock_timeout = '" + CLAIM_LOCK_TIMEOUT.toMillis() + "ms'");
+    }
+
     /**
      * cloud-tasks 워커용 단건 stale 인수: coordinator lease 없이 만료된 {@code RUNNING|RETRYING} run 하나만
-     * 같은 attempt·fence로 인수하고 {@code recovery_count}를 1 올린다.
+     * 같은 attempt·fence로 인수하고 {@code recovery_count}를 1 올린다({@code SKIP LOCKED}로 연쇄 대기 차단).
      */
     public Optional<StaleRun> takeOverById(UUID runId, String owner, Duration leaseTtl) {
         List<StaleRun> taken = jdbc.query(TAKE_OVER, (rs, i) -> new StaleRun(
                 new ClaimedRun(runId, rs.getInt("attempt"), rs.getString("fence_token")),
-                rs.getInt("recovery_count")), owner, seconds(leaseTtl), runId);
+                rs.getInt("recovery_count")), runId, owner, seconds(leaseTtl));
         return taken.stream().findFirst();
     }
 
@@ -249,15 +289,30 @@ public class RunClaimStore {
     }
 
     /**
-     * terminal run의 Brain runtime cleanup 예약(1.82 인계: terminal 확정 경로는 하지 않는다). Brain record가 있을 수 있는
-     * run(attempt ≥ 1)만, 한 번만 기록한다. 실제 cleanup 호출·retention은 S13이다.
+     * terminal run의 Brain runtime cleanup 예약(1.82 인계). Brain record가 있을 수 있는
+     * run(attempt ≥ 1)에 {@code ai_runs.runtime_cleanup_at}과 cascade 독립 {@code run_runtime_cleanup_outbox}를
+     * 같은 트랜잭션에서 멱등 기록한다.
      */
     public boolean reserveRuntimeCleanup(UUID runId, Duration delay) {
-        return jdbc.update("""
-                UPDATE ai_runs SET runtime_cleanup_at = now() + make_interval(secs => ?)
-                WHERE run_id = ? AND status IN ('COMPLETED', 'FAILED', 'CANCELED') AND attempt >= 1
-                  AND runtime_cleanup_at IS NULL
-                """, seconds(delay), runId) == 1;
+        return Boolean.TRUE.equals(tx.execute(status -> {
+            double delaySecs = seconds(delay);
+            int updated = jdbc.update("""
+                    UPDATE ai_runs SET runtime_cleanup_at = clock_timestamp() + make_interval(secs => ?)
+                    WHERE run_id = ? AND status IN ('COMPLETED', 'FAILED', 'CANCELED') AND attempt >= 1
+                      AND runtime_cleanup_at IS NULL
+                    """, delaySecs, runId);
+            int inserted = jdbc.update("""
+                    INSERT INTO run_runtime_cleanup_outbox (run_id, available_at, created_at, updated_at)
+                    SELECT run_id,
+                           COALESCE(runtime_cleanup_at, clock_timestamp() + make_interval(secs => ?)),
+                           clock_timestamp(),
+                           clock_timestamp()
+                    FROM ai_runs
+                    WHERE run_id = ? AND status IN ('COMPLETED', 'FAILED', 'CANCELED') AND attempt >= 1
+                    ON CONFLICT (run_id) DO NOTHING
+                    """, delaySecs, runId);
+            return updated == 1 || inserted == 1;
+        }));
     }
 
     /** 요청 deadline이 지난 진행 중 run({@code idx_ai_runs_deadline}). CANCELING은 취소 경로(1.84)가 끝낸다. */
@@ -302,7 +357,7 @@ public class RunClaimStore {
             }
             List<StaleRun> taken = jdbc.query(TAKE_OVER, (rs, i) -> new StaleRun(
                     new ClaimedRun(runId, rs.getInt("attempt"), rs.getString("fence_token")),
-                    rs.getInt("recovery_count")), owner, seconds(leaseTtl), runId);
+                    rs.getInt("recovery_count")), runId, owner, seconds(leaseTtl));
             return taken.stream().findFirst();
         });
     }

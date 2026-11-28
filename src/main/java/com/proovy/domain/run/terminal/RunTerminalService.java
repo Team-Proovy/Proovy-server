@@ -91,7 +91,8 @@ public class RunTerminalService {
     private static final String LOCK_RUN = """
             SELECT request_id, user_id, note_id, assistant_message_id, status, attempt, fence_token, request_deadline_at,
                    terminal_source_sha256, last_event_seq, request_snapshot::text, policy_snapshot::text,
-                   terminal_source_event_id, failure_code, lease_owner
+                   terminal_source_event_id, failure_code, lease_owner,
+                   (lease_expires_at IS NOT NULL AND lease_expires_at > clock_timestamp()) AS lease_live
             FROM ai_runs WHERE run_id = ? FOR UPDATE
             """;
     private static final String RELEASE = """
@@ -200,7 +201,7 @@ public class RunTerminalService {
             if (run.attempt() != attempt || !Objects.equals(run.fenceToken(), fenceToken)) {
                 return TerminalSettlement.of(Outcome.STALE_FENCE, runId, run.status());
             }
-            if (expectedLeaseOwner != null && !Objects.equals(run.leaseOwner(), expectedLeaseOwner)) {
+            if (expectedLeaseOwner != null && (!Objects.equals(run.leaseOwner(), expectedLeaseOwner) || !run.leaseLive())) {
                 return TerminalSettlement.of(Outcome.STALE_FENCE, runId, run.status());
             }
             Instant now = now();
@@ -210,6 +211,7 @@ public class RunTerminalService {
                     ? new Guard("attempt = ? AND fence_token IS NOT DISTINCT FROM ? "
                             + "AND status IN ('PENDING', 'RUNNING', 'RETRYING')", attempt, fenceToken)
                     : new Guard("attempt = ? AND fence_token IS NOT DISTINCT FROM ? AND lease_owner = ? "
+                            + "AND lease_expires_at > clock_timestamp() "
                             + "AND status IN ('PENDING', 'RUNNING', 'RETRYING')", attempt, fenceToken,
                             expectedLeaseOwner);
             return writeFailure(run, failure, null, null, now, guard);
@@ -383,6 +385,7 @@ public class RunTerminalService {
                 time(now), source.key(), source.digest(), events, cleanupDelaySeconds());
         long lastSeq = transition(run, "status = 'COMPLETED', response_disposition = ?, clarification_reason = ?, "
                 + RELEASE, args, guard);
+        enqueueRuntimeCleanupOutboxInCurrentTransaction(run);
 
         // Phase 2 확장(2.07)은 메시지에 둔다: 배지·응답 종류·문제별 검산(V6). 확장 없는 terminal은 standard·NULL이다.
         CompletionExtension extension = completion.extension();
@@ -423,6 +426,7 @@ public class RunTerminalService {
                 cleanupDelaySeconds());
         long lastSeq = transition(run, "status = 'FAILED', failure_code = ?, failure_class = ?, " + RELEASE, args,
                 guard);
+        enqueueRuntimeCleanupOutboxInCurrentTransaction(run);
 
         int message = jdbc.update("""
                 UPDATE chat_messages SET status = 'FAILED', completed_at = ?
@@ -526,7 +530,7 @@ public class RunTerminalService {
                           AiRunStatus status, int attempt, String fenceToken, Instant deadline,
                           String terminalSourceSha256, long lastEventSeq, JsonNode requestSnapshot,
                           JsonNode policySnapshot, String terminalSourceEventId, String failureCode,
-                          String leaseOwner) {
+                          String leaseOwner, boolean leaseLive) {
 
         /** Server가 만든(Brain source 없는) 같은 code의 실패로 이미 끝났다. */
         boolean isServerFailure(RunFailureCode code) {
@@ -543,8 +547,23 @@ public class RunTerminalService {
                 rs.getObject(4, UUID.class), AiRunStatus.valueOf(rs.getString(5)), rs.getInt(6), rs.getString(7),
                 rs.getObject(8, OffsetDateTime.class).toInstant(), rs.getString(9), rs.getLong(10),
                 readTree(rs.getString(11)), readTree(rs.getString(12)), rs.getString(13), rs.getString(14),
-                rs.getString(15)), runId)
+                rs.getString(15), rs.getBoolean(16)), runId)
                 .stream().findFirst();
+    }
+
+    /**
+     * 같은 terminal 정산 트랜잭션 안에서 cascade 독립 {@code run_runtime_cleanup_outbox}에 내구 기록한다.
+     * 후속 메시지·이벤트·보상 쓰기가 실패하면 이 기록도 함께 롤백된다.
+     */
+    private void enqueueRuntimeCleanupOutboxInCurrentTransaction(RunRow run) {
+        if (run.attempt() < 1) {
+            return;
+        }
+        jdbc.update("""
+                INSERT INTO run_runtime_cleanup_outbox (run_id, available_at, created_at, updated_at)
+                VALUES (?, clock_timestamp() + make_interval(secs => ?), clock_timestamp(), clock_timestamp())
+                ON CONFLICT (run_id) DO NOTHING
+                """, run.runId(), cleanupDelaySeconds());
     }
 
     private double cleanupDelaySeconds() {

@@ -523,6 +523,8 @@ public class RunCoordinator implements SmartLifecycle {
                 mode = Mode.DISPATCH;
                 metrics.claimed();
                 log.info("run claimed by wake worker: runId={}, attempt={}", claimed.runId(), claimed.attempt());
+            } else if (pending.outcome() == RunClaimStore.ClaimByIdOutcome.LOCK_CONTENDED) {
+                return WakeExecutionOutcome.NONTERMINAL_RETRY;
             } else if (pending.outcome() == RunClaimStore.ClaimByIdOutcome.SATURATED) {
                 saturated = true;
             }

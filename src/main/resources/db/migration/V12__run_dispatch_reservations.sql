@@ -36,3 +36,43 @@ CREATE INDEX idx_rdr_user_open
 -- run별 확정된 wake 조회 인덱스
 CREATE INDEX idx_rdr_run_op
     ON run_dispatch_reservations (run_id, operation);
+
+-- =====================================================================
+-- Cascade 독립 Brain runtime cleanup 영속 outbox (task 2.38 / Slice B 보강)
+-- =====================================================================
+-- notes/users FK ON DELETE CASCADE로 ai_runs가 제거되더라도 attempt >= 1인 run의
+-- Brain runtime cleanup 대상이 유실되지 않도록 cascade 바깥에 내구 기록한다.
+CREATE TABLE run_runtime_cleanup_outbox (
+    run_id       UUID         PRIMARY KEY,
+    available_at TIMESTAMPTZ  NOT NULL DEFAULT clock_timestamp(),
+    attempts     INTEGER      NOT NULL DEFAULT 0 CONSTRAINT ck_rrco_attempts CHECK (attempts >= 0),
+    last_error   VARCHAR(256),
+    completed_at TIMESTAMPTZ,
+    created_at   TIMESTAMPTZ  NOT NULL DEFAULT clock_timestamp(),
+    updated_at   TIMESTAMPTZ  NOT NULL DEFAULT clock_timestamp()
+);
+
+CREATE INDEX idx_rrco_pending
+    ON run_runtime_cleanup_outbox (available_at, run_id)
+    WHERE completed_at IS NULL;
+
+CREATE FUNCTION ai_runs_preserve_runtime_cleanup_on_delete() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+    IF OLD.attempt >= 1 THEN
+        INSERT INTO run_runtime_cleanup_outbox (run_id, available_at, created_at, updated_at)
+        VALUES (
+            OLD.run_id,
+            COALESCE(OLD.runtime_cleanup_at, clock_timestamp()),
+            clock_timestamp(),
+            clock_timestamp()
+        )
+        ON CONFLICT (run_id) DO NOTHING;
+    END IF;
+    RETURN OLD;
+END;
+$$;
+
+CREATE TRIGGER trg_ai_runs_preserve_runtime_cleanup_on_delete
+    BEFORE DELETE ON ai_runs
+    FOR EACH ROW EXECUTE FUNCTION ai_runs_preserve_runtime_cleanup_on_delete();
