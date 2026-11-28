@@ -12,8 +12,11 @@ import org.springframework.data.jpa.domain.support.AuditingEntityListener;
 import java.time.LocalDateTime;
 
 /**
- * 비동기 PDF 썸네일 생성의 영속 작업 상태 및 재시도·lease 추적 엔티티.
- * confirmUpload 직후 인스턴스가 SIGTERM/종료되더라도 유지보수 Job 또는 워커가 썸네일 생성을 재개할 수 있게 한다.
+ * 비동기 PDF 썸네일 생성의 영속 작업 상태 및 단조 세대({@code generation})·lease·시도 상한 추적 엔티티.
+ *
+ * <p>각 선점(claim)은 {@code generation}과 {@code attempts}를 원자적으로 증가시킨다.
+ * 이를 통해 (1) 만료 후 재개된 구 워커가 승자 워커의 썸네일/intent를 덮어쓰지 못하도록 펜싱하고,
+ * (2) 반복 크래시로 인한 무한 재선점 루프가 {@code max_attempts} 상한을 소비하도록 보장한다.
  */
 @Entity
 @Table(name = "asset_thumbnail_jobs")
@@ -34,6 +37,9 @@ public class AssetThumbnailJob {
     @Enumerated(EnumType.STRING)
     @Column(name = "status", nullable = false, length = 20)
     private Status status;
+
+    @Column(name = "generation", nullable = false)
+    private int generation;
 
     @Column(name = "attempts", nullable = false)
     private int attempts;
@@ -69,12 +75,30 @@ public class AssetThumbnailJob {
     }
 
     @Builder
-    public AssetThumbnailJob(Long assetId, Status status, Integer attempts, Integer maxAttempts,
-                             LocalDateTime nextAttemptAt) {
+    public AssetThumbnailJob(Long assetId, Status status, Integer generation, Integer attempts,
+                             Integer maxAttempts, LocalDateTime nextAttemptAt) {
         this.assetId = assetId;
         this.status = status != null ? status : Status.PENDING;
+        this.generation = generation != null ? generation : 0;
         this.attempts = attempts != null ? attempts : 0;
         this.maxAttempts = maxAttempts != null ? maxAttempts : DEFAULT_MAX_ATTEMPTS;
         this.nextAttemptAt = nextAttemptAt != null ? nextAttemptAt : LocalDateTime.now();
+    }
+
+    public boolean isActivelyOwnedBy(String expectedToken, int expectedGeneration, LocalDateTime now) {
+        return this.status == Status.RUNNING
+                && expectedToken != null
+                && expectedToken.equals(this.claimToken)
+                && this.generation == expectedGeneration
+                && this.claimedUntil != null
+                && !this.claimedUntil.isBefore(now);
+    }
+
+    public void markSucceeded(LocalDateTime now) {
+        this.status = Status.SUCCEEDED;
+        this.claimToken = null;
+        this.claimedUntil = null;
+        this.lastError = null;
+        this.updatedAt = now;
     }
 }

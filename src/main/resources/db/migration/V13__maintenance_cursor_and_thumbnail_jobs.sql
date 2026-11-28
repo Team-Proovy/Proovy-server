@@ -1,9 +1,14 @@
--- 2.39: 영속 GCS 고아 대조 커서(storage_reconcile_state) 및 비동기 PDF 썸네일 영속 작업 큐(asset_thumbnail_jobs)
+-- 2.39: 영속 GCS 고아 대조 커서(storage_reconcile_state, exclusive lease + CAS version)
+--       및 비동기 PDF 썸네일 영속 작업 큐(asset_thumbnail_jobs, monotonic generation + claim-time attempt cap)
 
 CREATE TABLE storage_reconcile_state (
     reconciler_name   VARCHAR(64)  PRIMARY KEY,
     prefix            VARCHAR(255) NOT NULL,
     page_token        TEXT,
+    cursor_version    BIGINT       NOT NULL DEFAULT 0
+        CONSTRAINT ck_storage_reconcile_cursor_version CHECK (cursor_version >= 0),
+    lease_token       VARCHAR(64),
+    lease_until       TIMESTAMP,
     last_run_at       TIMESTAMP,
     last_completed_at TIMESTAMP,
     updated_at        TIMESTAMP    NOT NULL DEFAULT CURRENT_TIMESTAMP
@@ -14,6 +19,8 @@ CREATE TABLE asset_thumbnail_jobs (
     asset_id        BIGINT       NOT NULL UNIQUE REFERENCES assets (id) ON DELETE CASCADE,
     status          VARCHAR(20)  NOT NULL DEFAULT 'PENDING'
         CONSTRAINT ck_asset_thumbnail_jobs_status CHECK (status IN ('PENDING', 'RUNNING', 'SUCCEEDED', 'FAILED')),
+    generation      INTEGER      NOT NULL DEFAULT 0
+        CONSTRAINT ck_asset_thumbnail_jobs_generation CHECK (generation >= 0),
     attempts        INTEGER      NOT NULL DEFAULT 0
         CONSTRAINT ck_asset_thumbnail_jobs_attempts CHECK (attempts >= 0),
     max_attempts    INTEGER      NOT NULL DEFAULT 5
