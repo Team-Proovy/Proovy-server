@@ -12,14 +12,22 @@ import static org.mockito.Mockito.when;
 
 import com.proovy.domain.asset.service.AssetsService;
 import com.proovy.domain.credit.service.CreditBalanceService;
+import com.proovy.domain.run.dispatch.RunRuntimeCleanupService;
 import com.proovy.domain.user.service.SubscriptionService;
 import com.proovy.global.infra.thumbnail.ThumbnailService;
+import java.time.Clock;
 import java.time.Duration;
+import java.time.Instant;
+import java.time.ZoneOffset;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import org.junit.jupiter.api.Test;
 
 class MaintenanceJobRunnerTest {
+
+    private final RunRuntimeCleanupService runtimeCleanup = mock(RunRuntimeCleanupService.class);
+    private final Instant wallTime = Instant.parse("2026-11-29T00:00:00Z");
+    private final Clock wallClock = Clock.fixed(wallTime, ZoneOffset.UTC);
 
     @Test
     void runnerHonorsOverallTimeBudgetAndSkipsRemainingStepsWhenExhausted() {
@@ -43,7 +51,7 @@ class MaintenanceJobRunnerTest {
 
         MaintenanceJobRunner runner = new MaintenanceJobRunner(
                 assetsService, thumbnailService, subscriptionService, creditBalanceService,
-                retentionService, properties, clockNanos::get);
+                retentionService, runtimeCleanup, properties, wallClock, clockNanos::get);
 
         MaintenanceJobRunner.MaintenanceRunReport report = runner.executeMaintenancePass();
 
@@ -52,6 +60,7 @@ class MaintenanceJobRunnerTest {
         assertThat(report.completedSteps()).containsExactly("thumbnail-jobs");
         assertThat(report.deferredSteps()).containsExactly("thumbnail-jobs");
         assertThat(report.skippedSteps()).containsExactly(
+                "run-runtime-cleanup",
                 "storage-cleanup-and-reconcile",
                 "ocr-timeout",
                 "subscription-plan-transitions",
@@ -59,6 +68,7 @@ class MaintenanceJobRunnerTest {
                 "daily-credit-safety-sweep",
                 "dispatch-reservation-retention");
         assertThat(report.failedSteps()).isEmpty();
+        verify(runtimeCleanup, never()).drainDueCleanups(anyInt(), any());
         verify(assetsService, never()).cleanupFailedUploadAssetsBounded(anyInt(), anyInt(), anyLong(), any());
         verify(subscriptionService, never()).processDuePlanTransitions(anyLong(), anyInt());
         verify(retentionService, never()).pruneExpiredReservations(any(), any(), anyInt(), anyInt(), anyLong(), any());
@@ -88,7 +98,7 @@ class MaintenanceJobRunnerTest {
 
         MaintenanceJobRunner runner = new MaintenanceJobRunner(
                 assetsService, thumbnailService, subscriptionService, creditBalanceService,
-                retentionService, properties, System::nanoTime);
+                retentionService, runtimeCleanup, properties, wallClock, System::nanoTime);
 
         MaintenanceJobRunner.MaintenanceRunReport report = runner.executeMaintenancePass();
 
@@ -97,6 +107,7 @@ class MaintenanceJobRunnerTest {
         assertThat(report.failedSteps()).containsExactly("storage-cleanup-and-reconcile");
         assertThat(report.completedSteps()).containsExactly(
                 "thumbnail-jobs",
+                "run-runtime-cleanup",
                 "ocr-timeout",
                 "subscription-plan-transitions",
                 "subscription-auto-renewals",
@@ -145,7 +156,7 @@ class MaintenanceJobRunnerTest {
 
         MaintenanceJobRunner runner = new MaintenanceJobRunner(
                 assetsService, thumbnailService, subscriptionService, creditBalanceService,
-                retentionService, properties, clockNanos::get);
+                retentionService, runtimeCleanup, properties, wallClock, clockNanos::get);
 
         MaintenanceJobRunner.MaintenanceRunReport report = runner.executeMaintenancePass();
 
@@ -154,4 +165,54 @@ class MaintenanceJobRunnerTest {
         assertThat(report.skippedSteps()).containsExactly("dispatch-reservation-retention");
         assertThat(report.completedSteps()).doesNotContain("dispatch-reservation-retention");
     }
+    @Test
+    void runtimeCleanupUsesTheSmallerStageOrRemainingBudgetAndReportsCompletion() {
+        var assets = mock(AssetsService.class);
+        var thumbnail = mock(ThumbnailService.class);
+        var subscriptions = mock(SubscriptionService.class);
+        var credits = mock(CreditBalanceService.class);
+        var retention = mock(RunDispatchReservationRetentionService.class);
+        var runtimeProperties = new MaintenanceJobProperties();
+        runtimeProperties.setTotalTimeBudgetMs(100L);
+        runtimeProperties.setRuntimeCleanupTimeBudgetMs(80L);
+        runtimeProperties.setRuntimeCleanupBatchSize(17);
+        var monotonic = new AtomicLong();
+        when(thumbnail.processDueThumbnailJobsBounded(anyInt(), anyLong(), any())).thenAnswer(ignored -> {
+            monotonic.set(TimeUnit.MILLISECONDS.toNanos(65));
+            return new ThumbnailService.ThumbnailBatchResult(0, 0, false);
+        });
+        when(runtimeCleanup.drainDueCleanups(17, wallTime.plusMillis(35))).thenAnswer(ignored -> {
+            monotonic.set(TimeUnit.MILLISECONDS.toNanos(100));
+            return 2;
+        });
+        var runner = new MaintenanceJobRunner(assets, thumbnail, subscriptions, credits, retention,
+                runtimeCleanup, runtimeProperties, wallClock, monotonic::get);
+
+        var report = runner.executeMaintenancePass();
+
+        verify(runtimeCleanup).drainDueCleanups(17, wallTime.plusMillis(35));
+        assertThat(report.runtimeCleanupsCompleted()).isEqualTo(2);
+        assertThat(report.completedSteps()).contains("run-runtime-cleanup");
+        assertThat(report.deferredSteps()).contains("run-runtime-cleanup");
+        assertThat(report.skippedSteps()).contains("storage-cleanup-and-reconcile");
+        assertThat(report.exitCode()).isZero();
+    }
+
+    @Test
+    void runtimeCleanupFailureUsesStageCapAndMarksTheJobFailed() {
+        var properties = new MaintenanceJobProperties();
+        properties.setRuntimeCleanupTimeBudgetMs(20L);
+        var runner = new MaintenanceJobRunner(mock(AssetsService.class), mock(ThumbnailService.class),
+                mock(SubscriptionService.class), mock(CreditBalanceService.class), null, runtimeCleanup,
+                properties, wallClock, () -> 0L);
+        doThrow(new IllegalStateException("cleanup unavailable"))
+                .when(runtimeCleanup).drainDueCleanups(100, wallTime.plusMillis(20));
+
+        var report = runner.executeMaintenancePass();
+
+        assertThat(report.exitCode()).isEqualTo(1);
+        assertThat(report.failedSteps()).containsExactly("run-runtime-cleanup");
+        assertThat(report.completedSteps()).contains("storage-cleanup-and-reconcile");
+    }
+
 }

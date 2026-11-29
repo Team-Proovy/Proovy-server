@@ -505,6 +505,7 @@ jobs:
         id: preflight
         run: |
           set -euo pipefail
+          BRAIN_ORIGIN="${{ steps.urls.outputs.brain_url }}"
           DEPLOY_PROJECT="${{ steps.config.outputs.project_id }}"
           source scripts/deploy/maintenance-gate.sh
           PRE_JOB_SNAPSHOT="${RUNNER_TEMP}/pre-maintenance-job.json"
@@ -595,6 +596,7 @@ jobs:
 
             python3 scripts/deploy/verify-cloud-run.py drained "$PRE_JOB_JSON" "$PRE_EXECS_JSON"
             python3 scripts/deploy/verify-cloud-run.py local-secrets "$PRE_JOB_JSON"
+            python3 scripts/deploy/verify-cloud-run.py job-config "$PRE_JOB_JSON" "$BRAIN_ORIGIN"
             JOB_INITIAL_INSTALL="$(python3 - "${{ env.MAINTENANCE_JOB_NAME }}" "${{ steps.config.outputs.server_sa_email }}" "${PRE_JOB_JSON}" "${PRE_EXECS_JSON}" <<'PY'
           import json, os, re, sys
 
@@ -868,10 +870,11 @@ jobs:
         if: ${{ inputs.sync_maintenance_job != false && steps.config.outputs.run_dispatch_mode == 'cloud-tasks' }}
         run: |
           set -euo pipefail
+          BRAIN_ORIGIN="${{ steps.urls.outputs.brain_url }}"
           EXPECTED_IMAGE="${{ env.IMAGE }}@${{ env.PUSHED_DIGEST }}"
           JOB_SECRETS="DB_HOST=db-host:latest,DB_PORT=db-port:latest,DB_NAME=db-name:latest,DB_USERNAME=db-username:latest,DB_PASSWORD=db-password:latest"
           # Use gcloud custom delimiter (^|^) because SPRING_PROFILES_ACTIVE=prod,maintenance-job contains a comma.
-          JOB_ENV_VARS="^|^SPRING_PROFILES_ACTIVE=prod,maintenance-job|GCS_PROJECT_ID=${{ steps.config.outputs.project_id }}|GCS_BUCKET=${{ steps.config.outputs.gcs_bucket }}|REDIS_SSL_ENABLED=false|RUN_DISPATCH_MODE=local-poll"
+          JOB_ENV_VARS="^|^SPRING_PROFILES_ACTIVE=prod,maintenance-job|GCS_PROJECT_ID=${{ steps.config.outputs.project_id }}|GCS_BUCKET=${{ steps.config.outputs.gcs_bucket }}|REDIS_SSL_ENABLED=false|RUN_DISPATCH_MODE=local-poll|BRAIN_BASE_URL=${BRAIN_ORIGIN}|BRAIN_AUTH_MODE=id-token|BRAIN_ID_TOKEN_AUDIENCE=${BRAIN_ORIGIN}"
           PRE_JOB_SNAPSHOT="${RUNNER_TEMP}/pre-maintenance-job.json"
           PREV_JOB_COMPATIBLE="${{ inputs.prev_job_schema_compatible }}"
           PREV_SERVING_REV="${{ steps.preflight.outputs.prev_serving_rev }}"
@@ -948,6 +951,7 @@ jobs:
             fi
 
             if ! python3 scripts/deploy/verify-cloud-run.py local-secrets "$(<"${PRE_JOB_SNAPSHOT}")" ||
+              ! python3 scripts/deploy/verify-cloud-run.py job-config "$(<"${PRE_JOB_SNAPSHOT}")" "$BRAIN_ORIGIN" ||
               ! RESTORE_CMD_JSON="$(python3 - "${PRE_JOB_SNAPSHOT}" <<'PY'
           import json, sys
 
@@ -1034,6 +1038,7 @@ jobs:
                 --project "${{ steps.config.outputs.project_id }}" \
                 --format='json')" && \
               python3 scripts/deploy/verify-cloud-run.py local-secrets "${RESTORED_JOB_JSON}" &&
+              python3 scripts/deploy/verify-cloud-run.py job-config "${RESTORED_JOB_JSON}" "$BRAIN_ORIGIN" &&
               python3 - "${RESTORE_CMD_JSON}" "${RESTORED_JOB_JSON}" "${{ env.MAINTENANCE_JOB_NAME }}" <<'PY'
           import json, sys
           expected = json.loads(sys.argv[1])
@@ -1119,13 +1124,14 @@ jobs:
           fi
 
           if ! python3 scripts/deploy/verify-cloud-run.py local-secrets "${JOB_JSON}" ||
+            ! python3 scripts/deploy/verify-cloud-run.py job-config "${JOB_JSON}" "$BRAIN_ORIGIN" require-brain ||
             ! python3 - "${{ env.MAINTENANCE_JOB_NAME }}" \
             "${EXPECTED_IMAGE}" \
             "${{ steps.config.outputs.server_sa_email }}" \
             "${{ steps.config.outputs.project_id }}" \
             "${{ steps.config.outputs.gcs_bucket }}" \
             "${{ steps.preflight.outputs.prev_job_generation }}" \
-            "${JOB_JSON}" "${BOOTSTRAP_PENDING}" <<'PY'
+            "${JOB_JSON}" "${BOOTSTRAP_PENDING}" "$BRAIN_ORIGIN" <<'PY'
           import json, os, sys
 
           job_name = sys.argv[1]
@@ -1136,6 +1142,7 @@ jobs:
           prev_gen_raw = sys.argv[6].strip()
           doc = json.loads(sys.argv[7])
           expected_bootstrap = sys.argv[8] == "true"
+          brain_origin = sys.argv[9]
 
           meta = doc.get("metadata") or {}
           bootstrap_label = (meta.get("labels") or {}).get("proovy-maintenance-bootstrap")
@@ -1214,6 +1221,9 @@ jobs:
               "GCS_BUCKET": gcs_bucket,
               "REDIS_SSL_ENABLED": "false",
               "RUN_DISPATCH_MODE": "local-poll",
+              "BRAIN_BASE_URL": brain_origin,
+              "BRAIN_AUTH_MODE": "id-token",
+              "BRAIN_ID_TOKEN_AUDIENCE": brain_origin,
           }
           expected_secret_env = {
               "DB_HOST": ("db-host", "latest"),
@@ -1259,6 +1269,7 @@ jobs:
       - name: Promote Server revision to 100% traffic and verify routing
         run: |
           set -euo pipefail
+          BRAIN_ORIGIN="${{ steps.urls.outputs.brain_url }}"
           REV_NAME="${{ steps.candidate.outputs.rev_name }}"
           PREV_SERVING_REV="${{ steps.preflight.outputs.prev_serving_rev }}"
           PREV_SERVICE_MIN="${{ steps.preflight.outputs.prev_service_min_scale }}"
@@ -1378,6 +1389,7 @@ jobs:
             if [[ "${ON_PREV}" == "true" && "${PREV_JOB_COMPATIBLE}" == "true" && -f "${PRE_JOB_SNAPSHOT}" ]]; then
               echo "Service converged on ${PREV_SERVING_REV} and prev_job_schema_compatible=true; attempting full-template verified Maintenance Job restoration."
               if python3 scripts/deploy/verify-cloud-run.py local-secrets "$(<"${PRE_JOB_SNAPSHOT}")" &&
+                python3 scripts/deploy/verify-cloud-run.py job-config "$(<"${PRE_JOB_SNAPSHOT}")" "$BRAIN_ORIGIN" &&
                 RESTORE_CMD_JSON="$(python3 - "${PRE_JOB_SNAPSHOT}" <<'PY'
           import json, sys
           doc = json.loads(open(sys.argv[1], encoding="utf-8").read())
@@ -1440,6 +1452,7 @@ jobs:
                     --project "${{ steps.config.outputs.project_id }}" \
                     --format='json')" && \
                   python3 scripts/deploy/verify-cloud-run.py local-secrets "${RESTORED_JOB_JSON}" &&
+                  python3 scripts/deploy/verify-cloud-run.py job-config "${RESTORED_JOB_JSON}" "$BRAIN_ORIGIN" &&
                   python3 - "${RESTORE_CMD_JSON}" "${RESTORED_JOB_JSON}" "${{ env.MAINTENANCE_JOB_NAME }}" <<'PY'
           import json, sys
           expected, doc, job_name = json.loads(sys.argv[1]), json.loads(sys.argv[2]), sys.argv[3]

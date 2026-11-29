@@ -2,6 +2,7 @@ package com.proovy.global.maintenance;
 
 import com.proovy.domain.asset.service.AssetsService;
 import com.proovy.domain.credit.service.CreditBalanceService;
+import com.proovy.domain.run.dispatch.RunRuntimeCleanupService;
 import com.proovy.domain.user.service.SubscriptionService;
 import com.proovy.global.infra.thumbnail.ThumbnailService;
 import lombok.extern.slf4j.Slf4j;
@@ -11,10 +12,13 @@ import org.springframework.boot.ApplicationRunner;
 import org.springframework.boot.ExitCodeGenerator;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
+import org.springframework.context.annotation.DependsOn;
 import org.springframework.context.annotation.Profile;
 import org.springframework.stereotype.Component;
 
+import java.time.Clock;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
@@ -27,12 +31,13 @@ import java.util.function.LongSupplier;
  * 즉시 종료({@code Exit 0})하는 Cloud Run Job 전용 유지보수 진입점.
  *
  * <p>저빈도 청소·영속 썸네일 재개·OCR 타임아웃·구독 전환/갱신·일일 크레딧 잔여 만료 안전 스윕·
- * V12 예약 메타데이터 보존 정리만 담당하며, 공개 Server HTTP 엔드포인트를 깨우거나
+ * 영속 Brain 런타임 정리·V12 예약 메타데이터 보존 정리를 담당하며, 공개 Server HTTP 엔드포인트를 깨우거나
  * 3분 deadline의 긴급 run 디스패치 용도로 혼용하지 않는다.
  */
 @Slf4j
 @Component
 @Profile("maintenance-job")
+@DependsOn("brainRunClient")
 @ConditionalOnProperty(
         prefix = "proovy.maintenance.job",
         name = "enabled",
@@ -46,7 +51,9 @@ public class MaintenanceJobRunner implements ApplicationRunner, ExitCodeGenerato
     private final SubscriptionService subscriptionService;
     private final CreditBalanceService creditBalanceService;
     private final RunDispatchReservationRetentionService reservationRetentionService;
+    private final RunRuntimeCleanupService runtimeCleanupService;
     private final MaintenanceJobProperties properties;
+    private final Clock clock;
     private final LongSupplier nanoTimeSupplier;
 
     private final AtomicInteger exitCode = new AtomicInteger(0);
@@ -58,28 +65,10 @@ public class MaintenanceJobRunner implements ApplicationRunner, ExitCodeGenerato
                                 SubscriptionService subscriptionService,
                                 CreditBalanceService creditBalanceService,
                                 RunDispatchReservationRetentionService reservationRetentionService,
+                                RunRuntimeCleanupService runtimeCleanupService,
                                 MaintenanceJobProperties properties) {
         this(assetsService, thumbnailService, subscriptionService, creditBalanceService,
-                reservationRetentionService, properties, System::nanoTime);
-    }
-
-    MaintenanceJobRunner(AssetsService assetsService,
-                         ThumbnailService thumbnailService,
-                         SubscriptionService subscriptionService,
-                         CreditBalanceService creditBalanceService,
-                         MaintenanceJobProperties properties) {
-        this(assetsService, thumbnailService, subscriptionService, creditBalanceService,
-                null, properties, System::nanoTime);
-    }
-
-    MaintenanceJobRunner(AssetsService assetsService,
-                         ThumbnailService thumbnailService,
-                         SubscriptionService subscriptionService,
-                         CreditBalanceService creditBalanceService,
-                         MaintenanceJobProperties properties,
-                         LongSupplier nanoTimeSupplier) {
-        this(assetsService, thumbnailService, subscriptionService, creditBalanceService,
-                null, properties, nanoTimeSupplier);
+                reservationRetentionService, runtimeCleanupService, properties, Clock.systemUTC(), System::nanoTime);
     }
 
     MaintenanceJobRunner(AssetsService assetsService,
@@ -87,14 +76,18 @@ public class MaintenanceJobRunner implements ApplicationRunner, ExitCodeGenerato
                          SubscriptionService subscriptionService,
                          CreditBalanceService creditBalanceService,
                          RunDispatchReservationRetentionService reservationRetentionService,
+                         RunRuntimeCleanupService runtimeCleanupService,
                          MaintenanceJobProperties properties,
+                         Clock clock,
                          LongSupplier nanoTimeSupplier) {
         this.assetsService = assetsService;
         this.thumbnailService = thumbnailService;
         this.subscriptionService = subscriptionService;
         this.creditBalanceService = creditBalanceService;
         this.reservationRetentionService = reservationRetentionService;
+        this.runtimeCleanupService = runtimeCleanupService;
         this.properties = properties;
+        this.clock = clock;
         this.nanoTimeSupplier = nanoTimeSupplier != null ? nanoTimeSupplier : System::nanoTime;
     }
 
@@ -102,6 +95,7 @@ public class MaintenanceJobRunner implements ApplicationRunner, ExitCodeGenerato
             int exitCode,
             long durationMs,
             int thumbnailJobsProcessed,
+            int runtimeCleanupsCompleted,
             int planTransitionsProcessed,
             int autoRenewalsProcessed,
             int dailyCreditsReset,
@@ -161,6 +155,9 @@ public class MaintenanceJobRunner implements ApplicationRunner, ExitCodeGenerato
         } else {
             skippedSteps.add("thumbnail-jobs");
         }
+
+        int runtimeCleanupsCompleted = drainRuntimeCleanups(
+                overallDeadlineNanos, completedSteps, deferredSteps, skippedSteps, failedSteps);
 
         // 2. 업로드 실패·만료 PENDING·staging·미귀속 턴 첨부·outbox·영속 커서 고아 GCS 대조 (단일 절대 예산 공유)
         long storageBudget = remainingBudgetMs(overallDeadlineNanos, properties.getReconcileTimeBudgetMs());
@@ -302,6 +299,7 @@ public class MaintenanceJobRunner implements ApplicationRunner, ExitCodeGenerato
                 code,
                 durationMs,
                 thumbnailJobsProcessed,
+                runtimeCleanupsCompleted,
                 planTransitionsProcessed,
                 autoRenewalsProcessed,
                 dailyCreditsReset,
@@ -313,9 +311,36 @@ public class MaintenanceJobRunner implements ApplicationRunner, ExitCodeGenerato
         lastReport.set(report);
         exitCode.set(code);
 
-        log.info("[MaintenanceJob] 단일 유지보수 실행 종료 - exitCode={}, durationMs={}, completed={}, deferred={}, skipped={}, failed={}",
-                code, durationMs, completedSteps, deferredSteps, skippedSteps, failedSteps);
+        log.info("[MaintenanceJob] 단일 유지보수 실행 종료 - exitCode={}, durationMs={}, runtimeCleanupsCompleted={}, completed={}, deferred={}, skipped={}, failed={}",
+                code, durationMs, runtimeCleanupsCompleted, completedSteps, deferredSteps, skippedSteps, failedSteps);
         return report;
+    }
+
+    private int drainRuntimeCleanups(long overallDeadlineNanos, List<String> completedSteps,
+                                     List<String> deferredSteps, List<String> skippedSteps, List<String> failedSteps) {
+        String step = "run-runtime-cleanup";
+        Instant wallStart = clock.instant();
+        long stageStart = nanoTimeSupplier.getAsLong();
+        long allowedNanos = Math.min(overallDeadlineNanos - stageStart,
+                TimeUnit.MILLISECONDS.toNanos(properties.getRuntimeCleanupTimeBudgetMs()));
+        if (allowedNanos <= 0L) {
+            skippedSteps.add(step);
+            return 0;
+        }
+
+        Instant deadline = wallStart.plusNanos(allowedNanos);
+        try {
+            int completed = runtimeCleanupService.drainDueCleanups(properties.getRuntimeCleanupBatchSize(), deadline);
+            completedSteps.add(step);
+            if (nanoTimeSupplier.getAsLong() - stageStart >= allowedNanos || !clock.instant().isBefore(deadline)) {
+                deferredSteps.add(step);
+            }
+            return completed;
+        } catch (Exception e) {
+            failedSteps.add(step);
+            log.error("[MaintenanceJob] Brain 런타임 정리 실패: {}", e.getMessage(), e);
+            return 0;
+        }
     }
 
     private boolean isStageOverBudget(String stepName, long stageStartNanos, long stageBudgetMs) {

@@ -73,6 +73,42 @@ def local_secrets(job):
                     )
 
 
+def job_config(job, origin, *, require_brain):
+    if not re.fullmatch(r"https://[A-Za-z0-9.-]+", origin):
+        raise ValueError("Expected a canonical HTTPS Brain origin")
+    expected = {
+        "BRAIN_BASE_URL": origin,
+        "BRAIN_AUTH_MODE": "id-token",
+        "BRAIN_ID_TOKEN_AUDIENCE": origin,
+    }
+    (container,) = job["spec"]["template"]["spec"]["template"]["spec"]["containers"]
+    env = container.get("env", [])
+    secret_entries = [entry for entry in env if "valueFrom" in entry]
+    skeleton = container.get("image") == "us-docker.pkg.dev/cloudrun/container/hello"
+    if secret_entries or not skeleton:
+        db_secrets = {
+            f"DB_{key}": f"db-{key.lower()}"
+            for key in ("HOST", "PORT", "NAME", "USERNAME", "PASSWORD")
+        }
+        references = {
+            entry["name"]: entry["valueFrom"]["secretKeyRef"]["name"]
+            for entry in secret_entries
+        }
+        if len(secret_entries) != len(db_secrets) or references != db_secrets:
+            raise ValueError("Maintenance Job must reference only its five DB Secrets")
+    entries = [entry for entry in env if entry.get("name") in expected]
+    if not entries and not require_brain:
+        return
+    if (
+        len(entries) != len(expected)
+        or any("valueFrom" in entry for entry in entries)
+        or {entry["name"]: entry.get("value") for entry in entries} != expected
+    ):
+        raise ValueError(
+            "Maintenance Job Brain configuration must match the canonical ID-token origin"
+        )
+
+
 def converged(service, revision):
     def routes_to(traffic, *, desired):
         if not isinstance(traffic, list) or not traffic:
@@ -117,6 +153,10 @@ if __name__ == "__main__":
             )
         elif operation == "local-secrets":
             local_secrets(json.loads(raw))
+        elif operation == "job-config":
+            job_config(
+                json.loads(raw), args[0], require_brain=args[1:] == ["require-brain"]
+            )
         elif operation == "converged":
             converged(json.loads(raw), args[0])
         elif operation == "paused":

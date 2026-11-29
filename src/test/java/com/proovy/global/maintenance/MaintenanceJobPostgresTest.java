@@ -1,5 +1,7 @@
 package com.proovy.global.maintenance;
 
+import static com.proovy.domain.run.brain.InternalRunContract.CONTRACT_VERSION;
+import static com.proovy.domain.run.brain.InternalRunContract.SOURCE_CONTRACT_VERSION;
 import static com.proovy.support.db.ProductRows.ALICE;
 import static com.proovy.support.db.ProductRows.ALICE_NOTE;
 import static com.proovy.support.db.ProductRows.BOB;
@@ -15,6 +17,7 @@ import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import com.proovy.ProovyApiApplication;
 import com.proovy.domain.asset.dto.request.UploadUrlRequest;
 import com.proovy.domain.asset.entity.Asset;
@@ -35,6 +38,13 @@ import com.proovy.domain.conversation.repository.TurnAttachmentRepository;
 import com.proovy.domain.credit.entity.CreditBalance;
 import com.proovy.domain.credit.repository.CreditBalanceRepository;
 import com.proovy.domain.credit.service.CreditBalanceService;
+import com.proovy.domain.run.brain.CleanupOutcome;
+import com.proovy.domain.run.brain.RunRecordState;
+import com.proovy.domain.run.brain.RunStatusResponse;
+import com.proovy.domain.run.brain.RuntimeCleanupRequest;
+import com.proovy.domain.run.brain.RuntimeCleanupResponse;
+import com.proovy.domain.run.brain.StoredTerminal;
+import com.proovy.domain.run.brain.StoredTerminalType;
 import com.proovy.domain.run.coordinator.RunCoordinator;
 import com.proovy.domain.user.entity.PlanType;
 import com.proovy.domain.user.entity.User;
@@ -43,6 +53,7 @@ import com.proovy.domain.user.repository.UserPlanRepository;
 import com.proovy.domain.user.repository.UserRepository;
 import com.proovy.domain.user.service.SubscriptionService;
 import com.proovy.global.exception.BusinessException;
+import com.proovy.global.infra.brain.BrainRunClient;
 import com.proovy.global.infra.gcs.GcsService;
 import com.proovy.global.infra.thumbnail.ThumbnailService;
 import com.proovy.global.response.ErrorCode;
@@ -58,6 +69,7 @@ import java.sql.Timestamp;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDateTime;
+import java.time.OffsetDateTime;
 import java.time.ZoneId;
 import java.util.List;
 import java.util.Optional;
@@ -67,6 +79,7 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.Callable;
 import org.apache.pdfbox.pdmodel.PDDocument;
 import org.apache.pdfbox.pdmodel.PDPage;
+import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Tag;
@@ -92,6 +105,7 @@ import org.springframework.transaction.support.TransactionSynchronization;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.web.context.WebApplicationContext;
+import reactor.core.publisher.Mono;
 
 /**
  * Task 2.39 PostgreSQL 통합 검증:
@@ -104,7 +118,7 @@ import org.springframework.web.context.WebApplicationContext;
 @Tag("postgres")
 @ActiveProfiles({"test", "maintenance-job"})
 @SpringBootTest(
-        classes = {ProovyApiApplication.class, MaintenanceJobPostgresTest.StubGcsConfig.class},
+        classes = {ProovyApiApplication.class, MaintenanceJobPostgresTest.StubJobDependencies.class},
         webEnvironment = SpringBootTest.WebEnvironment.NONE,
         properties = {
                 "gcs.project-id=proovy-test",
@@ -121,7 +135,16 @@ class MaintenanceJobPostgresTest {
 
     @BeforeAll
     static void setUp() {
-        db = PostgresTestDatabase.createMigrated();
+        db = PostgresTestDatabase.createEmpty();
+        var flyway = Flyway.configure()
+                .dataSource(db.jdbcUrl(), PostgresTestDatabase.adminUser(), PostgresTestDatabase.adminPassword())
+                .locations("classpath:db/migration")
+                .target("11")
+                .load();
+        flyway.migrate();
+        assertThat(flyway.info().current().getVersion().getVersion()).isEqualTo("11");
+        assertThat(db.flyway(PostgresTestDatabase.adminUser(), PostgresTestDatabase.adminPassword())
+                .migrate().migrationsExecuted).isEqualTo(3);
         db.runScript("db/seed/product-seed.sql");
     }
 
@@ -160,10 +183,12 @@ class MaintenanceJobPostgresTest {
     @Autowired JdbcTemplate jdbcTemplate;
     @PersistenceContext EntityManager entityManager;
     @Autowired GcsService gcsService;
+    @Autowired BrainRunClient brainRunClient;
 
     @org.junit.jupiter.api.BeforeEach
-    void resetDefaultGcsStub() {
-        org.mockito.Mockito.reset(gcsService);
+    void resetJobStubs() {
+        org.mockito.Mockito.reset(gcsService, brainRunClient);
+        when(brainRunClient.cleanup(any())).thenReturn(Mono.empty());
         when(gcsService.listObjectsPage(anyString(), any(), org.mockito.ArgumentMatchers.anyInt()))
                 .thenReturn(new GcsService.ListedBlobPage(List.of(), null));
     }
@@ -174,7 +199,13 @@ class MaintenanceJobPostgresTest {
         assertThat(applicationContext.getBeansOfType(InProcessMaintenanceSchedulers.class)).isEmpty();
         assertThat(applicationContext.getBeansOfType(RunCoordinator.class)).isEmpty();
 
-        // 기동 시 ApplicationRunner로 1회 실행되어 Exit 0을 기록한다 (pre-V12 DB에서는 7단계가 skipped로 투명 보고)
+        assertThat(applicationContext.getEnvironment().getProperty("proovy.run.dispatch.mode"))
+                .isEqualTo("local-poll");
+        assertThat(jdbcTemplate.queryForList("""
+                SELECT version FROM flyway_schema_history
+                WHERE version IN ('11', '12', '12.1', '13') AND success
+                ORDER BY installed_rank
+                """, String.class)).containsExactly("11", "12", "12.1", "13");
         assertThat(maintenanceJobRunner.getExitCode()).isZero();
         MaintenanceJobRunner.MaintenanceRunReport firstReport = maintenanceJobRunner.getLastReport();
         assertThat(firstReport).isNotNull();
@@ -182,12 +213,14 @@ class MaintenanceJobPostgresTest {
         assertThat(firstReport.failedSteps()).isEmpty();
         assertThat(firstReport.completedSteps()).containsExactly(
                 "thumbnail-jobs",
+                "run-runtime-cleanup",
                 "storage-cleanup-and-reconcile",
                 "ocr-timeout",
                 "subscription-plan-transitions",
                 "subscription-auto-renewals",
-                "daily-credit-safety-sweep");
-        assertThat(firstReport.skippedSteps()).containsExactly("dispatch-reservation-retention");
+                "daily-credit-safety-sweep",
+                "dispatch-reservation-retention");
+        assertThat(firstReport.skippedSteps()).isEmpty();
 
         // 2회 재실행해도 멱등하게 Exit 0으로 완료된다
         MaintenanceJobRunner.MaintenanceRunReport secondReport = maintenanceJobRunner.executeMaintenancePass();
@@ -196,10 +229,69 @@ class MaintenanceJobPostgresTest {
     }
 
     @Test
+    void noWebJobDrainsDueCleanupAndPreservesUnprovenAndFutureRows() {
+        UUID terminalId = UUID.randomUUID();
+        UUID retiredId = UUID.randomUUID();
+        UUID futureId = UUID.randomUUID();
+        String fence = "retired-job-fence";
+        var terminalRequest = RuntimeCleanupRequest.of(terminalId.toString());
+        var retiredRequest = RuntimeCleanupRequest.of(retiredId.toString());
+        when(brainRunClient.cleanup(terminalRequest)).thenReturn(Mono.just(new RuntimeCleanupResponse(
+                CONTRACT_VERSION, terminalId.toString(), CleanupOutcome.CLEANED, RunRecordState.ABSENT)));
+        when(brainRunClient.status(any(), any())).thenReturn(Mono.just(new RunStatusResponse(
+                CONTRACT_VERSION, retiredId.toString(), RunRecordState.ABSENT, null, null, null, null)));
+
+        try {
+            jdbcTemplate.update("INSERT INTO run_runtime_cleanup_outbox (run_id, available_at) VALUES (?, 'epoch')",
+                    terminalId);
+            jdbcTemplate.update("""
+                    INSERT INTO run_runtime_cleanup_outbox
+                        (run_id, source_terminal, request_deadline_at, attempt, fence_token, available_at)
+                    VALUES (?, FALSE, 'epoch', 2, ?, 'epoch')
+                    """, retiredId, fence);
+            jdbcTemplate.update("""
+                    INSERT INTO run_runtime_cleanup_outbox (run_id, available_at)
+                    VALUES (?, clock_timestamp() + interval '1 hour')
+                    """, futureId);
+
+            var firstPass = maintenanceJobRunner.executeMaintenancePass();
+            assertThat(firstPass.exitCode()).isZero();
+            assertThat(firstPass.runtimeCleanupsCompleted()).isEqualTo(1);
+            verify(brainRunClient, never()).cleanup(retiredRequest);
+            assertThat(jdbcTemplate.queryForObject("""
+                    SELECT last_error FROM run_runtime_cleanup_outbox WHERE run_id = ? AND completed_at IS NULL
+                    """, String.class, retiredId)).isEqualTo("RETIRED_TERMINAL_UNPROVEN");
+
+            var terminal = new StoredTerminal(SOURCE_CONTRACT_VERSION, retiredId.toString(), 2, fence,
+                    "test-terminal", OffsetDateTime.now(), StoredTerminalType.RUN_FAILED,
+                    JsonNodeFactory.instance.objectNode());
+            when(brainRunClient.status(any(), any())).thenReturn(Mono.just(new RunStatusResponse(
+                    CONTRACT_VERSION, retiredId.toString(), RunRecordState.TERMINAL, 2, fence, "a".repeat(64), terminal)));
+            when(brainRunClient.cleanup(retiredRequest)).thenReturn(Mono.just(new RuntimeCleanupResponse(
+                    CONTRACT_VERSION, retiredId.toString(), CleanupOutcome.NOOP, RunRecordState.ABSENT)));
+            jdbcTemplate.update("UPDATE run_runtime_cleanup_outbox SET available_at = 'epoch' WHERE run_id = ?", retiredId);
+
+            assertThat(maintenanceJobRunner.executeMaintenancePass().runtimeCleanupsCompleted()).isEqualTo(1);
+            assertThat(maintenanceJobRunner.executeMaintenancePass().runtimeCleanupsCompleted()).isZero();
+            assertThat(jdbcTemplate.queryForObject("""
+                    SELECT completed_at IS NOT NULL AND retired_terminal_stored_at IS NOT NULL AND retired_terminal IS NULL
+                    FROM run_runtime_cleanup_outbox WHERE run_id = ?
+                    """, Boolean.class, retiredId)).isTrue();
+            verify(brainRunClient).cleanup(terminalRequest);
+            verify(brainRunClient).cleanup(retiredRequest);
+            verify(brainRunClient, never()).cleanup(RuntimeCleanupRequest.of(futureId.toString()));
+            verify(brainRunClient, never()).stream(any());
+        } finally {
+            jdbcTemplate.update("DELETE FROM run_runtime_cleanup_outbox WHERE run_id IN (?, ?, ?)",
+                    terminalId, retiredId, futureId);
+        }
+    }
+
+    @Test
     void maintenanceJobEnabledFalseDisablesBothRunnerAndExitCoordinator() {
         String dbUrl = db.jdbcUrl() + (db.jdbcUrl().contains("?") ? "&sslmode=disable" : "?sslmode=disable");
         ConfigurableApplicationContext ctx = new SpringApplicationBuilder(
-                ProovyApiApplication.class, StubGcsConfig.class)
+                ProovyApiApplication.class, StubJobDependencies.class)
                 .run(
                         "--spring.profiles.active=prod,maintenance-job",
                         "--spring.datasource.url=" + dbUrl,
@@ -224,7 +316,7 @@ class MaintenanceJobPostgresTest {
     void standaloneProdMaintenanceJobProfileAutoClosesContextWithExitZeroWithoutWebServer() {
         String dbUrl = db.jdbcUrl() + (db.jdbcUrl().contains("?") ? "&sslmode=disable" : "?sslmode=disable");
         ConfigurableApplicationContext jobContext = new SpringApplicationBuilder(
-                ProovyApiApplication.class, StubGcsConfig.class)
+                ProovyApiApplication.class, StubJobDependencies.class)
                 .run(
                         "--spring.profiles.active=prod,maintenance-job",
                         "--spring.datasource.url=" + dbUrl,
@@ -246,7 +338,7 @@ class MaintenanceJobPostgresTest {
     @Test
     void inProcessSchedulerSwitchDisablesScheduledBeanWhenFalse() {
         ConfigurableApplicationContext ctx = new SpringApplicationBuilder(
-                ProovyApiApplication.class, StubGcsConfig.class)
+                ProovyApiApplication.class, StubJobDependencies.class)
                 .web(WebApplicationType.NONE)
                 .run(
                         "--spring.profiles.active=test",
@@ -1032,32 +1124,6 @@ class MaintenanceJobPostgresTest {
 
     @Test
     void boundedV12ReservationRetentionPrunesEligibleRowsOnlyAndHonorsBatchCap() {
-        // V12 run_dispatch_reservations 실제 DDL 적용 후 bounded 보존 정리 규칙 검증
-        jdbcTemplate.execute("""
-                CREATE TABLE IF NOT EXISTS run_dispatch_reservations (
-                    reservation_id      UUID         PRIMARY KEY,
-                    operation           VARCHAR(20)  NOT NULL
-                        CONSTRAINT ck_rdr_operation CHECK (operation IN ('ADMIT_RUN', 'CANCEL_RUN')),
-                    binding_key         VARCHAR(128) NOT NULL
-                        CONSTRAINT ck_rdr_binding_key CHECK (length(binding_key) BETWEEN 1 AND 128),
-                    user_id             BIGINT       NOT NULL,
-                    run_id              UUID         NOT NULL,
-                    request_fingerprint VARCHAR(64)
-                        CONSTRAINT ck_rdr_fingerprint CHECK (request_fingerprint IS NULL OR request_fingerprint ~ '^[0-9a-f]{64}$'),
-                    generation          INTEGER      NOT NULL
-                        CONSTRAINT ck_rdr_generation CHECK (generation >= 1),
-                    state               VARCHAR(20)  NOT NULL
-                        CONSTRAINT ck_rdr_state CHECK (state IN ('OPEN', 'COMMITTED', 'CLOSED')),
-                    task_name           VARCHAR(512) NOT NULL
-                        CONSTRAINT ck_rdr_task_name CHECK (length(task_name) BETWEEN 1 AND 512),
-                    wake_proven_at      TIMESTAMPTZ,
-                    commit_expires_at   TIMESTAMPTZ  NOT NULL,
-                    created_at          TIMESTAMPTZ  NOT NULL DEFAULT now(),
-                    updated_at          TIMESTAMPTZ  NOT NULL DEFAULT now(),
-                    CONSTRAINT uq_rdr_op_binding UNIQUE (operation, binding_key)
-                )
-                """);
-
         Instant now = Instant.now();
         Timestamp old48h = Timestamp.from(now.minus(Duration.ofHours(48)));
         Timestamp recent1h = Timestamp.from(now.minus(Duration.ofHours(1)));
@@ -1076,6 +1142,7 @@ class MaintenanceJobPostgresTest {
         UUID recentCompletedCommittedResId = UUID.randomUUID();
         UUID oldCompletedCommittedResId = UUID.randomUUID();
         UUID oldCanceledCommittedResId = UUID.randomUUID();
+        UUID oldClosedForRunner = UUID.randomUUID();
 
         java.util.List<UUID> createdMsgIds = new java.util.ArrayList<>();
         try {
@@ -1116,7 +1183,6 @@ class MaintenanceJobPostgresTest {
                     openResId, recentClosedResId, activeCommittedResId, recentCompletedCommittedResId);
 
             // 3차 검증: V12 테이블이 존재할 때 MaintenanceJobRunner는 해당 단계를 skipped가 아닌 completedSteps에 기록한다
-            UUID oldClosedForRunner = UUID.randomUUID();
             insertReservationRow(oldClosedForRunner, "ADMIT_RUN", "k-closed-runner", UUID.randomUUID(), "CLOSED", old48h, old48h);
             MaintenanceJobRunner.MaintenanceRunReport runnerReport = maintenanceJobRunner.executeMaintenancePass();
             assertThat(runnerReport.exitCode()).isZero();
@@ -1124,8 +1190,13 @@ class MaintenanceJobPostgresTest {
             assertThat(runnerReport.skippedSteps()).doesNotContain("dispatch-reservation-retention");
             assertThat(runnerReport.reservationsPruned()).isEqualTo(1);
         } finally {
-            jdbcTemplate.execute("DROP TABLE IF EXISTS run_dispatch_reservations");
+            jdbcTemplate.update("""
+                    DELETE FROM run_dispatch_reservations WHERE reservation_id IN (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """, openResId, recentClosedResId, oldClosed1, oldClosed2, oldClosed3, activeCommittedResId,
+                    recentCompletedCommittedResId, oldCompletedCommittedResId, oldCanceledCommittedResId, oldClosedForRunner);
             jdbcTemplate.update("DELETE FROM ai_runs WHERE run_id IN (?, ?, ?, ?)",
+                    activeRunId, recentCompletedRunId, oldCompletedRunId, oldCanceledRunId);
+            jdbcTemplate.update("DELETE FROM run_runtime_cleanup_outbox WHERE run_id IN (?, ?, ?, ?)",
                     activeRunId, recentCompletedRunId, oldCompletedRunId, oldCanceledRunId);
             for (UUID msgId : createdMsgIds) {
                 jdbcTemplate.update("DELETE FROM chat_messages WHERE message_id = ?", msgId);
@@ -1594,23 +1665,6 @@ class MaintenanceJobPostgresTest {
     void retentionPruneTimesOutOnPostgresTableLock() throws Exception {
         var executor = Executors.newSingleThreadExecutor();
         try {
-            jdbcTemplate.execute("""
-                    CREATE TABLE IF NOT EXISTS run_dispatch_reservations (
-                        reservation_id UUID PRIMARY KEY,
-                        operation VARCHAR(20) NOT NULL,
-                        binding_key VARCHAR(128) NOT NULL,
-                        user_id BIGINT NOT NULL,
-                        run_id UUID NOT NULL,
-                        request_fingerprint VARCHAR(64),
-                        generation INTEGER NOT NULL,
-                        state VARCHAR(20) NOT NULL,
-                        task_name VARCHAR(512) NOT NULL,
-                        wake_proven_at TIMESTAMPTZ,
-                        commit_expires_at TIMESTAMPTZ NOT NULL,
-                        created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-                        updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
-                    )
-                    """);
             try (var connection = db.connect(); var lock = connection.createStatement()) {
                 connection.setAutoCommit(false);
                 lock.execute("LOCK TABLE run_dispatch_reservations IN ACCESS EXCLUSIVE MODE");
@@ -1624,7 +1678,6 @@ class MaintenanceJobPostgresTest {
             }
         } finally {
             executor.shutdownNow();
-            jdbcTemplate.execute("DROP TABLE IF EXISTS run_dispatch_reservations");
         }
     }
 
@@ -2076,7 +2129,12 @@ class MaintenanceJobPostgresTest {
     }
 
     @Configuration
-    static class StubGcsConfig {
+    static class StubJobDependencies {
+        @Bean
+        BrainRunClient brainRunClient() {
+            return mock(BrainRunClient.class);
+        }
+
         @Bean
         @Primary
         GcsService stubGcsService() {

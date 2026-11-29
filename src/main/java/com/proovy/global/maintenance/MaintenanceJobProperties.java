@@ -17,6 +17,9 @@ public class MaintenanceJobProperties {
     /** 단일 유지보수 Job 실행의 전체 상한 시간 예산(ms). */
     private long totalTimeBudgetMs = 120_000L;
 
+    private int runtimeCleanupBatchSize = 100;
+    private long runtimeCleanupTimeBudgetMs = 30_000L;
+
     /** 스토리지 하위 정리(만료 PENDING·FAILED·staging·outbox) 배치당 최대 행 수. */
     private int storageBatchSize = 100;
 

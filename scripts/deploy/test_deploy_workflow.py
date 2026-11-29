@@ -32,6 +32,7 @@ ENV = {
     "PUSHED_DIGEST": "sha256:candidate",
 }
 PROJECT = "fixture-project"
+BRAIN_ORIGIN = "https://fixture-private-brain.run.app"
 ACCOUNT = f"server@{PROJECT}.iam.gserviceaccount.com"
 QUEUE_PATH = f"projects/{PROJECT}/locations/{ENV['GCP_REGION']}/queues/dispatch"
 SKELETON = "us-docker.pkg.dev/cloudrun/container/hello"
@@ -85,7 +86,7 @@ def service(
     }
 
 
-def job(image=OLD_IMAGE, *, alias=None):
+def job(image=OLD_IMAGE, *, alias=None, brain_origin=None):
     plain = {
         "SPRING_PROFILES_ACTIVE": "prod,maintenance-job",
         "GCS_PROJECT_ID": PROJECT,
@@ -93,6 +94,12 @@ def job(image=OLD_IMAGE, *, alias=None):
         "REDIS_SSL_ENABLED": "false",
         "RUN_DISPATCH_MODE": "local-poll",
     }
+    if brain_origin is not None:
+        plain.update(
+            BRAIN_BASE_URL=brain_origin,
+            BRAIN_AUTH_MODE="id-token",
+            BRAIN_ID_TOKEN_AUDIENCE=brain_origin,
+        )
     env = [{"name": name, "value": value} for name, value in plain.items()]
     for name in ("HOST", "PORT", "NAME", "USERNAME", "PASSWORD"):
         env.append(
@@ -196,6 +203,7 @@ class DeployWorkflowTest(unittest.TestCase):
                     "gcs_bucket": "fixture-assets",
                 }.items()
             },
+            "steps.urls.outputs.brain_url": BRAIN_ORIGIN,
             "steps.preflight.outputs.prev_job_generation": "8",
             "steps.preflight.outputs.prev_serving_rev": "previous",
             "steps.preflight.outputs.prev_service_min_scale": "1",
@@ -388,7 +396,7 @@ class DeployWorkflowTest(unittest.TestCase):
         self.expressions["env.PUSHED_DIGEST"] = digest
         self.expressions["inputs.prev_job_schema_compatible"] = "false"
         skeleton = job(SKELETON)
-        committed = job(f"{ENV['IMAGE']}@{digest}")
+        committed = job(f"{ENV['IMAGE']}@{digest}", brain_origin=BRAIN_ORIGIN)
         committed["metadata"]["labels"] = {"proovy-maintenance-bootstrap": "pending"}
         self.replies["run jobs describe"] = [skeleton, skeleton, committed]
         self.replies["scheduler jobs describe"] = ["NOT_FOUND"]
@@ -432,7 +440,7 @@ class DeployWorkflowTest(unittest.TestCase):
         self.assertFalse(self.calls(JOB_WRITES))
 
         self.new_runner()
-        established = job(f"{ENV['IMAGE']}@{digest}")
+        established = job(f"{ENV['IMAGE']}@{digest}", brain_origin=BRAIN_ORIGIN)
         established["status"]["executionCount"] = 1
         self.replies["scheduler jobs describe"] = [{"state": "PAUSED"}]
         self.replies["run jobs describe"] = [committed, committed, established]
@@ -454,6 +462,115 @@ class DeployWorkflowTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.expressions["steps.preflight.outputs.job_initial_install"] = "true"
         self.assert_failed(self.run_step(SYNC))
+        self.assertFalse(self.calls(JOB_WRITES))
+
+    def test_job_sync_uses_canonical_brain_env_attached_sa_and_db_only_secrets(self):
+        candidate = job(
+            f"{ENV['IMAGE']}@{ENV['PUSHED_DIGEST']}", brain_origin=BRAIN_ORIGIN
+        )
+        self.replies["run jobs describe"] = [job(), candidate]
+
+        sync = self.run_step(SYNC)
+        self.assertEqual(sync.returncode, 0, sync.stdout + sync.stderr)
+        (update,) = self.calls(JOB_WRITES)
+        self.assertEqual(update[update.index("--service-account") + 1], ACCOUNT)
+        plain_env = update[update.index("--set-env-vars") + 1]
+        for expected in (
+            f"BRAIN_BASE_URL={BRAIN_ORIGIN}",
+            f"BRAIN_ID_TOKEN_AUDIENCE={BRAIN_ORIGIN}",
+            "BRAIN_AUTH_MODE=id-token",
+            "RUN_DISPATCH_MODE=local-poll",
+        ):
+            self.assertIn(expected, plain_env.split("|"))
+        self.assertEqual(
+            update[update.index("--set-secrets") + 1].split(","),
+            [
+                f"DB_{key}=db-{key.lower()}:latest"
+                for key in ("HOST", "PORT", "NAME", "USERNAME", "PASSWORD")
+            ],
+        )
+
+    def test_job_readback_incorrect_audience_restores_previous_plain_env(self):
+        previous = job(brain_origin=BRAIN_ORIGIN)
+        candidate = job(
+            f"{ENV['IMAGE']}@{ENV['PUSHED_DIGEST']}", brain_origin=BRAIN_ORIGIN
+        )
+        env = candidate["spec"]["template"]["spec"]["template"]["spec"]["containers"][
+            0
+        ]["env"]
+        for item in env:
+            if item["name"] == "BRAIN_ID_TOKEN_AUDIENCE":
+                item["value"] = "https://unmatched.run.app"
+        self.snapshot.write_text(json.dumps(previous))
+        self.replies["run jobs describe"] = [
+            previous,
+            candidate,
+            candidate,
+            candidate,
+            previous,
+        ]
+
+        result = self.run_step(SYNC)
+        self.assert_failed(result)
+        self.assertIn("canonical ID-token origin", result.stderr)
+        _, rollback = self.calls(JOB_WRITES)
+        self.assertIn(
+            f"BRAIN_ID_TOKEN_AUDIENCE={BRAIN_ORIGIN}",
+            rollback[rollback.index("--set-env-vars") + 1].split("|"),
+        )
+        self.assertIn(
+            "restored_and_verified_previous_template", self.summary.read_text()
+        )
+
+    def test_missing_brain_job_config_fails_but_legacy_snapshot_can_be_restored(self):
+        previous = job()
+        candidate = job(f"{ENV['IMAGE']}@{ENV['PUSHED_DIGEST']}")
+        self.replies["run jobs describe"] = [
+            previous,
+            candidate,
+            candidate,
+            candidate,
+            previous,
+        ]
+
+        result = self.run_step(SYNC)
+        self.assert_failed(result)
+        _, rollback = self.calls(JOB_WRITES)
+        self.assertNotIn("BRAIN_", rollback[rollback.index("--set-env-vars") + 1])
+        self.assertIn(
+            "restored_and_verified_previous_template", self.summary.read_text()
+        )
+
+    def test_promotion_rollback_rejects_snapshot_with_a_different_brain_origin(self):
+        self.snapshot.write_text(
+            json.dumps(job(brain_origin="https://unmatched.run.app"))
+        )
+        self.replies[TRAFFIC_WRITES] = ["lost response"]
+
+        result = self.run_step(PROMOTE)
+        self.assert_failed(result)
+        self.assertIn("canonical ID-token origin", result.stderr)
+        self.assertFalse(self.calls(JOB_WRITES))
+
+    def test_promotion_rollback_rejects_extra_secret_in_snapshot(self):
+        previous = job(brain_origin=BRAIN_ORIGIN)
+        env = previous["spec"]["template"]["spec"]["template"]["spec"]["containers"][0][
+            "env"
+        ]
+        env.append(
+            {
+                "name": "EXTRA",
+                "valueFrom": {
+                    "secretKeyRef": {"name": "extra-secret", "key": "latest"}
+                },
+            }
+        )
+        self.snapshot.write_text(json.dumps(previous))
+        self.replies[TRAFFIC_WRITES] = ["lost response"]
+
+        result = self.run_step(PROMOTE)
+        self.assert_failed(result)
+        self.assertIn("only its five DB Secrets", result.stderr)
         self.assertFalse(self.calls(JOB_WRITES))
 
     def test_preflight_rejects_remote_secret_alias(self):
