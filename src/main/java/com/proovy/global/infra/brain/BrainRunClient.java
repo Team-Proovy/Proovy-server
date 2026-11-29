@@ -40,6 +40,7 @@ import org.springframework.web.reactive.function.client.WebClientRequestExceptio
 import org.springframework.web.reactive.function.client.WebClientResponseException;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
+import reactor.core.publisher.Sinks;
 import reactor.core.scheduler.Schedulers;
 import reactor.netty.http.client.HttpClient;
 import reactor.netty.http.client.PrematureCloseException;
@@ -73,18 +74,39 @@ public class BrainRunClient {
             new ParameterizedTypeReference<>() {
             };
 
+    private record StreamSend(Instant deadline, Sinks.One<Boolean> sent) {
+    }
+
     private final WebClient webClient;
     private final BrainServiceCredentials credentials;
     private final BrainClientProperties properties;
     private final Clock clock;
 
     public BrainRunClient(BrainClientProperties properties, BrainServiceCredentials credentials, Clock clock) {
+        this(properties, credentials, clock, HttpClient.create());
+    }
+
+    BrainRunClient(BrainClientProperties properties, BrainServiceCredentials credentials, Clock clock,
+                   HttpClient transport) {
         this.properties = properties;
         this.credentials = credentials;
         this.clock = clock;
-        HttpClient httpClient = HttpClient.create()
+        HttpClient httpClient = transport
                 .option(ChannelOption.CONNECT_TIMEOUT_MILLIS, Math.toIntExact(properties.connectTimeout().toMillis()))
-                .followRedirect(false);
+                .followRedirect(false)
+                .disableRetry(true)
+                .doOnRequest((outbound, connection) -> {
+                    StreamSend send = outbound.currentContextView().getOrDefault(StreamSend.class, null);
+                    if (send != null && !clock.instant().isBefore(send.deadline())) {
+                        throw BrainCallException.of(RunOperation.STREAM, BrainFailureKind.DEADLINE_EXCEEDED);
+                    }
+                })
+                .doAfterRequest((outbound, connection) -> {
+                    StreamSend send = outbound.currentContextView().getOrDefault(StreamSend.class, null);
+                    if (send != null) {
+                        send.sent().tryEmitValue(true);
+                    }
+                });
         int maxBytes = Math.toIntExact(properties.maxResponseSize().toBytes());
         this.webClient = WebClient.builder()
                 .baseUrl(properties.baseUrl().toString())
@@ -120,6 +142,7 @@ public class BrainRunClient {
                         if (!clock.instant().isBefore(requestDeadline)) {
                             return Flux.error(BrainCallException.of(operation, BrainFailureKind.DEADLINE_EXCEEDED));
                         }
+                        StreamSend send = new StreamSend(requestDeadline, Sinks.one());
                         return webClient.post()
                                 .uri(RUNS + "/stream", request.runId())
                                 .headers(headers -> serviceHeaders(headers, token, MediaType.TEXT_EVENT_STREAM))
@@ -128,8 +151,11 @@ public class BrainRunClient {
                                 .exchangeToFlux(response -> response.statusCode().value() == 200
                                         ? sseBody(response)
                                         : BrainRunClient.<ServerSentEvent<String>>failure(operation, response).flux())
-                                .timeout(Mono.defer(() -> timeoutOrDeadline(properties.streamFirstFrameTimeout(),
-                                                streamBound, boundCapped)),
+                                .contextWrite(context -> context.put(StreamSend.class, send))
+                                .timeout(Mono.defer(() -> Mono.firstWithSignal(
+                                                timeoutOrDeadline(properties.streamFirstFrameTimeout(),
+                                                        streamBound, boundCapped),
+                                                awaitStreamSend(send))),
                                         frame -> timeoutOrDeadline(properties.streamIdleTimeout(), streamBound, boundCapped))
                                 .onErrorMap(error -> mapError(operation, error, streamBound, boundCapped.get()));
                     })
@@ -145,6 +171,14 @@ public class BrainRunClient {
                             : Mono.error(BrainCallException.of(operation,
                                     BrainFailureKind.STREAM_ENDED_WITHOUT_TERMINAL))));
         });
+    }
+
+    private Mono<Long> awaitStreamSend(StreamSend send) {
+        Duration remaining = Duration.between(clock.instant(), send.deadline());
+        return send.sent().asMono()
+                .timeout(remaining.isNegative() ? Duration.ZERO : remaining,
+                        Mono.error(BrainCallException.of(RunOperation.STREAM, BrainFailureKind.DEADLINE_EXCEEDED)))
+                .then(Mono.never());
     }
 
     /** record 상태와 저장 terminal 조회. 관찰 전용이다(일반 {@code request-timeout} 적용). */
@@ -407,6 +441,9 @@ public class BrainRunClient {
         }
         if (error instanceof WebClientRequestException request) {
             Throwable cause = request.getCause();
+            if (cause instanceof BrainCallException) {
+                return cause;
+            }
             return as.apply(cause instanceof ConnectException || cause instanceof ConnectTimeoutException
                     || cause instanceof UnknownHostException
                     ? BrainFailureKind.CONNECT_FAILED : BrainFailureKind.TRANSPORT_LOST);

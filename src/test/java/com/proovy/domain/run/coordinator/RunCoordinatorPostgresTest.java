@@ -34,9 +34,12 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BooleanSupplier;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
@@ -45,6 +48,7 @@ import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
@@ -52,6 +56,7 @@ import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
 import org.springframework.transaction.CannotCreateTransactionException;
 import org.springframework.transaction.support.TransactionTemplate;
+import org.springframework.transaction.support.DefaultTransactionStatus;
 
 /**
  * 실제 Postgres + 실제 {@code BrainRunClient} + loopback 가짜 Brain으로 coordinator(1.83)를 검사한다. 브라우저·SSE
@@ -546,6 +551,70 @@ class RunCoordinatorPostgresTest {
     }
 
     @Test
+    void wakeExpiresClaimCommittedAfterStopStarts() throws Exception {
+        coordinator.stop();
+        UUID runId = insertPendingRun(newUser(), Instant.now().plusSeconds(300));
+        var atCommit = new CountDownLatch(1);
+        var interruptedAtCommit = new AtomicBoolean();
+        var firstCommit = new AtomicBoolean(true);
+        var manager = new DataSourceTransactionManager(jdbc.getDataSource()) {
+            @Override
+            protected void doCommit(DefaultTransactionStatus status) {
+                boolean gated = firstCommit.getAndSet(false);
+                if (gated) {
+                    atCommit.countDown();
+                    try {
+                        new CountDownLatch(1).await(5, TimeUnit.SECONDS);
+                        throw new AssertionError("stop did not interrupt the committing wake");
+                    } catch (InterruptedException expected) {
+                        interruptedAtCommit.set(true);
+                    }
+                }
+                super.doCommit(status);
+                if (gated) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+        };
+        var isolatedClaims = new RunClaimStore(jdbc, new TransactionTemplate(manager));
+        var props = new RunCoordinatorProperties(
+                true, "commit-stop-test", 1,
+                new RunCoordinatorProperties.BrainCapacity(1, 1),
+                Duration.ofSeconds(10), Duration.ofSeconds(10), Duration.ofSeconds(90),
+                Duration.ofSeconds(10), Duration.ZERO,
+                new RunCoordinatorProperties.Redelivery(1, 1, Duration.ofMillis(100), Duration.ofMillis(500)),
+                new RunCoordinatorProperties.Recovery(Duration.ofSeconds(10), 1, 1),
+                Duration.ZERO, Duration.ofSeconds(3));
+        var metrics = new RunCoordinatorMetrics(new io.micrometer.core.instrument.simple.SimpleMeterRegistry());
+        var deps = new RunExecution.Dependencies(null, null, null, isolatedClaims, null, null, props, metrics,
+                "commit-stop-test", java.time.Clock.systemUTC());
+        var wakeCoordinator = new RunCoordinator(props, isolatedClaims, null, deps, metrics, false);
+        ExecutorService pool = Executors.newSingleThreadExecutor();
+        try {
+            wakeCoordinator.start();
+            Future<RunCoordinator.WakeExecutionOutcome> wake =
+                    pool.submit(() -> wakeCoordinator.executeSynchronouslyForWake(runId));
+            assertThat(atCommit.await(5, TimeUnit.SECONDS)).isTrue();
+            assertThat(runRow(runId).get("status")).isEqualTo("PENDING");
+            wakeCoordinator.stop();
+            assertThat(interruptedAtCommit).isTrue();
+            assertThat(wake.get(5, TimeUnit.SECONDS)).isEqualTo(RunCoordinator.WakeExecutionOutcome.NONTERMINAL_RETRY);
+            assertThat(runRow(runId)).containsEntry("status", "RUNNING").containsEntry("attempt", 1);
+            assertThat(wakeCoordinator.slotsInUse()).isZero();
+            assertThat(brain.deliveries()).noneMatch(delivery -> delivery.runId().equals(runId.toString()));
+            assertThat(claims.takeOverById(runId, "next-instance", Duration.ofSeconds(30))).isPresent();
+        } finally {
+            wakeCoordinator.stop();
+            pool.shutdownNow();
+            Map<String, Object> row = runRow(runId);
+            terminals.failByServer(runId, (int) row.get("attempt"), (String) row.get("fence_token"),
+                    RunFailureCode.INTERNAL_ERROR, true);
+            coordinator.start();
+            await(coordinator::isLeader);
+        }
+    }
+
+    @Test
     void stopDuringRealHikariConnectionWaitAbortsClaimWithZeroWritesAndBoundedPoolClose() throws Exception {
         // 별도 1-커넥션 HikariDataSource를 포화시켜 실제 HikariPool.getConnection() 대기 중 stop() 경합을 강제한다.
         // Spring 공용 coordinator가 PENDING run을 가로채지 않게 일시 중지 후 복원한다.
@@ -591,17 +660,9 @@ class RunCoordinatorPostgresTest {
 
             // 1) 유일한 Hikari 커넥션을 점유해 풀을 완전히 고갈시킨다.
             heldConnection = ds.getConnection();
-            java.util.concurrent.atomic.AtomicReference<Thread> wakeThread = new java.util.concurrent.atomic.AtomicReference<>();
-            Future<RunCoordinator.WakeExecutionOutcome> wakeFuture = pool.submit(() -> {
-                wakeThread.set(Thread.currentThread());
-                return isolatedCoordinator.executeSynchronouslyForWake(runId);
-            });
-
-            // wake 스레드가 실제 HikariPool.getConnection() 대기에 진입할 때까지 대기
-            await(() -> {
-                Thread t = wakeThread.get();
-                return t != null && (t.getState() == Thread.State.TIMED_WAITING || t.getState() == Thread.State.WAITING);
-            });
+            Future<RunCoordinator.WakeExecutionOutcome> wakeFuture =
+                    pool.submit(() -> isolatedCoordinator.executeSynchronouslyForWake(runId));
+            await(() -> ds.getHikariPoolMXBean().getThreadsAwaitingConnection() == 1);
 
             // 2) 연결 획득 대기 중 stop() 호출: 5s connectionTimeout을 기다리지 않고 shutdownTimeout(600ms) 안에 끝나야 한다.
             long stopStarted = System.nanoTime();

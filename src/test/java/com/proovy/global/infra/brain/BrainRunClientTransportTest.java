@@ -29,11 +29,14 @@ import java.net.URI;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
+import java.time.InstantSource;
 import java.time.ZoneOffset;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Collectors;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -41,6 +44,8 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.springframework.util.unit.DataSize;
 import reactor.core.Disposable;
+import reactor.netty.http.client.HttpClient;
+import reactor.netty.resources.ConnectionProvider;
 
 /** 가짜 Brain HTTP 서버로 인증 header·본문·오류 분류·timeout·취소를 검사한다. */
 class BrainRunClientTransportTest {
@@ -202,19 +207,73 @@ class BrainRunClientTransportTest {
     }
 
     @Test
+    void connectionReadyAtDeadlineSendsZeroPosts() {
+        Instant deadline = request.executionOptions().requestDeadlineAt().toInstant();
+        AtomicBoolean connected = new AtomicBoolean();
+        InstantSource time = () -> connected.get() ? deadline : deadline.minusSeconds(60);
+        BrainRunClient transportClient = new BrainRunClient(
+                properties(brain.baseUrl(), Duration.ofSeconds(5), Duration.ofMinutes(3)),
+                new SharedTokenCredentials(TOKEN), time.withZone(ZoneOffset.UTC),
+                HttpClient.newConnection().doOnConnected(connection -> connected.set(true)));
+        brain.handle(exchange -> write(openSse(exchange), frame(storedTerminal("status-terminal"))));
+
+        assertThatThrownBy(() -> transportClient.stream(request).blockLast(WAIT))
+                .isInstanceOfSatisfying(BrainCallException.class,
+                        error -> assertThat(error.kind()).isEqualTo(BrainFailureKind.DEADLINE_EXCEEDED));
+        assertThat(connected).isTrue();
+        assertThat(brain.received()).isEmpty();
+    }
+
+    @Test
+    void streamPoolWaitUsesDeadlineWithoutGrace() throws Exception {
+        var acquired = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var provider = ConnectionProvider.builder("stream-deadline-test").maxConnections(1)
+                .pendingAcquireTimeout(Duration.ofSeconds(8)).build();
+        brain.handle(exchange -> {
+            acquired.countDown();
+            release.await(10, TimeUnit.SECONDS);
+            respond(exchange, 200, InternalRunFixtures.load("operations/status-absent.json")
+                    .get("response").toString());
+        });
+        var streamClock = new AtomicReference<>(BEFORE_DEADLINE);
+        InstantSource time = () -> streamClock.get().instant();
+        BrainRunClient transportClient = new BrainRunClient(
+                properties(brain.baseUrl(), Duration.ofSeconds(8), Duration.ofMinutes(3)),
+                new SharedTokenCredentials(TOKEN), time.withZone(ZoneOffset.UTC), HttpClient.create(provider));
+        var held = transportClient.status(RunStatusQuery.of("run-441", 1, "fence-a1b2")).toFuture();
+        try {
+            assertThat(acquired.await(5, TimeUnit.SECONDS)).isTrue();
+            Instant deadline = request.executionOptions().requestDeadlineAt().toInstant();
+            streamClock.set(Clock.offset(Clock.systemUTC(),
+                    Duration.between(Instant.now(), deadline.minusSeconds(1))));
+            long started = System.nanoTime();
+            assertThatThrownBy(() -> transportClient.stream(request).blockLast(WAIT))
+                    .isInstanceOfSatisfying(BrainCallException.class,
+                            error -> assertThat(error.kind()).isEqualTo(BrainFailureKind.DEADLINE_EXCEEDED));
+            assertThat(Duration.ofNanos(System.nanoTime() - started)).isLessThan(Duration.ofSeconds(3));
+            assertThat(held.isDone()).isFalse();
+            assertThat(brain.received()).extracting(FakeBrainServer.Received::method).containsExactly("GET");
+        } finally {
+            release.countDown();
+            held.cancel(true);
+            provider.disposeLater().block(WAIT);
+        }
+    }
+
+    @Test
     @DisplayName("Slice C2 P1#2: request_deadline_at 전에 이미 연 stream은 stream-deadline-grace 안에서 수신을 계속 완료한다")
     void alreadyOpenedStreamContinuesReceivingIntoGraceWindow() throws Exception {
+        Instant deadline = request.executionOptions().requestDeadlineAt().toInstant();
+        AtomicBoolean posted = new AtomicBoolean();
+        InstantSource time = () -> posted.get() ? deadline.plusMillis(200) : deadline.minusSeconds(30);
         brain.handle(exchange -> {
+            posted.set(true);
             OutputStream out = openSse(exchange);
             write(out, frame(activity("activity.started", "r0:started")));
-            // request_deadline_at을 200ms 넘긴 시점(grace 600ms 안)에 terminal 전달
-            Thread.sleep(350);
             write(out, frame(storedTerminal("status-terminal")));
         });
-        Instant deadline = request.executionOptions().requestDeadlineAt().toInstant();
-        Clock beforeDeadline = Clock.offset(Clock.systemUTC(),
-                Duration.between(Instant.now(), deadline.minusMillis(150)));
-        List<SourceEvent> events = client(beforeDeadline, Duration.ofSeconds(2), Duration.ofMillis(700))
+        List<SourceEvent> events = client(time.withZone(ZoneOffset.UTC), Duration.ofSeconds(2), Duration.ofMillis(700))
                 .stream(request).collectList().block(WAIT);
         assertThat(events).extracting(SourceEvent::type)
                 .containsExactly(SourceEventType.ACTIVITY_STARTED, SourceEventType.RUN_COMPLETED);

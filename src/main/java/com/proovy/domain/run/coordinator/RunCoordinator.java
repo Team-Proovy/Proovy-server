@@ -213,6 +213,8 @@ public class RunCoordinator implements SmartLifecycle {
                     executionFinishMonitor.wait(Math.min(remMs, 50L));
                 }
             }
+            // A local poll claim can finish JDBC commit after shutdown begins too.
+            control.awaitTermination(remaining(deadline), TimeUnit.NANOSECONDS);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             workers.shutdownNow();
@@ -245,7 +247,6 @@ public class RunCoordinator implements SmartLifecycle {
             releaseThread.join(joinMs);
             if (releaseThread.isAlive()) {
                 releaseThread.interrupt();
-                releaseThread.join(50L);
                 log.warn("coordinator lease release timed out and interrupted within shutdown budget ({}ms)",
                         dbTimeout.toMillis());
             } else if (failure.get() != null) {
@@ -281,10 +282,16 @@ public class RunCoordinator implements SmartLifecycle {
             log.warn("skipping lease expiry: shutdown budget exhausted, runId={}", claim.runId());
             return;
         }
+        // Shutdown interrupted the claim thread. Allow this compensating write to use the remaining budget.
+        boolean interrupted = Thread.interrupted();
         try {
             claims.expireLeaseBounded(claim, owner, budget, this::isStopBudgetExhausted);
         } catch (RuntimeException e) {
             log.warn("lease expiry failed: runId={}, cause={}", claim.runId(), e.getClass().getSimpleName());
+        } finally {
+            if (interrupted) {
+                Thread.currentThread().interrupt();
+            }
         }
     }
 
@@ -532,16 +539,20 @@ public class RunCoordinator implements SmartLifecycle {
 
     private void launch(ClaimedRun claim, Mode mode) {
         RunExecution execution = new RunExecution(claim, mode, dependencies, this::finished);
+        boolean registered;
         synchronized (lifecycleLock) {
-            if (!running.get()) {
-                slots.release();
-                if (mode != Mode.DISPATCH) {
-                    metrics.recoveryFinished(RunExecution.Result.STOPPED);
-                }
-                expireLeaseWithinStopBudget(claim);
-                return;
+            registered = running.get();
+            if (registered) {
+                executions.put(claim.runId(), execution);
             }
-            executions.put(claim.runId(), execution);
+        }
+        if (!registered) {
+            slots.release();
+            if (mode != Mode.DISPATCH) {
+                metrics.recoveryFinished(RunExecution.Result.STOPPED);
+            }
+            expireLeaseWithinStopBudget(claim);
+            return;
         }
         try {
             workers.execute(execution);
@@ -595,7 +606,8 @@ public class RunCoordinator implements SmartLifecycle {
                     RunClaimStore.ClaimByIdResult pending = claims.claimById(runId, owner, newFence(),
                             properties.leaseTtl(), properties.minDispatchRemaining(), properties.maxConcurrentRuns(),
                             () -> !running.get(), RunClaimStore.CLAIM_LOCK_TIMEOUT);
-                    if (pending.outcome() == RunClaimStore.ClaimByIdOutcome.STOPPING || !running.get()) {
+                    // CLAIMED means JDBC committed. Preserve it through the shutdown handoff below.
+                    if (pending.outcome() == RunClaimStore.ClaimByIdOutcome.STOPPING) {
                         return WakeExecutionOutcome.NONTERMINAL_RETRY;
                     }
                     if (pending.outcome() == RunClaimStore.ClaimByIdOutcome.CLAIMED) {
@@ -655,7 +667,6 @@ public class RunCoordinator implements SmartLifecycle {
                     }
                 }
                 if (stoppingBeforeRegister) {
-                    Thread.interrupted();
                     expireLeaseWithinStopBudget(claimed);
                     return WakeExecutionOutcome.NONTERMINAL_RETRY;
                 }
