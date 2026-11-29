@@ -32,6 +32,7 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.net.InetSocketAddress;
+import java.net.SocketTimeoutException;
 import java.nio.charset.StandardCharsets;
 import java.security.KeyPair;
 import java.security.KeyPairGenerator;
@@ -40,13 +41,13 @@ import java.util.Base64;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
-import org.apache.pdfbox.pdmodel.PDDocument;
-import org.apache.pdfbox.pdmodel.PDPage;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 import org.springframework.context.ApplicationContext;
@@ -70,8 +71,10 @@ class GcsConnectorDeadlineBoundaryTest {
             String key = "users/1/notes/10/confirmed/uuid-dead_doc.pdf";
             server.objects.put(key, "sample-content".repeat(200).getBytes(StandardCharsets.UTF_8));
 
+            assertThat(gcs.readFileBytesBounded(key, 1024 * 1024, ErrorCode.ASSET4002)).isNotEmpty();
+
             // 1) 메타데이터 GET이 2,000ms 지연될 때 150ms 예산으로 즉시 중단
-            server.metaDelayMs = 2_000L;
+            server.nextMetaDelayMs.set(2_000L);
             long t1 = System.nanoTime();
             try (var ignored = GcsDeadlineContext.scopeBudgetMs(150L)) {
                 assertThatThrownBy(() -> gcs.readFileBytesBounded(key, 1024 * 1024, ErrorCode.ASSET4002))
@@ -79,22 +82,37 @@ class GcsConnectorDeadlineBoundaryTest {
                         .extracting(e -> ((BusinessException) e).getErrorCode())
                         .isEqualTo(ErrorCode.COMMON500);
             }
-            assertThat(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - t1)).isLessThan(1_200L);
-            server.metaDelayMs = 0L;
+            assertThat(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - t1)).isLessThan(650L);
+            server.nextMetaDelayMs.set(0L);
 
-            // 2) 메타데이터는 즉시 응답하지만 다운로드 본문이 30ms마다 소량씩 trickle 전송(총 2,400ms)할 때
-            //    150ms 예산으로 스트림 중간에 즉시 중단
+            // The deadline must interrupt an active body read while the peer still sends data.
             server.streamTrickleChunks = 80;
             server.streamTrickleChunkDelayMs = 30L;
             long t2 = System.nanoTime();
-            try (var ignored = GcsDeadlineContext.scopeBudgetMs(150L)) {
+            try (var ignored = GcsDeadlineContext.scopeBudgetMs(650L)) {
                 assertThatThrownBy(() -> gcs.readFileBytesBounded(key, 1024 * 1024, ErrorCode.ASSET4002))
                         .isInstanceOf(BusinessException.class)
                         .extracting(e -> ((BusinessException) e).getErrorCode())
                         .isEqualTo(ErrorCode.COMMON500);
             }
-            assertThat(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - t2)).isLessThan(1_200L);
+            assertThat(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - t2)).isLessThan(1_400L);
+            assertThat(server.trickleChunksSent.get()).isPositive();
             server.streamTrickleChunks = 0;
+
+            // Delay the first metadata response only. Blob.exists() also issues a metadata GET.
+            server.nextMetaDelayMs.set(1_250L);
+            server.mediaDelayMs = 4_000L;
+            int mediaCallsBefore = server.mediaCalls.get();
+            long t2b = System.nanoTime();
+            try (var ignored = GcsDeadlineContext.scopeBudgetMs(2_200L)) {
+                assertThatThrownBy(() -> gcs.readFileBytesBounded(key, 1024 * 1024, ErrorCode.ASSET4002))
+                        .isInstanceOf(BusinessException.class)
+                        .extracting(e -> ((BusinessException) e).getErrorCode())
+                        .isEqualTo(ErrorCode.COMMON500);
+            }
+            assertThat(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - t2b)).isLessThan(2_950L);
+            assertThat(server.mediaCalls.get()).isGreaterThan(mediaCallsBefore);
+            server.mediaDelayMs = 0L;
 
             // 3) 업로드가 2,000ms 지연될 때 150ms 예산으로 즉시 중단
             server.uploadDelayMs = 2_000L;
@@ -109,7 +127,7 @@ class GcsConnectorDeadlineBoundaryTest {
                         .extracting(e -> ((BusinessException) e).getErrorCode())
                         .isEqualTo(ErrorCode.COMMON500);
             }
-            assertThat(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - t3)).isLessThan(1_200L);
+            assertThat(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - t3)).isLessThan(650L);
             server.uploadDelayMs = 0L;
 
             // 4) listObjectsPage가 2,000ms 지연될 때 150ms 예산으로 즉시 중단
@@ -121,7 +139,7 @@ class GcsConnectorDeadlineBoundaryTest {
                         .extracting(e -> ((BusinessException) e).getErrorCode())
                         .isEqualTo(ErrorCode.COMMON500);
             }
-            assertThat(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - t4)).isLessThan(1_200L);
+            assertThat(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - t4)).isLessThan(650L);
             server.listDelayMs = 0L;
 
             // 5) listObjectsPage가 503을 반복 반환할 때도 SDK 재시도가 150ms 예산을 초과하지 않음
@@ -135,8 +153,8 @@ class GcsConnectorDeadlineBoundaryTest {
                         .extracting(e -> ((BusinessException) e).getErrorCode())
                         .isEqualTo(ErrorCode.COMMON500);
             }
-            assertThat(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - t5)).isLessThan(1_200L);
-            assertThat(server.listCalls.get()).isLessThanOrEqualTo(2);
+            assertThat(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - t5)).isLessThan(650L);
+            assertThat(server.listCalls.get()).isBetween(1, 2);
             server.listReturn503 = false;
             server.listDelayMs = 0L;
 
@@ -149,9 +167,53 @@ class GcsConnectorDeadlineBoundaryTest {
                         .extracting(e -> ((BusinessException) e).getErrorCode())
                         .isEqualTo(ErrorCode.COMMON500);
             }
-            assertThat(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - t6)).isLessThan(1_200L);
+            assertThat(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - t6)).isLessThan(650L);
         } finally {
             server.close();
+        }
+    }
+
+    @Test
+    void realGcsTransportCancelsTrickleHeadersAndLargeBlockedUploadExceedingSocketSendBufferAtAbsoluteDeadline()
+            throws Exception {
+        try (var server = new RawTcpFaultServer(RawTcpFaultServer.Mode.TRICKLE_HEADERS)) {
+            GcsServiceImpl gcs = createRealGcsService(server.baseUrl());
+            long startList = System.nanoTime();
+            try (var ignored = GcsDeadlineContext.scopeBudgetMs(500L)) {
+                assertThatThrownBy(() -> gcs.listObjectsPage("users/", "tok-keep", 200))
+                        .isInstanceOf(BusinessException.class);
+            }
+            assertThat(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startList)).isLessThan(1_250L);
+            assertThat(server.headerRequests.get()).isEqualTo(1);
+
+            long startMeta = System.nanoTime();
+            try (var ignored = GcsDeadlineContext.scopeBudgetMs(500L)) {
+                assertThatThrownBy(() -> gcs.readFileBytesBounded(
+                        "users/1/notes/10/confirmed/uuid-trickle_hdr.pdf", 1024 * 1024, ErrorCode.ASSET4002))
+                        .isInstanceOf(BusinessException.class);
+            }
+            assertThat(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startMeta)).isLessThan(1_250L);
+            assertThat(server.headerRequests.get()).isEqualTo(2);
+        }
+
+        // Start at the resumable PUT transport boundary, with no SDK session setup in its budget.
+        try (var server = new RawTcpFaultServer(RawTcpFaultServer.Mode.BLOCKED_UPLOAD_BODY)) {
+            byte[] payload = new byte[16 * 1024 * 1024];
+            var put = new DeadlineAwareHttpTransport().buildRequest("PUT", server.baseUrl() + "/resumable");
+            put.setContentLength(payload.length);
+            put.setStreamingContent(out -> out.write(payload));
+
+            long start = System.nanoTime();
+            try (var ignored = GcsDeadlineContext.scopeBudgetMs(750L)) {
+                assertThatThrownBy(put::execute)
+                        .isInstanceOf(SocketTimeoutException.class);
+            }
+            assertThat(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start)).isBetween(500L, 1_500L);
+            assertThat(server.putConnectionsObserved.get()).isEqualTo(1);
+            // Read only after the caller returns. An uncanceled socket would hang or send the full body.
+            server.allowBodyRead.countDown();
+            assertThat(server.receivedBodyBytes.get(3, TimeUnit.SECONDS))
+                    .isPositive().isLessThan(payload.length);
         }
     }
 
@@ -177,8 +239,9 @@ class GcsConnectorDeadlineBoundaryTest {
                     .build();
             org.springframework.test.util.ReflectionTestUtils.setField(asset, "id", 77L);
 
-            // Case A: 실제 GCS 업로드가 2,000ms 지연될 때 250ms 남은 예산으로 중단되고
-            //         per-attempt 안전망 outbox 즉시 수거가 등록되며 최종 링크는 호출되지 않는다
+            // Warm source reads and rendering before measuring the upload deadline.
+            realGcs.readFileBytesBounded(confirmedKey, 1024 * 1024, ErrorCode.ASSET4002);
+            javax.imageio.ImageIO.read(new ByteArrayInputStream(pngBytes));
             AssetRepository assetRepoA = mock(AssetRepository.class);
             NoteRepository noteRepoA = mock(NoteRepository.class);
             StorageCleanupOutboxService outboxA = mock(StorageCleanupOutboxService.class);
@@ -199,7 +262,7 @@ class GcsConnectorDeadlineBoundaryTest {
 
             server.uploadDelayMs = 2_000L;
             server.uploadCalls.set(0);
-            long deadlineA = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(250L);
+            long deadlineA = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(1_500L);
             long startA = System.nanoTime();
             serviceA.executeClaimedThumbnailJob(
                     new ThumbnailService.ClaimedThumbnailJob(55L, 77L, "tok-a", 1, 1),
@@ -207,16 +270,34 @@ class GcsConnectorDeadlineBoundaryTest {
                     System::nanoTime);
             long elapsedA = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startA);
 
-            assertThat(elapsedA).isLessThan(1_500L);
+            assertThat(elapsedA).isLessThan(2_000L);
             assertThat(server.uploadCalls.get()).isGreaterThanOrEqualTo(1);
+            verify(outboxA, org.mockito.Mockito.times(2))
+                    .enqueueInCurrentTx(anyString(), any(), any(LocalDateTime.class));
+            verify(outboxA, never()).deleteOutboxIfNeverClaimedInCurrentTx(anyLong());
+            assertThat(asset.getThumbnailObjectKey()).isNull();
+
+            // A fast, ambiguous upload failure leaves enough budget to enqueue immediate cleanup.
+            org.mockito.Mockito.clearInvocations(outboxA, jobRepoA);
+            server.uploadDelayMs = 0;
+            server.uploadStatus = 403;
+            server.uploadCalls.set(0);
+            long fastDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
+            serviceA.executeClaimedThumbnailJob(
+                    new ThumbnailService.ClaimedThumbnailJob(55L, 77L, "tok-a", 1, 1),
+                    fastDeadline, System::nanoTime);
+            assertThat(server.uploadCalls.get()).isEqualTo(1);
             ArgumentCaptor<String> cleanupKeyCaptor = ArgumentCaptor.forClass(String.class);
-            verify(outboxA).enqueueRequiresNew(cleanupKeyCaptor.capture(), eq(null), any(LocalDateTime.class));
+            verify(outboxA).enqueueRequiresNewUntil(
+                    cleanupKeyCaptor.capture(), eq(null), any(LocalDateTime.class), eq(fastDeadline), any());
             assertThat(cleanupKeyCaptor.getValue()).endsWith(ThumbnailService.TRACKED_THUMBNAIL_SUFFIX);
             verify(jobRepoA).recordFailureIfOwned(
                     eq(55L), eq("tok-a"), eq(1), eq(false), anyString(), any(LocalDateTime.class), any(LocalDateTime.class));
             assertThat(asset.getThumbnailObjectKey()).isNull();
+            server.uploadStatus = 200;
 
-            // Case B: intent/pre-write 검사 도중 deadline이 만료되면 외부 업로드를 아예 시작하지 않는다 (HTTP upload 0회)
+            // Case B: intent 기록 도중 deadline이 만료되면 외부 업로드를 아예 시작하지 않고(HTTP upload 0회)
+            //         만료 후 무제한 DB 상태 갱신도 시작하지 않는다(선행 durable outbox·lease TTL 유지)
             server.uploadDelayMs = 0L;
             server.uploadCalls.set(0);
             AtomicLong fakeClock = new AtomicLong(1_000_000L);
@@ -239,7 +320,8 @@ class GcsConnectorDeadlineBoundaryTest {
             when(jobRepoB.findByIdForUpdate(56L)).thenReturn(Optional.of(claimedJobEntity(56L, 77L, "tok-b", 1)));
             when(jobRepoB.existsActiveClaim(eq(56L), eq("tok-b"), eq(1), any(LocalDateTime.class))).thenReturn(true);
 
-            ThumbnailService serviceB = new ThumbnailService(realGcs, assetRepoB, noteRepoB, outboxB, jobRepoB, ctxB);
+            GcsService gcsB = org.mockito.Mockito.spy(realGcs);
+            ThumbnailService serviceB = new ThumbnailService(gcsB, assetRepoB, noteRepoB, outboxB, jobRepoB, ctxB);
             when(ctxB.getBean(ThumbnailService.class)).thenReturn(serviceB);
 
             serviceB.executeClaimedThumbnailJob(
@@ -248,11 +330,14 @@ class GcsConnectorDeadlineBoundaryTest {
                     fakeClock::get);
 
             assertThat(server.uploadCalls.get()).isZero();
-            verify(jobRepoB).recordFailureIfOwned(
-                    eq(56L), eq("tok-b"), eq(1), eq(false), anyString(), any(LocalDateTime.class), any(LocalDateTime.class));
+            verify(gcsB, never()).uploadFile(anyString(), any(), anyLong(), anyString());
+            verify(outboxB).enqueueInCurrentTx(anyString(), any(), any(LocalDateTime.class));
+            verify(outboxB, never()).isNeverClaimed(anyLong());
+            verify(jobRepoB, never()).recordFailureIfOwned(
+                    anyLong(), anyString(), any(Integer.class), any(Boolean.class), anyString(), any(), any());
 
-            // Case C: pre-write 검사(isAsyncThumbnailAttemptStillValid) 도중 deadline이 만료되어도
-            //         외부 업로드를 시작하지 않는다 (HTTP upload 0회)
+            // Case C: pre-write 검사(verifyAsyncThumbnailAttemptStillValid) 도중 deadline이 만료되어도
+            //         외부 업로드를 시작하지 않으며(HTTP upload 0회) 만료 후 무제한 DB 쓰기도 생략한다
             server.uploadCalls.set(0);
             AtomicLong fakeClockC = new AtomicLong(1_000_000L);
             long deadlineC = fakeClockC.get() + TimeUnit.MILLISECONDS.toNanos(500L);
@@ -265,17 +350,18 @@ class GcsConnectorDeadlineBoundaryTest {
 
             when(assetRepoC.findById(77L)).thenReturn(Optional.of(asset));
             when(assetRepoC.existsByIdAndStatusAndPendingThumbnailObjectKey(eq(77L), eq(AssetStatus.ACTIVE), anyString()))
-                    .thenReturn(true);
+                    .thenAnswer(inv -> {
+                        fakeClockC.set(deadlineC);
+                        return true;
+                    });
             when(outboxC.enqueueInCurrentTx(anyString(), any(), any(LocalDateTime.class)))
                     .thenReturn(301L, 302L);
-            when(outboxC.isNeverClaimed(anyLong())).thenAnswer(inv -> {
-                fakeClockC.addAndGet(TimeUnit.MILLISECONDS.toNanos(600L));
-                return true;
-            });
+            when(outboxC.isNeverClaimed(anyLong())).thenReturn(true);
             when(jobRepoC.findByIdForUpdate(57L)).thenReturn(Optional.of(claimedJobEntity(57L, 77L, "tok-c", 1)));
             when(jobRepoC.existsActiveClaim(eq(57L), eq("tok-c"), eq(1), any(LocalDateTime.class))).thenReturn(true);
 
-            ThumbnailService serviceC = new ThumbnailService(realGcs, assetRepoC, noteRepoC, outboxC, jobRepoC, ctxC);
+            GcsService gcsC = org.mockito.Mockito.spy(realGcs);
+            ThumbnailService serviceC = new ThumbnailService(gcsC, assetRepoC, noteRepoC, outboxC, jobRepoC, ctxC);
             when(ctxC.getBean(ThumbnailService.class)).thenReturn(serviceC);
 
             serviceC.executeClaimedThumbnailJob(
@@ -284,8 +370,10 @@ class GcsConnectorDeadlineBoundaryTest {
                     fakeClockC::get);
 
             assertThat(server.uploadCalls.get()).isZero();
-            verify(jobRepoC).recordFailureIfOwned(
-                    eq(57L), eq("tok-c"), eq(1), eq(false), anyString(), any(LocalDateTime.class), any(LocalDateTime.class));
+            verify(assetRepoC).existsByIdAndStatusAndPendingThumbnailObjectKey(eq(77L), eq(AssetStatus.ACTIVE), anyString());
+            verify(gcsC, never()).uploadFile(anyString(), any(), anyLong(), anyString());
+            verify(jobRepoC, never()).recordFailureIfOwned(
+                    anyLong(), anyString(), any(Integer.class), any(Boolean.class), anyString(), any(), any());
         } finally {
             server.close();
         }
@@ -335,15 +423,6 @@ class GcsConnectorDeadlineBoundaryTest {
         return out.toByteArray();
     }
 
-    private static byte[] createSimplePdf() throws IOException {
-        try (PDDocument doc = new PDDocument()) {
-            doc.addPage(new PDPage());
-            ByteArrayOutputStream out = new ByteArrayOutputStream();
-            doc.save(out);
-            return out.toByteArray();
-        }
-    }
-
     private static final class DelayingGcsHttpServer implements AutoCloseable {
         private final String bucket;
         private final HttpServer server;
@@ -351,8 +430,12 @@ class GcsConnectorDeadlineBoundaryTest {
         private final Map<String, byte[]> objects = new ConcurrentHashMap<>();
         private final AtomicInteger listCalls = new AtomicInteger();
         private final AtomicInteger uploadCalls = new AtomicInteger();
+        private final AtomicInteger mediaCalls = new AtomicInteger();
+        private final AtomicInteger trickleChunksSent = new AtomicInteger();
 
-        volatile long metaDelayMs = 0L;
+        final AtomicLong nextMetaDelayMs = new AtomicLong();
+        volatile long mediaDelayMs = 0L;
+        volatile int uploadStatus = 200;
         volatile long uploadDelayMs = 0L;
         volatile long listDelayMs = 0L;
         volatile long deleteDelayMs = 0L;
@@ -382,7 +465,11 @@ class GcsConnectorDeadlineBoundaryTest {
                     uploadCalls.incrementAndGet();
                     sleepQuietly(uploadDelayMs);
                     ex.getRequestBody().readAllBytes();
-                    sendJson(ex, 200, "{\"kind\":\"storage#object\",\"bucket\":\"" + bucket + "\",\"name\":\"ok\",\"size\":\"4\"}");
+                    if (uploadStatus != 200) {
+                        sendJson(ex, uploadStatus, "{\"error\":{\"code\":403,\"message\":\"Test failure\"}}");
+                    } else {
+                        sendJson(ex, 200, "{\"kind\":\"storage#object\",\"bucket\":\"" + bucket + "\",\"name\":\"ok\",\"size\":\"4\"}");
+                    }
                     return;
                 }
                 // List
@@ -416,6 +503,7 @@ class GcsConnectorDeadlineBoundaryTest {
                     }
                     boolean isMedia = path.startsWith(downloadPrefix) || (query != null && query.contains("alt=media"));
                     if (isMedia) {
+                        mediaCalls.incrementAndGet();
                         if (streamTrickleChunks > 0) {
                             byte[] chunk = new byte[64];
                             ex.getResponseHeaders().set("Content-Type", "application/octet-stream");
@@ -424,18 +512,20 @@ class GcsConnectorDeadlineBoundaryTest {
                                 for (int i = 0; i < streamTrickleChunks; i++) {
                                     os.write(chunk);
                                     os.flush();
+                                    trickleChunksSent.incrementAndGet();
                                     sleepQuietly(streamTrickleChunkDelayMs);
                                 }
                             }
                             return;
                         }
+                        sleepQuietly(mediaDelayMs);
                         ex.getResponseHeaders().set("Content-Type", "application/octet-stream");
                         ex.sendResponseHeaders(200, data.length);
                         ex.getResponseBody().write(data);
                         ex.close();
                         return;
                     }
-                    sleepQuietly(metaDelayMs);
+                    sleepQuietly(nextMetaDelayMs.getAndSet(0L));
                     String json = MAPPER.writeValueAsString(Map.of(
                             "kind", "storage#object",
                             "bucket", bucket,
@@ -474,6 +564,119 @@ class GcsConnectorDeadlineBoundaryTest {
         @Override
         public void close() {
             server.stop(0);
+            executor.shutdownNow();
+        }
+    }
+
+    /**
+     * 원시 TCP {@link java.net.ServerSocket}으로 느린 응답 헤더(trickle headers)와
+     * 대용량 요청 본문을 전혀 읽지 않아 커널 송신 버퍼를 막는 피어를 재현한다.
+     */
+    private static final class RawTcpFaultServer implements AutoCloseable {
+
+        enum Mode {
+            TRICKLE_HEADERS,
+            BLOCKED_UPLOAD_BODY
+        }
+
+        private final Mode mode;
+        private final java.net.ServerSocket serverSocket;
+        private final ExecutorService executor = Executors.newCachedThreadPool();
+        private final AtomicInteger headerRequests = new AtomicInteger();
+        private final AtomicInteger putConnectionsObserved = new AtomicInteger();
+        private final CountDownLatch allowBodyRead = new CountDownLatch(1);
+        private final CompletableFuture<Integer> receivedBodyBytes = new CompletableFuture<>();
+        private volatile boolean closed = false;
+
+        RawTcpFaultServer(Mode mode) throws IOException {
+            this.mode = mode;
+            this.serverSocket = new java.net.ServerSocket();
+            this.serverSocket.setReceiveBufferSize(16 * 1024);
+            this.serverSocket.bind(new InetSocketAddress("127.0.0.1", 0));
+            executor.submit(this::acceptLoop);
+        }
+
+        String baseUrl() {
+            return "http://127.0.0.1:" + serverSocket.getLocalPort();
+        }
+
+        private void acceptLoop() {
+            while (!closed) {
+                try {
+                    java.net.Socket socket = serverSocket.accept();
+                    executor.submit(() -> handleSocket(socket));
+                } catch (IOException e) {
+                    if (closed) {
+                        return;
+                    }
+                }
+            }
+        }
+
+        private void handleSocket(java.net.Socket socket) {
+            try (socket) {
+                if (mode == Mode.TRICKLE_HEADERS) {
+                    java.io.BufferedReader reader = new java.io.BufferedReader(
+                            new java.io.InputStreamReader(socket.getInputStream(), StandardCharsets.ISO_8859_1));
+                    // 요청 헤더 소비
+                    String line;
+                    while ((line = reader.readLine()) != null && !line.isEmpty()) {
+                        // consume
+                    }
+                    headerRequests.incrementAndGet();
+                    OutputStream out = socket.getOutputStream();
+                    out.write("HTTP/1.1 200 OK\r\n".getBytes(StandardCharsets.ISO_8859_1));
+                    out.flush();
+                    // 25ms마다 헤더 한 줄씩 2,000ms 동안 전송 (헤더 종료 \r\n\r\n 미전송)
+                    for (int i = 0; i < 80 && !closed; i++) {
+                        Thread.sleep(25L);
+                        out.write(("X-Slow-Header-" + i + ": padding\r\n").getBytes(StandardCharsets.ISO_8859_1));
+                        out.flush();
+                    }
+                    return;
+                }
+
+                var in = socket.getInputStream();
+                var requestHead = new ByteArrayOutputStream();
+                int next;
+                while ((next = in.read()) != -1 && requestHead.size() < 16_384) {
+                    requestHead.write(next);
+                    if (next == '\n' && requestHead.toString(StandardCharsets.US_ASCII).endsWith("\r\n\r\n")) {
+                        break;
+                    }
+                }
+                if (!requestHead.toString(StandardCharsets.US_ASCII).startsWith("PUT /resumable ")) {
+                    return;
+                }
+                putConnectionsObserved.incrementAndGet();
+                if (allowBodyRead.await(5, TimeUnit.SECONDS)) {
+                    socket.setSoTimeout(1_500);
+                    int received = 0;
+                    byte[] buffer = new byte[16 * 1024];
+                    try {
+                        int count;
+                        while ((count = in.read(buffer)) != -1) {
+                            received += count;
+                        }
+                    } catch (java.net.SocketException canceled) {
+                        // Depending on TCP state, cancellation arrives as EOF or a reset.
+                    }
+                    receivedBodyBytes.complete(received);
+                }
+            } catch (IOException | InterruptedException failure) {
+                if (mode == Mode.BLOCKED_UPLOAD_BODY) {
+                    receivedBodyBytes.completeExceptionally(failure);
+                }
+            }
+        }
+
+        @Override
+        public void close() {
+            closed = true;
+            try {
+                serverSocket.close();
+            } catch (IOException ignored) {
+            }
             executor.shutdownNow();
         }
     }

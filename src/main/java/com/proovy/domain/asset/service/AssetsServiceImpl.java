@@ -11,6 +11,7 @@ import com.proovy.domain.asset.entity.AssetStatus;
 import com.proovy.domain.asset.repository.AssetRepository;
 import com.proovy.domain.note.entity.Note;
 import com.proovy.domain.note.repository.NoteRepository;
+import com.proovy.global.maintenance.DbDeadlineSupport;
 import com.proovy.global.exception.BusinessException;
 import com.proovy.global.infra.gcs.GcsService;
 import com.proovy.global.infra.thumbnail.ThumbnailService;
@@ -646,81 +647,67 @@ public class AssetsServiceImpl implements AssetsService {
         LocalDateTime timeoutThreshold = LocalDateTime.now().minusMinutes(OCR_TIMEOUT_MINUTES);
 
         int totalProcessed = 0;
-        boolean deferred = false;
-        while (clock.getAsLong() < deadlineNanos) {
-            List<Asset> fetched = assetRepository.findByOcrStatusAndUpdatedAtBeforeOrderByUpdatedAtAscIdAsc(
-                    Asset.OcrStatus.processing,
-                    timeoutThreshold,
-                    org.springframework.data.domain.PageRequest.of(0, boundedBatch + 1));
-            if (fetched == null || fetched.isEmpty()) {
-                return new BoundedMaintenanceResult(totalProcessed, false);
-            }
-            boolean hasMoreBeyondBatch = fetched.size() > boundedBatch;
-            List<Asset> batch = hasMoreBeyondBatch ? fetched.subList(0, boundedBatch) : fetched;
-            log.info("[OCR] 타임아웃된 OCR 처리 자산 배치 발견 - batchSize: {}, hasMore: {}",
-                    batch.size(), hasMoreBeyondBatch);
-
-            int batchUpdated = 0;
-            for (Asset asset : batch) {
-                long remainingNanos = deadlineNanos - clock.getAsLong();
-                if (remainingNanos <= 0L) {
-                    deferred = true;
-                    break;
+        try {
+            while (!DbDeadlineSupport.isExpired(deadlineNanos, clock)) {
+                List<Asset> fetched = executeRequiresNewUntil(
+                        () -> assetRepository.findByOcrStatusAndUpdatedAtBeforeOrderByUpdatedAtAscIdAsc(
+                                Asset.OcrStatus.processing,
+                                timeoutThreshold,
+                                org.springframework.data.domain.PageRequest.of(0, boundedBatch + 1)),
+                        deadlineNanos, clock);
+                DbDeadlineSupport.requireRemainingMs(deadlineNanos, clock, DEFAULT_OCR_TIMEOUT_BUDGET_MS);
+                if (fetched == null || fetched.isEmpty()) {
+                    return new BoundedMaintenanceResult(totalProcessed, false);
                 }
-                Long assetId = asset.getId();
-                long remainingMs = Math.max(1L, java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(remainingNanos));
-                boolean failedNow = Boolean.TRUE.equals(executeRequiresNew(() -> {
-                    applyLocalStatementTimeouts(remainingMs);
-                    return assetRepository.findById(assetId)
+                boolean hasMoreBeyondBatch = fetched.size() > boundedBatch;
+                List<Asset> batch = hasMoreBeyondBatch ? fetched.subList(0, boundedBatch) : fetched;
+                log.info("[OCR] 타임아웃된 OCR 처리 자산 배치 발견 - batchSize: {}, hasMore: {}",
+                        batch.size(), hasMoreBeyondBatch);
+
+                int batchUpdated = 0;
+                for (Asset asset : batch) {
+                    Long assetId = asset.getId();
+                    boolean failedNow = Boolean.TRUE.equals(executeRequiresNewUntil(() -> assetRepository.findById(assetId)
                             .filter(current -> current.getOcrStatus() == Asset.OcrStatus.processing
                                     && current.getUpdatedAt() != null
                                     && current.getUpdatedAt().isBefore(timeoutThreshold))
                             .map(current -> {
+                                DbDeadlineSupport.applyToEntityManager(
+                                        entityManager, deadlineNanos, clock, DEFAULT_OCR_TIMEOUT_BUDGET_MS);
                                 current.failOcr();
                                 assetRepository.saveAndFlush(current);
+                                DbDeadlineSupport.requireRemainingMs(
+                                        deadlineNanos, clock, DEFAULT_OCR_TIMEOUT_BUDGET_MS);
                                 log.warn("[OCR] OCR 타임아웃으로 failed 처리 - assetId: {}, updatedAt: {}",
                                         current.getId(), current.getUpdatedAt());
                                 return true;
                             })
-                            .orElse(false);
-                }));
-                if (failedNow) {
-                    batchUpdated++;
-                    totalProcessed++;
+                            .orElse(false), deadlineNanos, clock));
+                    if (failedNow) {
+                        batchUpdated++;
+                        totalProcessed++;
+                    }
+                }
+                if (DbDeadlineSupport.isExpired(deadlineNanos, clock)) {
+                    break;
+                }
+                if (!hasMoreBeyondBatch) {
+                    return new BoundedMaintenanceResult(totalProcessed, false);
+                }
+                if (batchUpdated == 0) {
+                    break;
                 }
             }
-            if (deferred) {
-                break;
-            }
-            if (clock.getAsLong() >= deadlineNanos) {
-                deferred = true;
-                break;
-            }
-            if (!hasMoreBeyondBatch) {
-                return new BoundedMaintenanceResult(totalProcessed, false);
-            }
-            if (batchUpdated == 0) {
-                deferred = true;
-                break;
+        } catch (DbDeadlineSupport.DeadlineExceededException expired) {
+            // The current transaction rolled back. Only prior committed updates count.
+        } catch (RuntimeException failure) {
+            // PostgreSQL timeouts use whole milliseconds and can fire just before the deadline.
+            if (!DbDeadlineSupport.isPostgresTimeout(failure)
+                    || DbDeadlineSupport.remainingMs(deadlineNanos, clock, DEFAULT_OCR_TIMEOUT_BUDGET_MS) > 1L) {
+                throw failure;
             }
         }
-        if (clock.getAsLong() >= deadlineNanos) {
-            deferred = true;
-        }
-        return new BoundedMaintenanceResult(totalProcessed, deferred);
-    }
-
-    private void applyLocalStatementTimeouts(long remainingBudgetMs) {
-        if (entityManager == null || remainingBudgetMs <= 0L) {
-            return;
-        }
-        long timeoutMs = Math.max(1L, Math.min(remainingBudgetMs, 30_000L));
-        entityManager.createNativeQuery("SELECT set_config('lock_timeout', :val, true)")
-                .setParameter("val", timeoutMs + "ms")
-                .getSingleResult();
-        entityManager.createNativeQuery("SELECT set_config('statement_timeout', :val, true)")
-                .setParameter("val", timeoutMs + "ms")
-                .getSingleResult();
+        return new BoundedMaintenanceResult(totalProcessed, true);
     }
 
     @Override
@@ -1045,26 +1032,43 @@ public class AssetsServiceImpl implements AssetsService {
         int processed = 0;
         boolean deferred = hasMore;
         for (Asset candidate : expired) {
-            long remainingMs = remainingBudgetMs(deadlineNanos, clock);
-            if (remainingMs <= 0L) {
+            if (com.proovy.global.maintenance.DbDeadlineSupport.isExpired(deadlineNanos, clock)) {
                 deferred = true;
                 break;
             }
             try {
-                if (Boolean.TRUE.equals(executeRequiresNew(
-                        () -> expireSinglePendingAsset(candidate.getNoteId(), candidate.getId()), remainingMs))) {
+                if (Boolean.TRUE.equals(executeRequiresNewUntil(
+                        () -> expireSinglePendingAsset(candidate.getNoteId(), candidate.getId(), deadlineNanos, clock),
+                        deadlineNanos, clock))) {
                     processed++;
                 }
             } catch (Exception e) {
                 log.warn("[Asset] 만료 PENDING 예약 수거 실패 - assetId: {}, error: {}",
                         candidate.getId(), e.getMessage());
+                if (com.proovy.global.maintenance.DbDeadlineSupport.isExpired(deadlineNanos, clock)) {
+                    deferred = true;
+                    break;
+                }
             }
         }
         return new BoundedMaintenanceResult(processed, deferred);
     }
 
     private boolean expireSinglePendingAsset(Long noteId, Long assetId) {
+        return expireSinglePendingAsset(noteId, assetId, Long.MAX_VALUE, null);
+    }
+
+    private boolean expireSinglePendingAsset(Long noteId, Long assetId,
+                                             long deadlineNanos, java.util.function.LongSupplier clock) {
+        if (com.proovy.global.maintenance.DbDeadlineSupport.isBounded(deadlineNanos)) {
+            com.proovy.global.maintenance.DbDeadlineSupport.applyToEntityManager(
+                    entityManager, deadlineNanos, clock, DEFAULT_OCR_TIMEOUT_BUDGET_MS);
+        }
         noteRepository.lockByIdForNoKeyUpdate(noteId);
+        if (com.proovy.global.maintenance.DbDeadlineSupport.isBounded(deadlineNanos)) {
+            com.proovy.global.maintenance.DbDeadlineSupport.applyToEntityManager(
+                    entityManager, deadlineNanos, clock, DEFAULT_OCR_TIMEOUT_BUDGET_MS);
+        }
         LocalDateTime now = LocalDateTime.now();
         return assetRepository.findById(assetId)
                 .filter(a -> a.getStatus() == AssetStatus.PENDING)
@@ -1072,6 +1076,10 @@ public class AssetsServiceImpl implements AssetsService {
                 .filter(a -> !isLegacyTokenlessPromotionIntent(a))
                 .filter(a -> a.getPromotionClaimedUntil() == null || a.getPromotionClaimedUntil().isBefore(now))
                 .map(a -> {
+                    if (com.proovy.global.maintenance.DbDeadlineSupport.isBounded(deadlineNanos)) {
+                        com.proovy.global.maintenance.DbDeadlineSupport.applyToEntityManager(
+                                entityManager, deadlineNanos, clock, DEFAULT_OCR_TIMEOUT_BUDGET_MS);
+                    }
                     List<StorageCleanupOutboxService.CleanupTarget> targets =
                             storageCleanupOutboxService.collectTargets(List.of(a));
                     assetRepository.delete(a);
@@ -1084,7 +1092,7 @@ public class AssetsServiceImpl implements AssetsService {
 
     private BoundedMaintenanceResult reconcilePendingPromotions(
             int batchSize, long deadlineNanos, java.util.function.LongSupplier clock) {
-        if (clock.getAsLong() >= deadlineNanos) {
+        if (com.proovy.global.maintenance.DbDeadlineSupport.isExpired(deadlineNanos, clock)) {
             return new BoundedMaintenanceResult(0, true);
         }
         List<Asset> fetched = assetRepository.findByPendingConfirmedObjectKeyIsNotNullOrderByIdAsc(
@@ -1097,8 +1105,7 @@ public class AssetsServiceImpl implements AssetsService {
         int processed = 0;
         boolean deferred = hasMore;
         for (Asset asset : pendingPromotions) {
-            long remainingMs = remainingBudgetMs(deadlineNanos, clock);
-            if (remainingMs <= 0L) {
+            if (com.proovy.global.maintenance.DbDeadlineSupport.isExpired(deadlineNanos, clock)) {
                 deferred = true;
                 break;
             }
@@ -1108,13 +1115,17 @@ public class AssetsServiceImpl implements AssetsService {
             }
             if (asset.getStatus() == AssetStatus.ACTIVE && pendingKey.equals(asset.getObjectKey())) {
                 try {
-                    if (Boolean.TRUE.equals(executeRequiresNew(
-                            () -> clearPendingConfirmedKey(asset.getId(), pendingKey), remainingMs))) {
+                    if (Boolean.TRUE.equals(executeRequiresNewUntil(
+                            () -> clearPendingConfirmedKey(asset.getId(), pendingKey), deadlineNanos, clock))) {
                         processed++;
                     }
                 } catch (Exception e) {
                     log.warn("[Asset] 확정된 pending intent 해제 실패 - assetId: {}, error: {}",
                             asset.getId(), e.getMessage());
+                    if (com.proovy.global.maintenance.DbDeadlineSupport.isExpired(deadlineNanos, clock)) {
+                        deferred = true;
+                        break;
+                    }
                 }
                 continue;
             }
@@ -1129,8 +1140,8 @@ public class AssetsServiceImpl implements AssetsService {
             }
             String reconcileToken = "reconcile-" + UUID.randomUUID();
             LocalDateTime reconcileUntil = now.plusMinutes(PROMOTION_CLAIM_MINUTES);
-            Boolean claimed = executeRequiresNew(() -> assetRepository.claimExpiredPromotionForCleanup(
-                    asset.getId(), pendingKey, reconcileToken, now, reconcileUntil) > 0, remainingMs);
+            Boolean claimed = executeRequiresNewUntil(() -> assetRepository.claimExpiredPromotionForCleanup(
+                    asset.getId(), pendingKey, reconcileToken, now, reconcileUntil) > 0, deadlineNanos, clock);
             if (!Boolean.TRUE.equals(claimed)) {
                 continue;
             }
@@ -1141,12 +1152,20 @@ public class AssetsServiceImpl implements AssetsService {
                         && !pendingThumb.equals(asset.getThumbnailObjectKey())) {
                     s3Service.deleteFile(pendingThumb);
                 }
-                executeRequiresNew(() -> assetRepository.clearPendingPromotionIfTokenMatches(
-                        asset.getId(), reconcileToken) > 0, remainingBudgetMs(deadlineNanos, clock));
+                if (com.proovy.global.maintenance.DbDeadlineSupport.isExpired(deadlineNanos, clock)) {
+                    deferred = true;
+                    break;
+                }
+                executeRequiresNewUntil(() -> assetRepository.clearPendingPromotionIfTokenMatches(
+                        asset.getId(), reconcileToken) > 0, deadlineNanos, clock);
                 processed++;
             } catch (Exception e) {
                 log.warn("[Asset] 고아 confirmed 객체 정리 실패 - assetId: {}, key: {}, error: {}",
                         asset.getId(), pendingKey, e.getMessage());
+                if (com.proovy.global.maintenance.DbDeadlineSupport.isExpired(deadlineNanos, clock)) {
+                    deferred = true;
+                    break;
+                }
             }
         }
         return new BoundedMaintenanceResult(processed, deferred);
@@ -1154,7 +1173,7 @@ public class AssetsServiceImpl implements AssetsService {
 
     private BoundedMaintenanceResult reconcileFailedAssets(
             int batchSize, long deadlineNanos, java.util.function.LongSupplier clock) {
-        if (clock.getAsLong() >= deadlineNanos) {
+        if (com.proovy.global.maintenance.DbDeadlineSupport.isExpired(deadlineNanos, clock)) {
             return new BoundedMaintenanceResult(0, true);
         }
         List<Asset> fetched = assetRepository.findByStatusOrderByIdAsc(
@@ -1167,7 +1186,7 @@ public class AssetsServiceImpl implements AssetsService {
         int processed = 0;
         boolean deferred = hasMore;
         for (Asset failed : failedAssets) {
-            if (clock.getAsLong() >= deadlineNanos) {
+            if (com.proovy.global.maintenance.DbDeadlineSupport.isExpired(deadlineNanos, clock)) {
                 deferred = true;
                 break;
             }
@@ -1176,20 +1195,33 @@ public class AssetsServiceImpl implements AssetsService {
             try (var gcsScope = com.proovy.global.infra.gcs.GcsDeadlineContext.scope(deadlineNanos, clock)) {
                 if (generation != null) {
                     s3Service.deleteFile(key, generation);
-                    executeRequiresNew(() -> clearStagingGeneration(failed.getId(), generation),
-                            remainingBudgetMs(deadlineNanos, clock));
+                    if (com.proovy.global.maintenance.DbDeadlineSupport.isExpired(deadlineNanos, clock)) {
+                        deferred = true;
+                        break;
+                    }
+                    executeRequiresNewUntil(() -> clearStagingGeneration(failed.getId(), generation),
+                            deadlineNanos, clock);
                     processed++;
                 }
-                if (isUploadWriteWindowExpired(failed) && clock.getAsLong() < deadlineNanos) {
+                if (isUploadWriteWindowExpired(failed)
+                        && !com.proovy.global.maintenance.DbDeadlineSupport.isExpired(deadlineNanos, clock)) {
                     s3Service.deleteFile(key);
-                    executeRequiresNew(() -> deleteFailedAssetById(failed.getId()),
-                            remainingBudgetMs(deadlineNanos, clock));
+                    if (com.proovy.global.maintenance.DbDeadlineSupport.isExpired(deadlineNanos, clock)) {
+                        deferred = true;
+                        break;
+                    }
+                    executeRequiresNewUntil(() -> deleteFailedAssetById(failed.getId()),
+                            deadlineNanos, clock);
                     processed++;
                     log.info("[Asset] FAILED 업로드 GCS/DB 지연 정리 완료 - assetId: {}", failed.getId());
                 }
             } catch (Exception e) {
                 log.warn("[Asset] FAILED 업로드 GCS 지연 정리 재시도 실패 - assetId: {}, error: {}",
                         failed.getId(), e.getMessage());
+                if (com.proovy.global.maintenance.DbDeadlineSupport.isExpired(deadlineNanos, clock)) {
+                    deferred = true;
+                    break;
+                }
             }
         }
         return new BoundedMaintenanceResult(processed, deferred);
@@ -1197,7 +1229,7 @@ public class AssetsServiceImpl implements AssetsService {
 
     private BoundedMaintenanceResult reconcileActiveStagingCleanups(
             int batchSize, long deadlineNanos, java.util.function.LongSupplier clock) {
-        if (clock.getAsLong() >= deadlineNanos) {
+        if (com.proovy.global.maintenance.DbDeadlineSupport.isExpired(deadlineNanos, clock)) {
             return new BoundedMaintenanceResult(0, true);
         }
         List<Asset> fetched = assetRepository.findByStagingObjectKeyIsNotNullOrderByIdAsc(
@@ -1210,7 +1242,7 @@ public class AssetsServiceImpl implements AssetsService {
         int processed = 0;
         boolean deferred = hasMore;
         for (Asset asset : stagingAssets) {
-            if (clock.getAsLong() >= deadlineNanos) {
+            if (com.proovy.global.maintenance.DbDeadlineSupport.isExpired(deadlineNanos, clock)) {
                 deferred = true;
                 break;
             }
@@ -1225,31 +1257,36 @@ public class AssetsServiceImpl implements AssetsService {
             try (var gcsScope = com.proovy.global.infra.gcs.GcsDeadlineContext.scope(deadlineNanos, clock)) {
                 if (generation != null) {
                     s3Service.deleteFile(key, generation);
-                    executeRequiresNew(() -> clearStagingGeneration(asset.getId(), generation),
-                            remainingBudgetMs(deadlineNanos, clock));
+                    if (com.proovy.global.maintenance.DbDeadlineSupport.isExpired(deadlineNanos, clock)) {
+                        deferred = true;
+                        break;
+                    }
+                    executeRequiresNewUntil(() -> clearStagingGeneration(asset.getId(), generation),
+                            deadlineNanos, clock);
                     processed++;
                 }
-                if (isUploadWriteWindowExpired(asset) && clock.getAsLong() < deadlineNanos) {
+                if (isUploadWriteWindowExpired(asset)
+                        && !com.proovy.global.maintenance.DbDeadlineSupport.isExpired(deadlineNanos, clock)) {
                     s3Service.deleteFile(key);
-                    executeRequiresNew(() -> clearStagingTracking(asset.getId(), key),
-                            remainingBudgetMs(deadlineNanos, clock));
+                    if (com.proovy.global.maintenance.DbDeadlineSupport.isExpired(deadlineNanos, clock)) {
+                        deferred = true;
+                        break;
+                    }
+                    executeRequiresNewUntil(() -> clearStagingTracking(asset.getId(), key),
+                            deadlineNanos, clock);
                     processed++;
                     log.info("[Asset] ACTIVE 만료 staging GCS 정리 완료 - assetId: {}", asset.getId());
                 }
             } catch (Exception e) {
                 log.warn("[Asset] ACTIVE staging GCS 정리 재시도 실패 - assetId: {}, error: {}",
                         asset.getId(), e.getMessage());
+                if (com.proovy.global.maintenance.DbDeadlineSupport.isExpired(deadlineNanos, clock)) {
+                    deferred = true;
+                    break;
+                }
             }
         }
         return new BoundedMaintenanceResult(processed, deferred);
-    }
-
-    private static long remainingBudgetMs(long deadlineNanos, java.util.function.LongSupplier clock) {
-        long rem = deadlineNanos - clock.getAsLong();
-        if (rem <= 0L) {
-            return 0L;
-        }
-        return Math.max(1L, java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(rem));
     }
 
     private static boolean isUploadWriteWindowExpired(Asset asset) {
@@ -1266,15 +1303,24 @@ public class AssetsServiceImpl implements AssetsService {
     }
 
     private <T> T executeRequiresNew(Supplier<T> work) {
-        return executeRequiresNew(work, 0L);
+        return executeRequiresNewUntil(work, Long.MAX_VALUE, null);
     }
 
-    private <T> T executeRequiresNew(Supplier<T> work, long remainingBudgetMs) {
+    private <T> T executeRequiresNewUntil(Supplier<T> work,
+                                          long deadlineNanos,
+                                          java.util.function.LongSupplier clock) {
+        if (com.proovy.global.maintenance.DbDeadlineSupport.isBounded(deadlineNanos)) {
+            com.proovy.global.maintenance.DbDeadlineSupport.requireRemainingMs(
+                    deadlineNanos, clock, DEFAULT_OCR_TIMEOUT_BUDGET_MS);
+        }
         if (transactionManager != null) {
             TransactionTemplate requiresNew = new TransactionTemplate(transactionManager);
             requiresNew.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
             return requiresNew.execute(status -> {
-                applyLocalStatementTimeouts(remainingBudgetMs);
+                if (com.proovy.global.maintenance.DbDeadlineSupport.isBounded(deadlineNanos)) {
+                    com.proovy.global.maintenance.DbDeadlineSupport.applyToEntityManager(
+                            entityManager, deadlineNanos, clock, DEFAULT_OCR_TIMEOUT_BUDGET_MS);
+                }
                 return work.get();
             });
         }

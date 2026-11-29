@@ -280,7 +280,7 @@ public class GcsServiceImpl implements GcsService {
                     .build();
 
             InputStream effectiveStream = GcsDeadlineContext.remainingBudgetMsOrNull() != null
-                    ? new DeadlineAwareHttpTransport.DeadlineEnforcingInputStream(inputStream, null)
+                    ? new DeadlineAwareHttpTransport.DeadlineEnforcingInputStream(inputStream)
                     : inputStream;
             client.createFrom(blobInfo, effectiveStream);
             log.info("[GCS] 파일 업로드 성공: {}", gcsKey);

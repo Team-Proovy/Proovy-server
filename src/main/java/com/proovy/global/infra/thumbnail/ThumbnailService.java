@@ -232,7 +232,7 @@ public class ThumbnailService {
         if (reapRemainingMs <= 0L) {
             return new ThumbnailBatchResult(0, 0, true);
         }
-        int exhausted = getSelf().reapExhaustedExpiredThumbnailJobs(boundedMaxJobs, reapRemainingMs);
+        int exhausted = getSelf().reapExhaustedExpiredThumbnailJobs(boundedMaxJobs, deadlineNanos, nanoTimeSupplier);
         boolean deferred = exhausted >= boundedMaxJobs;
 
         if (nanoTimeSupplier.getAsLong() >= deadlineNanos) {
@@ -296,11 +296,10 @@ public class ThumbnailService {
         if (thumbnailJobRepository == null || jobId == null) {
             return false;
         }
-        long claimBudgetMs = remainingBudgetMs(deadlineNanos, nanoTimeSupplier);
-        if (claimBudgetMs <= 0L) {
+        if (isDeadlineExceeded(deadlineNanos, nanoTimeSupplier)) {
             return false;
         }
-        ClaimedThumbnailJob claimed = getSelf().claimThumbnailJobById(jobId, claimBudgetMs);
+        ClaimedThumbnailJob claimed = getSelf().claimThumbnailJobById(jobId, deadlineNanos, nanoTimeSupplier);
         if (claimed == null) {
             return false;
         }
@@ -317,20 +316,34 @@ public class ThumbnailService {
 
     public void executeClaimedThumbnailJob(ClaimedThumbnailJob claimed, long deadlineNanos,
                                            java.util.function.LongSupplier nanoTimeSupplier) {
-        if (claimed == null) {
+        if (claimed == null || isDeadlineExceeded(deadlineNanos, nanoTimeSupplier)) {
             return;
         }
-        Asset asset = assetRepository.findById(claimed.assetId()).orElse(null);
+        Asset asset = deadlineNanos == Long.MAX_VALUE
+                ? assetRepository.findById(claimed.assetId()).orElse(null)
+                : getSelf().findClaimedAsset(claimed.assetId(), deadlineNanos, nanoTimeSupplier);
         if (asset == null || asset.getStatus() != AssetStatus.ACTIVE) {
-            getSelf().deleteThumbnailJobIfOwned(claimed.jobId(), claimed.claimToken(), claimed.generation());
+            if (!isDeadlineExceeded(deadlineNanos, nanoTimeSupplier)) {
+                getSelf().deleteThumbnailJobIfOwned(
+                        claimed.jobId(), claimed.claimToken(), claimed.generation(), deadlineNanos, nanoTimeSupplier);
+            }
             return;
         }
         if (asset.getThumbnailObjectKey() != null && !asset.getThumbnailObjectKey().isBlank()) {
-            getSelf().markThumbnailJobSucceeded(claimed.jobId(), claimed.claimToken(), claimed.generation());
+            if (!isDeadlineExceeded(deadlineNanos, nanoTimeSupplier)) {
+                getSelf().markThumbnailJobSucceeded(
+                        claimed.jobId(), claimed.claimToken(), claimed.generation(), deadlineNanos, nanoTimeSupplier);
+            }
             return;
         }
         executeThumbnailPipeline(asset.getId(), asset.getObjectKey(), asset.getMimeType(),
                 claimed, deadlineNanos, nanoTimeSupplier);
+    }
+
+    @Transactional(propagation = Propagation.REQUIRES_NEW, readOnly = true)
+    public Asset findClaimedAsset(Long assetId, long deadlineNanos, java.util.function.LongSupplier clock) {
+        applyDbDeadline(deadlineNanos, clock);
+        return assetRepository.findById(assetId).orElse(null);
     }
 
     /**
@@ -395,31 +408,33 @@ public class ThumbnailService {
             } else {
                 log.warn("[Thumbnail] 지원하지 않는 파일 형식 - assetId: {}, mimeType: {}",
                         assetId, mimeType);
-                if (claimedJob != null) {
+                if (claimedJob != null && !isDeadlineExceeded(deadlineNanos, nanoTimeSupplier)) {
                     getSelf().recordThumbnailJobFailure(
                             claimedJob.jobId(), claimedJob.claimToken(), claimedJob.generation(), true,
-                            "Unsupported mime type: " + mimeType, claimedJob.attempts());
+                            "Unsupported mime type: " + mimeType, claimedJob.attempts(),
+                            deadlineNanos, nanoTimeSupplier);
                 }
                 return;
             }
 
-            long intentBudgetMs = remainingBudgetMs(deadlineNanos, nanoTimeSupplier);
-            if (intentBudgetMs <= 0L) {
+            if (isDeadlineExceeded(deadlineNanos, nanoTimeSupplier)) {
                 throw new BusinessException(ErrorCode.COMMON500);
             }
 
             // 4. 시도별 고유 tracked 썸네일 S3 키 생성 및 Note -> ThumbnailJob 잠금 순서 하에
-            //    남은 예산 DB lock/statement timeout + lease/token/generation 소유권 검증 + 2단계 안전망 outbox 등록
+            //    절대 deadline 누적 DB lock/statement timeout + lease/token/generation 소유권 검증 + 2단계 안전망 outbox 등록
             String attemptSuffix = java.util.UUID.randomUUID().toString().substring(0, 8);
             thumbnailS3Key = generateTrackedThumbnailS3Key(s3Key, attemptSuffix);
             safetyHandle = (claimedJob != null || deadlineNanos != Long.MAX_VALUE)
-                    ? getSelf().claimAsyncThumbnailSafetyHandle(assetId, thumbnailS3Key, claimedJob, intentBudgetMs)
+                    ? getSelf().claimAsyncThumbnailSafetyHandle(
+                            assetId, thumbnailS3Key, claimedJob, deadlineNanos, nanoTimeSupplier)
                     : getSelf().claimAsyncThumbnailSafetyHandle(assetId, thumbnailS3Key);
             if (safetyHandle == null && noteRepository != null) {
                 log.info("[Thumbnail] 자산이 이미 삭제/비활성 상태라 썸네일 업로드를 중단 - assetId: {}", assetId);
-                if (claimedJob != null) {
+                if (claimedJob != null && !isDeadlineExceeded(deadlineNanos, nanoTimeSupplier)) {
                     getSelf().deleteThumbnailJobIfOwned(
-                            claimedJob.jobId(), claimedJob.claimToken(), claimedJob.generation());
+                            claimedJob.jobId(), claimedJob.claimToken(), claimedJob.generation(),
+                            deadlineNanos, nanoTimeSupplier);
                 }
                 return;
             }
@@ -428,13 +443,17 @@ public class ThumbnailService {
             if (isDeadlineExceeded(deadlineNanos, nanoTimeSupplier)) {
                 throw new BusinessException(ErrorCode.COMMON500);
             }
-            if (!isAsyncThumbnailAttemptStillValid(assetId, thumbnailS3Key, safetyHandle, claimedJob)) {
+            boolean attemptValid = deadlineNanos != Long.MAX_VALUE
+                    ? getSelf().verifyAsyncThumbnailAttemptStillValid(
+                            assetId, thumbnailS3Key, safetyHandle, claimedJob, deadlineNanos, nanoTimeSupplier)
+                    : isAsyncThumbnailAttemptStillValid(assetId, thumbnailS3Key, safetyHandle, claimedJob);
+            if (!attemptValid) {
                 log.info("[Thumbnail] 썸네일 업로드 직전 펜스 불일치로 중단 - assetId: {}, thumbnailS3Key: {}",
                         assetId, thumbnailS3Key);
-                if (claimedJob != null) {
+                if (claimedJob != null && !isDeadlineExceeded(deadlineNanos, nanoTimeSupplier)) {
                     getSelf().recordThumbnailJobFailure(
                             claimedJob.jobId(), claimedJob.claimToken(), claimedJob.generation(), false,
-                            "Pre-write fence mismatch", claimedJob.attempts());
+                            "Pre-write fence mismatch", claimedJob.attempts(), deadlineNanos, nanoTimeSupplier);
                 }
                 return;
             }
@@ -443,10 +462,11 @@ public class ThumbnailService {
                 throw new BusinessException(ErrorCode.COMMON500);
             }
 
-            // 5. 썸네일 S3 업로드 (남은 wall-clock 예산을 실제 GCS 쓰기/스트림/재시도에 전파)
+            // 5. 썸네일 S3 업로드 (실패 시 정리 여유 예산을 남긴 절대 deadline을 실제 GCS 쓰기/스트림/재시도에 전파)
+            long uploadDeadlineNanos = reserveCleanupMargin(deadlineNanos, nanoTimeSupplier);
             uploadEntered = true;
             try (var gcsUploadScope = com.proovy.global.infra.gcs.GcsDeadlineContext.scope(
-                    deadlineNanos, nanoTimeSupplier);
+                    uploadDeadlineNanos, nanoTimeSupplier);
                  InputStream thumbnailStream = new ByteArrayInputStream(thumbnailBytes)) {
                 s3Service.uploadFile(thumbnailS3Key, thumbnailStream,
                         thumbnailBytes.length, "image/jpeg");
@@ -455,10 +475,9 @@ public class ThumbnailService {
                 throw uploadEx;
             }
 
-            // 6. 링크 직전 deadline 재검사 + 남은 예산 DB lock/statement timeout 적용
+            // 6. 링크 직전 deadline 재검사 + 절대 deadline 누적 DB lock/statement timeout 적용
             //    (이미 업로드된 키가 deadline 초과로 링크를 못 하더라도 uploadEntered=true이므로 per-attempt outbox로 안전 수거)
-            long linkBudgetMs = remainingBudgetMs(deadlineNanos, nanoTimeSupplier);
-            if (linkBudgetMs <= 0L) {
+            if (isDeadlineExceeded(deadlineNanos, nanoTimeSupplier)) {
                 throw new BusinessException(ErrorCode.COMMON500);
             }
             linkPhaseEntered = true;
@@ -469,7 +488,8 @@ public class ThumbnailService {
                         safetyHandle != null ? safetyHandle.primaryOutboxId() : null,
                         safetyHandle != null ? safetyHandle.followUpOutboxId() : null,
                         claimedJob,
-                        linkBudgetMs);
+                        deadlineNanos,
+                        nanoTimeSupplier);
             } else {
                 getSelf().updateAssetThumbnail(
                         assetId,
@@ -482,6 +502,8 @@ public class ThumbnailService {
                     assetId, thumbnailS3Key);
 
         } catch (Exception e) {
+            boolean bounded = com.proovy.global.maintenance.DbDeadlineSupport.isBounded(deadlineNanos);
+            boolean budgetExpired = isDeadlineExceeded(deadlineNanos, nanoTimeSupplier);
             if (thumbnailS3Key != null) {
                 if (linkPhaseEntered) {
                     // 커밋 응답 유실(TransactionSystemException 등)로 DB에는 이미 ACTIVE 썸네일 연결이
@@ -489,46 +511,106 @@ public class ThumbnailService {
                     // 반면 lease 상실(ASSET4091)로 실패한 지연 워커가 올린 자기 시도 키는 outbox 워커가 안전하게 수거하며
                     // 승자 워커의 썸네일 키는 건드리지 않는다.
                     if (storageCleanupOutboxService != null) {
-                        storageCleanupOutboxService.enqueueRequiresNew(
-                                thumbnailS3Key, null, java.time.LocalDateTime.now());
-                    } else if (assetRepository != null
+                        if (!budgetExpired) {
+                            try {
+                                if (bounded) {
+                                    storageCleanupOutboxService.enqueueRequiresNewUntil(
+                                            thumbnailS3Key, null, java.time.LocalDateTime.now(),
+                                            deadlineNanos, nanoTimeSupplier);
+                                } else {
+                                    storageCleanupOutboxService.enqueueRequiresNew(
+                                            thumbnailS3Key, null, java.time.LocalDateTime.now());
+                                }
+                            } catch (Exception outboxEx) {
+                                log.warn("[Thumbnail] 즉시 수거 outbox 등록이 남은 예산 내 실패 (선행 durable primary/followUp outbox로 복구) - assetId: {}, error: {}",
+                                        assetId, outboxEx.getMessage());
+                            }
+                        } else {
+                            log.info("[Thumbnail] 단계 예산 소진으로 즉시 outbox 추가 등록 생략 (선행 durable primary/followUp outbox 유지) - assetId: {}, key: {}",
+                                    assetId, thumbnailS3Key);
+                        }
+                    } else if (!bounded && assetRepository != null
                             && !assetRepository.existsByStatusAndThumbnailObjectKey(AssetStatus.ACTIVE, thumbnailS3Key)) {
                         safeDirectDeleteThumbnail(assetId, thumbnailS3Key);
                     }
                 } else if (uploadUncertain || uploadEntered) {
                     // 업로드 실패/불명확 시 기존 지연 안전망(primary/followUp)은 단축·삭제하지 않고 보존한 채
-                    // 즉시 수거용 outbox 행만 별도 등록한다.
+                    // 남은 예산이 있으면 즉시 수거용 outbox 행만 별도 등록하고, 예산 소진 시에는 선행 durable outbox에 위임한다.
                     if (storageCleanupOutboxService != null) {
-                        storageCleanupOutboxService.enqueueRequiresNew(
-                                thumbnailS3Key, null, java.time.LocalDateTime.now());
-                    } else {
+                        if (!budgetExpired) {
+                            try {
+                                if (bounded) {
+                                    storageCleanupOutboxService.enqueueRequiresNewUntil(
+                                            thumbnailS3Key, null, java.time.LocalDateTime.now(),
+                                            deadlineNanos, nanoTimeSupplier);
+                                } else {
+                                    storageCleanupOutboxService.enqueueRequiresNew(
+                                            thumbnailS3Key, null, java.time.LocalDateTime.now());
+                                }
+                            } catch (Exception outboxEx) {
+                                log.warn("[Thumbnail] 업로드 불명확 즉시 outbox 등록이 남은 예산 내 실패 (선행 durable primary/followUp outbox로 복구) - assetId: {}, error: {}",
+                                        assetId, outboxEx.getMessage());
+                            }
+                        } else {
+                            log.info("[Thumbnail] 단계 예산 소진으로 업로드 불명확 즉시 outbox 등록 생략 (선행 durable primary/followUp outbox 유지) - assetId: {}, key: {}",
+                                    assetId, thumbnailS3Key);
+                        }
+                    } else if (!bounded) {
                         safeDirectDeleteThumbnail(assetId, thumbnailS3Key);
                     }
                 }
             }
             if (claimedJob != null) {
-                try {
-                    boolean alreadyLinkedByThisAttempt = linkPhaseEntered
-                            && thumbnailS3Key != null
-                            && assetRepository != null
-                            && assetRepository.existsByStatusAndThumbnailObjectKey(AssetStatus.ACTIVE, thumbnailS3Key);
-                    if (alreadyLinkedByThisAttempt) {
-                        getSelf().markThumbnailJobSucceeded(
-                                claimedJob.jobId(), claimedJob.claimToken(), claimedJob.generation());
-                    } else {
-                        boolean terminal = isTerminalThumbnailFailure(e);
-                        getSelf().recordThumbnailJobFailure(
-                                claimedJob.jobId(), claimedJob.claimToken(), claimedJob.generation(), terminal,
-                                e.getMessage(), claimedJob.attempts());
+                if (isDeadlineExceeded(deadlineNanos, nanoTimeSupplier)) {
+                    log.info("[Thumbnail] 단계 예산 소진으로 영속 작업 상태 갱신 생략 (claimed_until TTL 만료 후 자동 재시도) - assetId: {}, jobId: {}",
+                            assetId, claimedJob.jobId());
+                } else {
+                    try {
+                        boolean alreadyLinkedByThisAttempt = linkPhaseEntered
+                                && thumbnailS3Key != null
+                                && assetRepository != null
+                                && (bounded
+                                        ? getSelf().isLinkedThumbnail(thumbnailS3Key, deadlineNanos, nanoTimeSupplier)
+                                        : assetRepository.existsByStatusAndThumbnailObjectKey(
+                                                AssetStatus.ACTIVE, thumbnailS3Key));
+                        if (alreadyLinkedByThisAttempt) {
+                            getSelf().markThumbnailJobSucceeded(
+                                    claimedJob.jobId(), claimedJob.claimToken(), claimedJob.generation(),
+                                    deadlineNanos, nanoTimeSupplier);
+                        } else {
+                            boolean terminal = isTerminalThumbnailFailure(e);
+                            getSelf().recordThumbnailJobFailure(
+                                    claimedJob.jobId(), claimedJob.claimToken(), claimedJob.generation(), terminal,
+                                    e.getMessage(), claimedJob.attempts(), deadlineNanos, nanoTimeSupplier);
+                        }
+                    } catch (Exception jobUpdateEx) {
+                        log.warn("[Thumbnail] 영속 썸네일 작업 상태 갱신 실패 (TTL 만료 후 자동 재시도) - assetId: {}, jobId: {}, error: {}",
+                                assetId, claimedJob.jobId(), jobUpdateEx.getMessage());
                     }
-                } catch (Exception jobUpdateEx) {
-                    log.warn("[Thumbnail] 영속 썸네일 작업 상태 갱신 실패 - assetId: {}, jobId: {}, error: {}",
-                            assetId, claimedJob.jobId(), jobUpdateEx.getMessage());
                 }
             }
             log.error("[Thumbnail] 썸네일 생성 실패 - assetId: {}, error: {}",
                     assetId, e.getMessage(), e);
         }
+    }
+
+    @Transactional(propagation = Propagation.REQUIRES_NEW, readOnly = true)
+    public boolean isLinkedThumbnail(String thumbnailKey, long deadlineNanos,
+                                     java.util.function.LongSupplier clock) {
+        applyDbDeadline(deadlineNanos, clock);
+        return assetRepository.existsByStatusAndThumbnailObjectKey(AssetStatus.ACTIVE, thumbnailKey);
+    }
+
+    private static long reserveCleanupMargin(long deadlineNanos, java.util.function.LongSupplier clock) {
+        if (!com.proovy.global.maintenance.DbDeadlineSupport.isBounded(deadlineNanos)) {
+            return Long.MAX_VALUE;
+        }
+        long remMs = remainingBudgetMs(deadlineNanos, clock);
+        if (remMs < 100L) {
+            return deadlineNanos;
+        }
+        long reserveMs = Math.min(50L, remMs / 4L);
+        return deadlineNanos - java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(reserveMs);
     }
 
     private static boolean isTerminalThumbnailFailure(Exception e) {
@@ -541,43 +623,52 @@ public class ThumbnailService {
 
     @Transactional(propagation = Propagation.REQUIRES_NEW)
     public int reapExhaustedExpiredThumbnailJobs() {
-        return reapExhaustedExpiredThumbnailJobs(DEFAULT_THUMBNAIL_JOBS_PER_RUN, DEFAULT_THUMBNAIL_TIME_BUDGET_MS);
+        return reapExhaustedExpiredThumbnailJobs(
+                DEFAULT_THUMBNAIL_JOBS_PER_RUN, Long.MAX_VALUE, System::nanoTime);
     }
 
     @Transactional(propagation = Propagation.REQUIRES_NEW)
     public int reapExhaustedExpiredThumbnailJobs(int batchSize, long remainingBudgetMs) {
+        long deadlineNanos = System.nanoTime() + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(
+                Math.max(1L, remainingBudgetMs));
+        return reapExhaustedExpiredThumbnailJobs(batchSize, deadlineNanos, System::nanoTime);
+    }
+
+    @Transactional(propagation = Propagation.REQUIRES_NEW)
+    public int reapExhaustedExpiredThumbnailJobs(int batchSize, long deadlineNanos,
+                                                 java.util.function.LongSupplier clock) {
         if (thumbnailJobRepository == null) {
             return 0;
         }
-        applyLocalStatementTimeouts(remainingBudgetMs);
+        applyDbDeadline(deadlineNanos, clock);
         return thumbnailJobRepository.markExhaustedExpiredRunningJobsFailedBounded(
                 java.time.LocalDateTime.now(), Math.max(1, batchSize));
     }
 
-    private void applyLocalStatementTimeouts(long remainingBudgetMs) {
-        if (entityManager == null) {
-            return;
-        }
-        long timeoutMs = Math.max(1L, Math.min(Math.max(1L, remainingBudgetMs), 30_000L));
-        entityManager.createNativeQuery("SELECT set_config('lock_timeout', :val, true)")
-                .setParameter("val", timeoutMs + "ms")
-                .getSingleResult();
-        entityManager.createNativeQuery("SELECT set_config('statement_timeout', :val, true)")
-                .setParameter("val", timeoutMs + "ms")
-                .getSingleResult();
+    private void applyDbDeadline(long deadlineNanos, java.util.function.LongSupplier clock) {
+        com.proovy.global.maintenance.DbDeadlineSupport.applyToEntityManager(
+                entityManager, deadlineNanos, clock, DEFAULT_THUMBNAIL_TIME_BUDGET_MS);
     }
 
     @Transactional(propagation = Propagation.REQUIRES_NEW)
     public ClaimedThumbnailJob claimThumbnailJobByAssetId(Long assetId) {
-        return claimThumbnailJobByAssetId(assetId, DEFAULT_THUMBNAIL_TIME_BUDGET_MS);
+        return claimThumbnailJobByAssetId(assetId, Long.MAX_VALUE, System::nanoTime);
     }
 
     @Transactional(propagation = Propagation.REQUIRES_NEW)
     public ClaimedThumbnailJob claimThumbnailJobByAssetId(Long assetId, long remainingBudgetMs) {
+        long deadlineNanos = System.nanoTime() + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(
+                Math.max(1L, remainingBudgetMs));
+        return claimThumbnailJobByAssetId(assetId, deadlineNanos, System::nanoTime);
+    }
+
+    @Transactional(propagation = Propagation.REQUIRES_NEW)
+    public ClaimedThumbnailJob claimThumbnailJobByAssetId(Long assetId, long deadlineNanos,
+                                                          java.util.function.LongSupplier clock) {
         if (thumbnailJobRepository == null || assetId == null) {
             return null;
         }
-        applyLocalStatementTimeouts(remainingBudgetMs);
+        applyDbDeadline(deadlineNanos, clock);
         java.time.LocalDateTime now = java.time.LocalDateTime.now();
         String token = java.util.UUID.randomUUID().toString();
         int updated = thumbnailJobRepository.claimByAssetIdIfDue(
@@ -585,6 +676,7 @@ public class ThumbnailService {
         if (updated == 0) {
             return null;
         }
+        applyDbDeadline(deadlineNanos, clock);
         return thumbnailJobRepository.findByAssetId(assetId)
                 .filter(j -> token.equals(j.getClaimToken()))
                 .map(j -> new ClaimedThumbnailJob(
@@ -594,15 +686,23 @@ public class ThumbnailService {
 
     @Transactional(propagation = Propagation.REQUIRES_NEW)
     public ClaimedThumbnailJob claimThumbnailJobById(Long jobId) {
-        return claimThumbnailJobById(jobId, DEFAULT_THUMBNAIL_TIME_BUDGET_MS);
+        return claimThumbnailJobById(jobId, Long.MAX_VALUE, System::nanoTime);
     }
 
     @Transactional(propagation = Propagation.REQUIRES_NEW)
     public ClaimedThumbnailJob claimThumbnailJobById(Long jobId, long remainingBudgetMs) {
+        long deadlineNanos = System.nanoTime() + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(
+                Math.max(1L, remainingBudgetMs));
+        return claimThumbnailJobById(jobId, deadlineNanos, System::nanoTime);
+    }
+
+    @Transactional(propagation = Propagation.REQUIRES_NEW)
+    public ClaimedThumbnailJob claimThumbnailJobById(Long jobId, long deadlineNanos,
+                                                     java.util.function.LongSupplier clock) {
         if (thumbnailJobRepository == null || jobId == null) {
             return null;
         }
-        applyLocalStatementTimeouts(remainingBudgetMs);
+        applyDbDeadline(deadlineNanos, clock);
         java.time.LocalDateTime now = java.time.LocalDateTime.now();
         String token = java.util.UUID.randomUUID().toString();
         int updated = thumbnailJobRepository.claimIfDue(
@@ -610,6 +710,7 @@ public class ThumbnailService {
         if (updated == 0) {
             return null;
         }
+        applyDbDeadline(deadlineNanos, clock);
         return thumbnailJobRepository.findById(jobId)
                 .filter(j -> token.equals(j.getClaimToken()))
                 .map(j -> new ClaimedThumbnailJob(
@@ -619,18 +720,34 @@ public class ThumbnailService {
 
     @Transactional(propagation = Propagation.REQUIRES_NEW)
     public void markThumbnailJobSucceeded(Long jobId, String claimToken, int generation) {
+        markThumbnailJobSucceeded(jobId, claimToken, generation, Long.MAX_VALUE, System::nanoTime);
+    }
+
+    @Transactional(propagation = Propagation.REQUIRES_NEW)
+    public void markThumbnailJobSucceeded(Long jobId, String claimToken, int generation,
+                                          long deadlineNanos, java.util.function.LongSupplier clock) {
         if (thumbnailJobRepository == null || jobId == null || claimToken == null) {
             return;
         }
+        applyDbDeadline(deadlineNanos, clock);
         thumbnailJobRepository.markSucceededIfOwned(jobId, claimToken, generation, java.time.LocalDateTime.now());
     }
 
     @Transactional(propagation = Propagation.REQUIRES_NEW)
     public void recordThumbnailJobFailure(Long jobId, String claimToken, int generation, boolean terminal,
                                           String errorMessage, int currentAttempts) {
+        recordThumbnailJobFailure(jobId, claimToken, generation, terminal, errorMessage, currentAttempts,
+                Long.MAX_VALUE, System::nanoTime);
+    }
+
+    @Transactional(propagation = Propagation.REQUIRES_NEW)
+    public void recordThumbnailJobFailure(Long jobId, String claimToken, int generation, boolean terminal,
+                                          String errorMessage, int currentAttempts,
+                                          long deadlineNanos, java.util.function.LongSupplier clock) {
         if (thumbnailJobRepository == null || jobId == null || claimToken == null) {
             return;
         }
+        applyDbDeadline(deadlineNanos, clock);
         java.time.LocalDateTime now = java.time.LocalDateTime.now();
         int retryIndex = Math.max(0, currentAttempts - 1);
         long backoffSeconds = Math.min(
@@ -645,9 +762,16 @@ public class ThumbnailService {
 
     @Transactional(propagation = Propagation.REQUIRES_NEW)
     public void deleteThumbnailJobIfOwned(Long jobId, String claimToken, int generation) {
+        deleteThumbnailJobIfOwned(jobId, claimToken, generation, Long.MAX_VALUE, System::nanoTime);
+    }
+
+    @Transactional(propagation = Propagation.REQUIRES_NEW)
+    public void deleteThumbnailJobIfOwned(Long jobId, String claimToken, int generation,
+                                          long deadlineNanos, java.util.function.LongSupplier clock) {
         if (thumbnailJobRepository == null || jobId == null || claimToken == null) {
             return;
         }
+        applyDbDeadline(deadlineNanos, clock);
         thumbnailJobRepository.deleteIfOwned(jobId, claimToken, generation);
     }
 
@@ -660,6 +784,36 @@ public class ThumbnailService {
             return false;
         }
         return thumbnailJobRepository.resetFailedForReplay(assetId, java.time.LocalDateTime.now()) > 0;
+    }
+
+    @Transactional(propagation = Propagation.REQUIRES_NEW, readOnly = true)
+    public boolean verifyAsyncThumbnailAttemptStillValid(
+            Long assetId, String thumbnailS3Key, AsyncThumbnailSafetyHandle safetyHandle,
+            ClaimedThumbnailJob claimedJob, long deadlineNanos, java.util.function.LongSupplier clock) {
+        if (claimedJob != null && thumbnailJobRepository != null) {
+            applyDbDeadline(deadlineNanos, clock);
+            if (!thumbnailJobRepository.existsActiveClaim(
+                    claimedJob.jobId(), claimedJob.claimToken(), claimedJob.generation(),
+                    java.time.LocalDateTime.now())) {
+                return false;
+            }
+        }
+        if (storageCleanupOutboxService != null && safetyHandle != null) {
+            applyDbDeadline(deadlineNanos, clock);
+            if (!storageCleanupOutboxService.isNeverClaimed(safetyHandle.primaryOutboxId())) {
+                return false;
+            }
+            applyDbDeadline(deadlineNanos, clock);
+            if (!storageCleanupOutboxService.isNeverClaimed(safetyHandle.followUpOutboxId())) {
+                return false;
+            }
+        }
+        if (noteRepository != null && assetRepository != null) {
+            applyDbDeadline(deadlineNanos, clock);
+            return assetRepository.existsByIdAndStatusAndPendingThumbnailObjectKey(
+                    assetId, AssetStatus.ACTIVE, thumbnailS3Key);
+        }
+        return true;
     }
 
     private boolean isAsyncThumbnailAttemptStillValid(
@@ -710,29 +864,42 @@ public class ThumbnailService {
     @Transactional(propagation = Propagation.REQUIRES_NEW)
     public AsyncThumbnailSafetyHandle claimAsyncThumbnailSafetyHandle(
             Long assetId, String thumbnailS3Key, ClaimedThumbnailJob claimedJob) {
-        return claimAsyncThumbnailSafetyHandle(assetId, thumbnailS3Key, claimedJob, DEFAULT_THUMBNAIL_TIME_BUDGET_MS);
+        return claimAsyncThumbnailSafetyHandle(assetId, thumbnailS3Key, claimedJob, Long.MAX_VALUE, System::nanoTime);
     }
 
     @Transactional(propagation = Propagation.REQUIRES_NEW)
     public AsyncThumbnailSafetyHandle claimAsyncThumbnailSafetyHandle(
             Long assetId, String thumbnailS3Key, ClaimedThumbnailJob claimedJob, long remainingBudgetMs) {
-        applyLocalStatementTimeouts(remainingBudgetMs);
+        long deadlineNanos = System.nanoTime() + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(
+                Math.max(1L, remainingBudgetMs));
+        return claimAsyncThumbnailSafetyHandle(assetId, thumbnailS3Key, claimedJob, deadlineNanos, System::nanoTime);
+    }
+
+    @Transactional(propagation = Propagation.REQUIRES_NEW)
+    public AsyncThumbnailSafetyHandle claimAsyncThumbnailSafetyHandle(
+            Long assetId, String thumbnailS3Key, ClaimedThumbnailJob claimedJob,
+            long deadlineNanos, java.util.function.LongSupplier clock) {
+        applyDbDeadline(deadlineNanos, clock);
         Asset asset = assetRepository.findById(assetId).orElse(null);
         if (asset == null || asset.getStatus() != AssetStatus.ACTIVE) {
             return null;
         }
         // 일관된 잠금 순서: Note(FOR NO KEY UPDATE) -> Asset 재조회 -> AssetThumbnailJob(FOR UPDATE)
+        // 복수 잠금/SQL 누적 대기가 절대 deadline을 넘지 않도록 매 잠금 직전 남은 예산을 재적용한다.
         if (noteRepository != null) {
+            applyDbDeadline(deadlineNanos, clock);
             noteRepository.lockByIdForNoKeyUpdate(asset.getNoteId());
             if (entityManager != null) {
                 entityManager.clear();
             }
         }
+        applyDbDeadline(deadlineNanos, clock);
         Asset locked = assetRepository.findById(assetId).orElse(null);
         if (locked == null || locked.getStatus() != AssetStatus.ACTIVE) {
             return null;
         }
         if (claimedJob != null && thumbnailJobRepository != null) {
+            applyDbDeadline(deadlineNanos, clock);
             AssetThumbnailJob job = thumbnailJobRepository.findByIdForUpdate(claimedJob.jobId()).orElse(null);
             // row 잠금 획득 직후의 현재 시각으로 lease 유효성을 판정하여 잠금 대기 중 만료 경합을 차단한다.
             java.time.LocalDateTime postLockNow = java.time.LocalDateTime.now();
@@ -749,12 +916,15 @@ public class ThumbnailService {
                 throw new BusinessException(ErrorCode.ASSET4091);
             }
         }
+        applyDbDeadline(deadlineNanos, clock);
         locked.claimPendingThumbnail(thumbnailS3Key);
         assetRepository.saveAndFlush(locked);
         if (storageCleanupOutboxService != null) {
+            applyDbDeadline(deadlineNanos, clock);
             java.time.LocalDateTime now = java.time.LocalDateTime.now();
             Long primaryId = storageCleanupOutboxService.enqueueInCurrentTx(
                     thumbnailS3Key, null, now.plusMinutes(ASYNC_THUMB_PRIMARY_SAFETY_MINUTES));
+            applyDbDeadline(deadlineNanos, clock);
             Long followUpId = storageCleanupOutboxService.enqueueInCurrentTx(
                     thumbnailS3Key, null, now.plusMinutes(ASYNC_THUMB_FOLLOWUP_SAFETY_MINUTES));
             return new AsyncThumbnailSafetyHandle(primaryId, followUpId);
@@ -1043,13 +1213,23 @@ public class ThumbnailService {
     public void updateAssetThumbnail(Long assetId, String thumbnailS3Key, Long safetyOutboxId,
                                      Long followUpOutboxId, ClaimedThumbnailJob claimedJob) {
         updateAssetThumbnail(assetId, thumbnailS3Key, safetyOutboxId, followUpOutboxId,
-                claimedJob, DEFAULT_THUMBNAIL_TIME_BUDGET_MS);
+                claimedJob, Long.MAX_VALUE, System::nanoTime);
     }
 
     @Transactional(propagation = Propagation.REQUIRES_NEW)
     public void updateAssetThumbnail(Long assetId, String thumbnailS3Key, Long safetyOutboxId,
                                      Long followUpOutboxId, ClaimedThumbnailJob claimedJob, long remainingBudgetMs) {
-        applyLocalStatementTimeouts(remainingBudgetMs);
+        long deadlineNanos = System.nanoTime() + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(
+                Math.max(1L, remainingBudgetMs));
+        updateAssetThumbnail(assetId, thumbnailS3Key, safetyOutboxId, followUpOutboxId,
+                claimedJob, deadlineNanos, System::nanoTime);
+    }
+
+    @Transactional(propagation = Propagation.REQUIRES_NEW)
+    public void updateAssetThumbnail(Long assetId, String thumbnailS3Key, Long safetyOutboxId,
+                                     Long followUpOutboxId, ClaimedThumbnailJob claimedJob,
+                                     long deadlineNanos, java.util.function.LongSupplier clock) {
+        applyDbDeadline(deadlineNanos, clock);
         Asset asset = assetRepository.findById(assetId)
                 .orElseThrow(() -> {
                     log.warn("[Thumbnail] Asset 미존재로 썸네일 연결 실패 - assetId: {}, thumbnailS3Key: {}",
@@ -1058,12 +1238,15 @@ public class ThumbnailService {
                 });
 
         // 일관된 잠금 순서: Note(FOR NO KEY UPDATE) -> Asset 재조회 -> AssetThumbnailJob(FOR UPDATE)
+        // 복수 잠금/SQL 누적 대기가 절대 deadline을 넘지 않도록 매 잠금 직전 남은 예산을 재적용한다.
         if (noteRepository != null) {
+            applyDbDeadline(deadlineNanos, clock);
             noteRepository.lockByIdForNoKeyUpdate(asset.getNoteId());
             if (entityManager != null) {
                 entityManager.clear();
             }
         }
+        applyDbDeadline(deadlineNanos, clock);
         Asset locked = assetRepository.findById(assetId)
                 .orElseThrow(() -> new BusinessException(ErrorCode.ASSET4041));
         if (locked.getStatus() != AssetStatus.ACTIVE) {
@@ -1071,6 +1254,7 @@ public class ThumbnailService {
         }
         AssetThumbnailJob lockedJob = null;
         if (claimedJob != null && thumbnailJobRepository != null) {
+            applyDbDeadline(deadlineNanos, clock);
             lockedJob = thumbnailJobRepository.findByIdForUpdate(claimedJob.jobId()).orElse(null);
             // row 잠금 획득 직후의 현재 시각으로 lease 유효성을 판정하여 잠금 대기 중 만료 경합을 차단한다.
             java.time.LocalDateTime postLockNow = java.time.LocalDateTime.now();
@@ -1104,19 +1288,24 @@ public class ThumbnailService {
             throw new BusinessException(ErrorCode.ASSET4091);
         }
         if (storageCleanupOutboxService != null) {
-            if (safetyOutboxId != null && safetyOutboxId > 0
-                    && !storageCleanupOutboxService.deleteOutboxIfNeverClaimedInCurrentTx(safetyOutboxId)) {
-                log.warn("[Thumbnail] 안전망 outbox가 이미 정리 선점 이력이 있어 썸네일 연결을 영구 중단 - assetId: {}, outboxId: {}",
-                        assetId, safetyOutboxId);
-                throw new BusinessException(ErrorCode.ASSET4091);
+            if (safetyOutboxId != null && safetyOutboxId > 0) {
+                applyDbDeadline(deadlineNanos, clock);
+                if (!storageCleanupOutboxService.deleteOutboxIfNeverClaimedInCurrentTx(safetyOutboxId)) {
+                    log.warn("[Thumbnail] 안전망 outbox가 이미 정리 선점 이력이 있어 썸네일 연결을 영구 중단 - assetId: {}, outboxId: {}",
+                            assetId, safetyOutboxId);
+                    throw new BusinessException(ErrorCode.ASSET4091);
+                }
             }
-            if (followUpOutboxId != null && followUpOutboxId > 0
-                    && !storageCleanupOutboxService.deleteOutboxIfNeverClaimedInCurrentTx(followUpOutboxId)) {
-                log.warn("[Thumbnail] 후속 안전망 outbox가 이미 정리 선점 이력이 있어 썸네일 연결을 영구 중단 - assetId: {}, outboxId: {}",
-                        assetId, followUpOutboxId);
-                throw new BusinessException(ErrorCode.ASSET4091);
+            if (followUpOutboxId != null && followUpOutboxId > 0) {
+                applyDbDeadline(deadlineNanos, clock);
+                if (!storageCleanupOutboxService.deleteOutboxIfNeverClaimedInCurrentTx(followUpOutboxId)) {
+                    log.warn("[Thumbnail] 후속 안전망 outbox가 이미 정리 선점 이력이 있어 썸네일 연결을 영구 중단 - assetId: {}, outboxId: {}",
+                            assetId, followUpOutboxId);
+                    throw new BusinessException(ErrorCode.ASSET4091);
+                }
             }
         }
+        applyDbDeadline(deadlineNanos, clock);
         String previousThumbnailKey = locked.getThumbnailObjectKey();
         if (storageCleanupOutboxService != null
                 && previousThumbnailKey != null
@@ -1133,6 +1322,7 @@ public class ThumbnailService {
         }
         assetRepository.saveAndFlush(locked);
         if (lockedJob != null) {
+            applyDbDeadline(deadlineNanos, clock);
             // 동일 트랜잭션 안에서 자산 연결과 작업 SUCCEEDED 전이를 원자 확정한다.
             lockedJob.markSucceeded(now);
             thumbnailJobRepository.saveAndFlush(lockedJob);

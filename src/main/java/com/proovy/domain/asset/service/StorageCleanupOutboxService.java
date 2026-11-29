@@ -192,14 +192,26 @@ public class StorageCleanupOutboxService {
      * 별도 트랜잭션(REQUIRES_NEW)으로 outbox에 등록한다 (예: confirm 롤백 시 고아 객체 정리).
      */
     public Long enqueueRequiresNew(String objectKey, Long generation, LocalDateTime notBefore) {
+        return enqueueRequiresNewUntil(objectKey, generation, notBefore, Long.MAX_VALUE, null);
+    }
+
+    /**
+     * 절대 {@code deadlineNanos} 예산 안에서만 별도 트랜잭션(REQUIRES_NEW)으로 outbox에 등록한다.
+     * bounded 호출이 이미 만료된 경우 무제한 폴백하지 않고 즉시 예외를 발생시킨다.
+     */
+    public Long enqueueRequiresNewUntil(String objectKey, Long generation, LocalDateTime notBefore,
+                                        long deadlineNanos, java.util.function.LongSupplier nanoTimeSupplier) {
         if (objectKey == null || objectKey.isBlank()) {
             return null;
         }
-        StorageCleanupOutbox saved = executeRequiresNew(() -> outboxRepository.saveAndFlush(StorageCleanupOutbox.builder()
-                .objectKey(objectKey)
-                .generation(generation)
-                .notBefore(notBefore != null ? notBefore : LocalDateTime.now())
-                .build()));
+        StorageCleanupOutbox saved = executeRequiresNewUntil(
+                () -> outboxRepository.saveAndFlush(StorageCleanupOutbox.builder()
+                        .objectKey(objectKey)
+                        .generation(generation)
+                        .notBefore(notBefore != null ? notBefore : LocalDateTime.now())
+                        .build()),
+                deadlineNanos,
+                nanoTimeSupplier);
         return saved != null ? saved.getId() : null;
     }
 
@@ -370,12 +382,11 @@ public class StorageCleanupOutboxService {
             int maxPages, long deadlineNanos, java.util.function.LongSupplier nanoTimeSupplier) {
         int boundedMaxPages = Math.max(1, maxPages);
         java.util.function.LongSupplier clock = nanoTimeSupplier != null ? nanoTimeSupplier : System::nanoTime;
-        long leaseBudgetMs = remainingBudgetMs(deadlineNanos, clock);
-        if (leaseBudgetMs <= 0L) {
+        if (com.proovy.global.maintenance.DbDeadlineSupport.isExpired(deadlineNanos, clock)) {
             return new ReconcileResult(0, 0, 0, false, true, false);
         }
 
-        AcquiredReconcileLease lease = acquireReconcileLease(leaseBudgetMs);
+        AcquiredReconcileLease lease = acquireReconcileLease(deadlineNanos, clock);
         if (reconcileStateRepository != null && lease == null) {
             log.info("[CleanupReconcile] 다른 인스턴스/Job이 유효한 대조 커서 lease를 보유 중이어서 건너뜀");
             return new ReconcileResult(0, 0, 0, false, true, false);
@@ -391,9 +402,10 @@ public class StorageCleanupOutboxService {
         boolean cursorReset = false;
 
         try {
-            while (pagesScanned < boundedMaxPages && clock.getAsLong() < deadlineNanos) {
+            while (pagesScanned < boundedMaxPages && !com.proovy.global.maintenance.DbDeadlineSupport.isExpired(deadlineNanos, clock)) {
                 GcsService.ListedBlobPage page;
-                try (var gcsScope = GcsDeadlineContext.scope(deadlineNanos, clock)) {
+                long listDeadlineNanos = reserveCleanupMargin(deadlineNanos, clock);
+                try (var gcsScope = GcsDeadlineContext.scope(listDeadlineNanos, clock)) {
                     page = gcsService.listObjectsPage(RECONCILE_PREFIX, pageToken, RECONCILE_PAGE_SIZE);
                     if (page == null) {
                         log.warn("[CleanupReconcile] GCS 페이지 목록 조회가 null 응답 반환 (무제한 listObjects 폴백 금지, 커서 보존 후 실패 전파) - pageTokenPresent={}",
@@ -405,13 +417,17 @@ public class StorageCleanupOutboxService {
                     log.warn("[CleanupReconcile] 무효/만료 GCS 페이지 커서 확정 - 다음 주기에서 처음부터 재스캔하도록 CAS 커서 초기화 시도: {}",
                             invalidTokenEx.getMessage());
                     boolean resetApplied = false;
-                    if (pageToken != null) {
-                        long resetBudgetMs = remainingBudgetMs(deadlineNanos, clock);
-                        resetApplied = advanceReconcileCursorCas(
-                                leaseToken, expectedVersion, null, false, Math.max(1L, resetBudgetMs));
+                    if (pageToken != null && !com.proovy.global.maintenance.DbDeadlineSupport.isExpired(deadlineNanos, clock)) {
+                        try {
+                            resetApplied = advanceReconcileCursorCas(
+                                    leaseToken, expectedVersion, null, false, deadlineNanos, clock);
+                        } catch (RuntimeException resetEx) {
+                            log.warn("[CleanupReconcile] 무효 토큰 커서 초기화가 남은 예산 내 완료되지 못해 다음 주기로 이월: {}",
+                                    resetEx.getMessage());
+                        }
                     }
                     if (!resetApplied) {
-                        log.warn("[CleanupReconcile] 무효 토큰 커서 초기화 중 CAS/lease 소유권 상실 - reset 대신 경합 이월 보고 (expectedVersion={})",
+                        log.warn("[CleanupReconcile] 무효 토큰 커서 초기화 미적용(CAS 상실 또는 예산 소진) - 경합/예산 이월 보고 (expectedVersion={})",
                                 expectedVersion);
                     }
                     return new ReconcileResult(pagesScanned, orphansDeleted, missingGenSkipped, true, true, resetApplied);
@@ -437,13 +453,27 @@ public class StorageCleanupOutboxService {
                     break;
                 }
 
+                // 예산이 이미 소진된 경우 새 grace timeout을 할당하지 않고 커서 전진을 이월한다(다음 주기가 멱등 재스캔).
+                if (com.proovy.global.maintenance.DbDeadlineSupport.isExpired(deadlineNanos, clock)) {
+                    log.info("[CleanupReconcile] 페이지 처리 후 단계 예산 만료로 커서 전진 생략(이월) - expectedVersion={}",
+                            expectedVersion);
+                    deferred = true;
+                    break;
+                }
+
                 String nextToken = (page.nextPageToken() != null && !page.nextPageToken().isBlank())
                         ? page.nextPageToken()
                         : null;
-                long casBudgetMs = remainingBudgetMs(deadlineNanos, clock);
-                boolean advanced = advanceReconcileCursorCas(
-                        leaseToken, expectedVersion, nextToken, nextToken == null,
-                        casBudgetMs > 0L ? casBudgetMs : 1_000L);
+                boolean advanced;
+                try {
+                    advanced = advanceReconcileCursorCas(
+                            leaseToken, expectedVersion, nextToken, nextToken == null, deadlineNanos, clock);
+                } catch (RuntimeException casEx) {
+                    log.warn("[CleanupReconcile] 커서 CAS가 남은 예산 내 완료되지 못해 다음 주기로 이월 - expectedVersion={}, error={}",
+                            expectedVersion, casEx.getMessage());
+                    deferred = true;
+                    break;
+                }
                 if (!advanced) {
                     log.warn("[CleanupReconcile] 대조 커서 CAS/lease 소유권 상실로 스캔 중단 (후속 워커 커서 보존) - expectedVersion={}",
                             expectedVersion);
@@ -456,13 +486,25 @@ public class StorageCleanupOutboxService {
                     break;
                 }
             }
-            if (pageToken != null || clock.getAsLong() >= deadlineNanos) {
+            if (pageToken != null || com.proovy.global.maintenance.DbDeadlineSupport.isExpired(deadlineNanos, clock)) {
                 deferred = true;
             }
             return new ReconcileResult(pagesScanned, orphansDeleted, missingGenSkipped, true, deferred, cursorReset);
         } finally {
-            releaseReconcileLease(leaseToken);
+            releaseReconcileLease(leaseToken, deadlineNanos, clock);
         }
+    }
+
+    private static long reserveCleanupMargin(long deadlineNanos, java.util.function.LongSupplier clock) {
+        if (!com.proovy.global.maintenance.DbDeadlineSupport.isBounded(deadlineNanos)) {
+            return Long.MAX_VALUE;
+        }
+        long remMs = com.proovy.global.maintenance.DbDeadlineSupport.remainingMs(deadlineNanos, clock, RECONCILE_TIME_BUDGET_MS);
+        if (remMs <= 100L) {
+            return deadlineNanos;
+        }
+        long reserveMs = Math.min(40L, remMs / 5L);
+        return deadlineNanos - java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(reserveMs);
     }
 
     public String currentReconcileCursor() {
@@ -477,20 +519,25 @@ public class StorageCleanupOutboxService {
                 ORPHAN_RECONCILER_NAME, RECONCILE_PREFIX, LocalDateTime.now()));
     }
 
-    private AcquiredReconcileLease acquireReconcileLease(long remainingBudgetMs) {
+    private AcquiredReconcileLease acquireReconcileLease(long deadlineNanos,
+                                                         java.util.function.LongSupplier clock) {
         if (reconcileStateRepository == null) {
             return null;
         }
         String token = UUID.randomUUID().toString();
         LocalDateTime now = LocalDateTime.now();
         LocalDateTime leaseUntil = now.plusSeconds(RECONCILE_LEASE_SECONDS);
-        return executeRequiresNew(() -> {
+        return executeRequiresNewUntil(() -> {
             reconcileStateRepository.ensureRowExists(ORPHAN_RECONCILER_NAME, RECONCILE_PREFIX, now);
+            com.proovy.global.maintenance.DbDeadlineSupport.applyToEntityManager(
+                    entityManager, deadlineNanos, clock, RECONCILE_TIME_BUDGET_MS);
             int acquired = reconcileStateRepository.acquireLeaseIfAvailable(
                     ORPHAN_RECONCILER_NAME, token, leaseUntil, now);
             if (acquired == 0) {
                 return null;
             }
+            com.proovy.global.maintenance.DbDeadlineSupport.applyToEntityManager(
+                    entityManager, deadlineNanos, clock, RECONCILE_TIME_BUDGET_MS);
             StorageReconcileState state = reconcileStateRepository.findById(ORPHAN_RECONCILER_NAME).orElse(null);
             if (state == null || !token.equals(state.getLeaseToken())) {
                 return null;
@@ -500,11 +547,12 @@ public class StorageCleanupOutboxService {
                     ? state.getPageToken()
                     : null;
             return new AcquiredReconcileLease(token, currentToken, state.getCursorVersion());
-        }, remainingBudgetMs);
+        }, deadlineNanos, clock);
     }
 
     private boolean advanceReconcileCursorCas(String leaseToken, long expectedVersion,
-                                              String nextToken, boolean completed, long remainingBudgetMs) {
+                                              String nextToken, boolean completed,
+                                              long deadlineNanos, java.util.function.LongSupplier clock) {
         if (reconcileStateRepository == null) {
             return true;
         }
@@ -515,7 +563,7 @@ public class StorageCleanupOutboxService {
         LocalDateTime now = LocalDateTime.now();
         LocalDateTime renewedUntil = now.plusSeconds(RECONCILE_LEASE_SECONDS);
         LocalDateTime completedAt = completed ? now : null;
-        return Boolean.TRUE.equals(executeRequiresNew(() -> reconcileStateRepository.advanceCursorIfOwned(
+        return Boolean.TRUE.equals(executeRequiresNewUntil(() -> reconcileStateRepository.advanceCursorIfOwned(
                 ORPHAN_RECONCILER_NAME,
                 RECONCILE_PREFIX,
                 leaseToken,
@@ -523,16 +571,21 @@ public class StorageCleanupOutboxService {
                 normalized,
                 renewedUntil,
                 now,
-                completedAt) > 0, remainingBudgetMs));
+                completedAt) > 0, deadlineNanos, clock));
     }
 
-    private void releaseReconcileLease(String leaseToken) {
+    private void releaseReconcileLease(String leaseToken, long deadlineNanos,
+                                       java.util.function.LongSupplier clock) {
         if (reconcileStateRepository == null || leaseToken == null) {
             return;
         }
+        if (com.proovy.global.maintenance.DbDeadlineSupport.isExpired(deadlineNanos, clock)) {
+            log.info("[CleanupReconcile] 단계 예산 만료로 대조 커서 lease DB 해제 생략 (TTL 만료 후 자동 회수)");
+            return;
+        }
         try {
-            executeRequiresNew(() -> reconcileStateRepository.releaseLeaseIfOwned(
-                    ORPHAN_RECONCILER_NAME, leaseToken, LocalDateTime.now()));
+            executeRequiresNewUntil(() -> reconcileStateRepository.releaseLeaseIfOwned(
+                    ORPHAN_RECONCILER_NAME, leaseToken, LocalDateTime.now()), deadlineNanos, clock);
         } catch (Exception e) {
             log.warn("[CleanupReconcile] 대조 커서 lease 해제 실패 (TTL 만료 후 자동 회수): {}", e.getMessage());
         }
@@ -565,12 +618,12 @@ public class StorageCleanupOutboxService {
         }
 
         // 페이지 전체 후보를 단일 REPEATABLE READ 스냅샷 + 3회 배치 IN 조회로 일괄 판정한다.
-        long snapshotBudgetMs = remainingBudgetMs(deadlineNanos, nanoTimeSupplier);
-        if (snapshotBudgetMs <= 0L) {
+        if (com.proovy.global.maintenance.DbDeadlineSupport.isExpired(deadlineNanos, nanoTimeSupplier)) {
             return new PageReconcileOutcome(false, 0, 0);
         }
-        PageSnapshotResult snapshot = executeRepeatableReadReadOnly(
-                () -> lookupProtectedKeysInBatch(candidateKeys), snapshotBudgetMs);
+        PageSnapshotResult snapshot = executeRepeatableReadReadOnlyUntil(
+                () -> lookupProtectedKeysInBatch(candidateKeys, deadlineNanos, nanoTimeSupplier),
+                deadlineNanos, nanoTimeSupplier);
         java.util.Set<String> protectedKeys = snapshot != null ? snapshot.protectedKeys() : java.util.Set.of();
         java.util.Set<String> abandonedPendingKeys = snapshot != null
                 ? snapshot.abandonedActivePendingThumbKeys()
@@ -583,7 +636,7 @@ public class StorageCleanupOutboxService {
             if (protectedKeys.contains(key)) {
                 continue;
             }
-            if (nanoTimeSupplier.getAsLong() >= deadlineNanos) {
+            if (com.proovy.global.maintenance.DbDeadlineSupport.isExpired(deadlineNanos, nanoTimeSupplier)) {
                 log.info("[CleanupReconcile] 시간 예산 도달로 페이지 나머지 후보 수거를 다음 주기로 이월");
                 return new PageReconcileOutcome(false, deletedCount, missingGenSkipped);
             }
@@ -599,30 +652,56 @@ public class StorageCleanupOutboxService {
                 log.info("[CleanupReconcile] 미참조 고아 GCS 객체 수거 완료 - key: {}, generation: {}",
                         key, blob.generation());
             } catch (Exception e) {
+                if (com.proovy.global.maintenance.DbDeadlineSupport.isExpired(deadlineNanos, nanoTimeSupplier)) {
+                    // 예산 만료 시 무제한 outbox DB 쓰기를 시작하지 않고 현 페이지를 미완료로 반환해 다음 주기에 재처리한다.
+                    log.info("[CleanupReconcile] 고아 객체 삭제 실패 시 단계 예산 소진으로 outbox 쓰기 생략 및 페이지 이월 - key: {}", key);
+                    return new PageReconcileOutcome(false, deletedCount, missingGenSkipped);
+                }
                 log.warn("[CleanupReconcile] 미참조 고아 GCS 객체 삭제 실패 (outbox 이월) - key: {}, generation: {}, error: {}",
                         key, blob.generation(), e.getMessage());
-                enqueueRequiresNew(key, blob.generation(), LocalDateTime.now().plusSeconds(RETRY_DELAY_SECONDS));
+                try {
+                    enqueueRequiresNewUntil(key, blob.generation(),
+                            LocalDateTime.now().plusSeconds(RETRY_DELAY_SECONDS), deadlineNanos, nanoTimeSupplier);
+                } catch (Exception enqueueEx) {
+                    log.warn("[CleanupReconcile] outbox 이월 기록이 남은 예산 내 실패하여 현 페이지를 보존 - key: {}, error: {}",
+                            key, enqueueEx.getMessage());
+                    return new PageReconcileOutcome(false, deletedCount, missingGenSkipped);
+                }
             }
             if (abandonedPendingKeys.contains(key) && assetRepository != null) {
-                long clearBudgetMs = remainingBudgetMs(deadlineNanos, nanoTimeSupplier);
-                if (clearBudgetMs > 0L) {
-                    executeRequiresNew(() -> assetRepository.clearAbandonedActivePendingThumbnail(key), clearBudgetMs);
+                if (com.proovy.global.maintenance.DbDeadlineSupport.isExpired(deadlineNanos, nanoTimeSupplier)) {
+                    return new PageReconcileOutcome(false, deletedCount, missingGenSkipped);
+                }
+                try {
+                    executeRequiresNewUntil(
+                            () -> assetRepository.clearAbandonedActivePendingThumbnail(key),
+                            deadlineNanos, nanoTimeSupplier);
+                } catch (Exception clearEx) {
+                    log.warn("[CleanupReconcile] abandoned pending 표식 해제 예산 초과로 이월 - key: {}, error: {}",
+                            key, clearEx.getMessage());
+                    return new PageReconcileOutcome(false, deletedCount, missingGenSkipped);
                 }
             }
         }
         return new PageReconcileOutcome(true, deletedCount, missingGenSkipped);
     }
 
-    private PageSnapshotResult lookupProtectedKeysInBatch(java.util.Set<String> candidateKeys) {
+    private PageSnapshotResult lookupProtectedKeysInBatch(java.util.Set<String> candidateKeys,
+                                                          long deadlineNanos,
+                                                          java.util.function.LongSupplier nanoTimeSupplier) {
         java.util.Set<String> protectedKeys = new java.util.HashSet<>();
         java.util.Set<String> activePendingThumbKeys = new java.util.HashSet<>();
 
+        com.proovy.global.maintenance.DbDeadlineSupport.applyToEntityManager(
+                entityManager, deadlineNanos, nanoTimeSupplier, RECONCILE_TIME_BUDGET_MS);
         List<String> outboxKeys = outboxRepository.findObjectKeysIn(candidateKeys);
         if (outboxKeys != null) {
             protectedKeys.addAll(outboxKeys);
         }
 
         if (assetRepository != null) {
+            com.proovy.global.maintenance.DbDeadlineSupport.applyToEntityManager(
+                    entityManager, deadlineNanos, nanoTimeSupplier, RECONCILE_TIME_BUDGET_MS);
             List<Object[]> assetRefs = assetRepository.findKeyReferencesIn(candidateKeys);
             if (assetRefs != null) {
                 for (Object[] row : assetRefs) {
@@ -656,6 +735,8 @@ public class StorageCleanupOutboxService {
         }
 
         if (turnAttachmentRepository != null) {
+            com.proovy.global.maintenance.DbDeadlineSupport.applyToEntityManager(
+                    entityManager, deadlineNanos, nanoTimeSupplier, RECONCILE_TIME_BUDGET_MS);
             List<Object[]> turnRefs = turnAttachmentRepository.findKeyReferencesIn(candidateKeys);
             if (turnRefs != null) {
                 for (Object[] row : turnRefs) {
@@ -702,8 +783,10 @@ public class StorageCleanupOutboxService {
                 continue;
             }
             String token = UUID.randomUUID().toString();
-            long claimBudgetMs = remainingBudgetMs(deadlineNanos, nanoTimeSupplier);
-            Boolean claimed = executeRequiresNew(() -> {
+            if (com.proovy.global.maintenance.DbDeadlineSupport.isExpired(deadlineNanos, nanoTimeSupplier)) {
+                break;
+            }
+            Boolean claimed = executeRequiresNewUntil(() -> {
                 boolean activeInAssets = assetRepository != null
                         && (assetRepository.existsByStatusAndObjectKey(AssetStatus.ACTIVE, item.getObjectKey())
                                 || assetRepository.existsByStatusAndThumbnailObjectKey(AssetStatus.ACTIVE, item.getObjectKey()));
@@ -711,12 +794,16 @@ public class StorageCleanupOutboxService {
                         && turnAttachmentRepository.existsByObjectKeyOrThumbnailObjectKey(item.getObjectKey(), item.getObjectKey());
                 if (activeInAssets || activeInTurnAttachments) {
                     // 이미 ACTIVE 자산 또는 TurnAttachment에 연결 완료된 키는 안전망 outbox에서 제거하고 GCS 삭제하지 않는다.
+                    com.proovy.global.maintenance.DbDeadlineSupport.applyToEntityManager(
+                            entityManager, deadlineNanos, nanoTimeSupplier, RECONCILE_TIME_BUDGET_MS);
                     outboxRepository.deleteById(id);
                     return false;
                 }
+                com.proovy.global.maintenance.DbDeadlineSupport.applyToEntityManager(
+                        entityManager, deadlineNanos, nanoTimeSupplier, RECONCILE_TIME_BUDGET_MS);
                 LocalDateTime now = LocalDateTime.now();
                 return outboxRepository.claimIfDue(id, token, now, now.plusSeconds(CLAIM_SECONDS)) > 0;
-            }, claimBudgetMs);
+            }, deadlineNanos, nanoTimeSupplier);
             if (!Boolean.TRUE.equals(claimed)) {
                 continue;
             }
@@ -727,78 +814,88 @@ public class StorageCleanupOutboxService {
                 } else {
                     gcsService.deleteFile(item.getObjectKey());
                 }
-                executeRequiresNew(() -> {
+                if (com.proovy.global.maintenance.DbDeadlineSupport.isExpired(deadlineNanos, nanoTimeSupplier)) {
+                    log.info("[CleanupOutbox] GCS 삭제 직후 단계 예산 소진으로 outbox 완료 행 제거 이월(재실행 멱등) - id: {}", id);
+                    break;
+                }
+                executeRequiresNewUntil(() -> {
                     int deleted = outboxRepository.deleteIfOwned(id, token);
                     if (deleted > 0 && assetRepository != null && !outboxRepository.existsByObjectKey(item.getObjectKey())) {
                         // 해당 키의 안전망 outbox가 모두 소진되면 영구 연결 불가 시도의 pending 표식도 원자적으로 해제한다.
+                        com.proovy.global.maintenance.DbDeadlineSupport.applyToEntityManager(
+                                entityManager, deadlineNanos, nanoTimeSupplier, RECONCILE_TIME_BUDGET_MS);
                         assetRepository.clearAbandonedActivePendingThumbnail(item.getObjectKey());
                     }
                     return deleted > 0;
-                }, remainingBudgetMs(deadlineNanos, nanoTimeSupplier));
+                }, deadlineNanos, nanoTimeSupplier);
             } catch (Exception e) {
                 log.warn("[CleanupOutbox] GCS 객체 삭제 실패 (재시도 예약) - id: {}, key: {}, error: {}",
                         id, item.getObjectKey(), e.getMessage());
+                if (com.proovy.global.maintenance.DbDeadlineSupport.isExpired(deadlineNanos, nanoTimeSupplier)) {
+                    log.info("[CleanupOutbox] 단계 예산 소진으로 실패 기록 DB 쓰기 생략 (claimed_until TTL 만료 후 자동 재시도) - id: {}", id);
+                    break;
+                }
                 String truncated = e.getMessage() != null && e.getMessage().length() > 500
                         ? e.getMessage().substring(0, 500)
                         : e.getMessage();
-                executeRequiresNew(() -> {
-                    LocalDateTime now = LocalDateTime.now();
-                    return outboxRepository.recordFailureIfOwned(
-                            id, token, truncated, now.plusSeconds(RETRY_DELAY_SECONDS), now) > 0;
-                });
+                try {
+                    executeRequiresNewUntil(() -> {
+                        LocalDateTime now = LocalDateTime.now();
+                        return outboxRepository.recordFailureIfOwned(
+                                id, token, truncated, now.plusSeconds(RETRY_DELAY_SECONDS), now) > 0;
+                    }, deadlineNanos, nanoTimeSupplier);
+                } catch (Exception recordEx) {
+                    log.warn("[CleanupOutbox] 실패 기록 DB 갱신 예산 초과 (claimed_until TTL 만료 후 자동 재시도) - id: {}, error: {}",
+                            id, recordEx.getMessage());
+                    break;
+                }
             }
         }
         return processed;
     }
 
-    private static long remainingBudgetMs(long deadlineNanos, java.util.function.LongSupplier nanoTimeSupplier) {
-        if (deadlineNanos == Long.MAX_VALUE || nanoTimeSupplier == null) {
-            return RECONCILE_TIME_BUDGET_MS;
-        }
-        long remainingNanos = deadlineNanos - nanoTimeSupplier.getAsLong();
-        if (remainingNanos <= 0L) {
-            return 0L;
-        }
-        return Math.max(1L, java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(remainingNanos));
-    }
-
-    private void applyLocalStatementTimeouts(long remainingBudgetMs) {
-        if (entityManager == null || remainingBudgetMs <= 0L) {
-            return;
-        }
-        long timeoutMs = Math.max(1L, Math.min(remainingBudgetMs, 30_000L));
-        entityManager.createNativeQuery("SELECT set_config('lock_timeout', :val, true)")
-                .setParameter("val", timeoutMs + "ms")
-                .getSingleResult();
-        entityManager.createNativeQuery("SELECT set_config('statement_timeout', :val, true)")
-                .setParameter("val", timeoutMs + "ms")
-                .getSingleResult();
-    }
-
     private <T> T executeRequiresNew(java.util.function.Supplier<T> work) {
-        return executeRequiresNew(work, 0L);
+        return executeRequiresNewUntil(work, Long.MAX_VALUE, null);
     }
 
-    private <T> T executeRequiresNew(java.util.function.Supplier<T> work, long remainingBudgetMs) {
+    private <T> T executeRequiresNewUntil(java.util.function.Supplier<T> work,
+                                          long deadlineNanos,
+                                          java.util.function.LongSupplier nanoTimeSupplier) {
+        if (com.proovy.global.maintenance.DbDeadlineSupport.isBounded(deadlineNanos)) {
+            com.proovy.global.maintenance.DbDeadlineSupport.requireRemainingMs(
+                    deadlineNanos, nanoTimeSupplier, RECONCILE_TIME_BUDGET_MS);
+        }
         if (transactionManager != null) {
             TransactionTemplate requiresNew = new TransactionTemplate(transactionManager);
             requiresNew.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
             return requiresNew.execute(status -> {
-                applyLocalStatementTimeouts(remainingBudgetMs);
+                if (com.proovy.global.maintenance.DbDeadlineSupport.isBounded(deadlineNanos)) {
+                    com.proovy.global.maintenance.DbDeadlineSupport.applyToEntityManager(
+                            entityManager, deadlineNanos, nanoTimeSupplier, RECONCILE_TIME_BUDGET_MS);
+                }
                 return work.get();
             });
         }
         return work.get();
     }
 
-    private <T> T executeRepeatableReadReadOnly(java.util.function.Supplier<T> work, long remainingBudgetMs) {
+    private <T> T executeRepeatableReadReadOnlyUntil(java.util.function.Supplier<T> work,
+                                                     long deadlineNanos,
+                                                     java.util.function.LongSupplier nanoTimeSupplier) {
+        if (com.proovy.global.maintenance.DbDeadlineSupport.isBounded(deadlineNanos)) {
+            com.proovy.global.maintenance.DbDeadlineSupport.requireRemainingMs(
+                    deadlineNanos, nanoTimeSupplier, RECONCILE_TIME_BUDGET_MS);
+        }
         if (transactionManager != null) {
             TransactionTemplate template = new TransactionTemplate(transactionManager);
             template.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
             template.setIsolationLevel(TransactionDefinition.ISOLATION_REPEATABLE_READ);
             template.setReadOnly(true);
             return template.execute(status -> {
-                applyLocalStatementTimeouts(remainingBudgetMs);
+                if (com.proovy.global.maintenance.DbDeadlineSupport.isBounded(deadlineNanos)) {
+                    com.proovy.global.maintenance.DbDeadlineSupport.applyToEntityManager(
+                            entityManager, deadlineNanos, nanoTimeSupplier, RECONCILE_TIME_BUDGET_MS);
+                }
                 return work.get();
             });
         }

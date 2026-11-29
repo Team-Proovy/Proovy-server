@@ -1987,8 +1987,21 @@ class AssetsConfirmPostgresTest {
         verify(gcsService, never()).deleteFile(orphanSlow2, 982L);
         verify(gcsService, never()).listObjectsPage("users/", "tok-after-slow", pageSize);
 
-        // 다음 주기(충분한 예산)에서 같은 페이지를 이어 처리해 두 번째 객체를 수거하고 tok-after-slow까지 완료한다
-        storageCleanupOutboxService.reconcileOrphanStorageObjects(5_000L);
+        // The expired stage leaves its lease in place. A contender must wait for that lease to expire.
+        var whileLeased = storageCleanupOutboxService.reconcileOrphanStorageObjects(2, 5_000L);
+        assertThat(whileLeased.leaseAcquired()).isFalse();
+        assertThat(whileLeased.deferred()).isTrue();
+        verify(gcsService, never()).deleteFile(orphanSlow2, 982L);
+        verify(gcsService, never()).listObjectsPage("users/", "tok-after-slow", pageSize);
+
+        assertThat(jdbcTemplate.update("""
+                UPDATE storage_reconcile_state SET lease_until = ?
+                WHERE reconciler_name = ? AND page_token IS NULL AND lease_token IS NOT NULL
+                """, java.sql.Timestamp.valueOf(LocalDateTime.now().minusSeconds(1)),
+                StorageCleanupOutboxService.ORPHAN_RECONCILER_NAME)).isEqualTo(1);
+
+        var recovered = storageCleanupOutboxService.reconcileOrphanStorageObjects(2, 5_000L);
+        assertThat(recovered.leaseAcquired()).isTrue();
         verify(gcsService, times(1)).deleteFile(orphanSlow2, 982L);
         verify(gcsService, times(1)).listObjectsPage("users/", "tok-after-slow", pageSize);
     }

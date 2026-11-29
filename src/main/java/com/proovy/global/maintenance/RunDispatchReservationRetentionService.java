@@ -114,8 +114,7 @@ public class RunDispatchReservationRetentionService {
         if (checkRemainingNanos <= 0L) {
             return new RetentionPruneResult(0, false, true);
         }
-        boolean present = isReservationTablePresentRequiresNew(
-                Math.max(1L, TimeUnit.NANOSECONDS.toMillis(checkRemainingNanos)));
+        boolean present = isReservationTablePresentRequiresNew(deadlineNanos, monoClock);
         if (!present) {
             log.info("[ReservationRetention] run_dispatch_reservations 테이블 미존재(pre-V12)로 보존 정리를 건너뜀");
             return new RetentionPruneResult(0, false, false);
@@ -139,15 +138,14 @@ public class RunDispatchReservationRetentionService {
         boolean deferred = false;
 
         for (int batch = 0; batch < boundedMaxBatches; batch++) {
-            long remainingNanos = deadlineNanos - monoClock.getAsLong();
-            if (remainingNanos <= 0L) {
+            if (DbDeadlineSupport.isExpired(deadlineNanos, monoClock)) {
                 deferred = true;
                 break;
             }
-            long remainingMs = Math.max(1L, TimeUnit.NANOSECONDS.toMillis(remainingNanos));
-            int deleted = deleteOneBatchRequiresNew(closedCutoff, committedCutoff, boundedBatchSize, remainingMs);
+            int deleted = deleteOneBatchRequiresNew(
+                    closedCutoff, committedCutoff, boundedBatchSize, deadlineNanos, monoClock);
             totalDeleted += deleted;
-            if (monoClock.getAsLong() >= deadlineNanos) {
+            if (DbDeadlineSupport.isExpired(deadlineNanos, monoClock)) {
                 deferred = true;
                 break;
             }
@@ -167,31 +165,25 @@ public class RunDispatchReservationRetentionService {
         return new RetentionPruneResult(totalDeleted, true, deferred);
     }
 
-    private boolean isReservationTablePresentRequiresNew(long remainingBudgetMs) {
-        long timeoutMs = Math.max(1L, Math.min(Math.max(1L, remainingBudgetMs), 30_000L));
+    private boolean isReservationTablePresentRequiresNew(long deadlineNanos, LongSupplier monoClock) {
+        DbDeadlineSupport.requireRemainingMs(deadlineNanos, monoClock, 15_000L);
         TransactionTemplate tx = new TransactionTemplate(transactionManager);
         tx.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
         tx.setReadOnly(true);
         Boolean present = tx.execute(status -> {
-            jdbcTemplate.queryForObject(
-                    "SELECT set_config('lock_timeout', ?, true)", String.class, timeoutMs + "ms");
-            jdbcTemplate.queryForObject(
-                    "SELECT set_config('statement_timeout', ?, true)", String.class, timeoutMs + "ms");
+            DbDeadlineSupport.applyToJdbc(jdbcTemplate, deadlineNanos, monoClock, 15_000L);
             return jdbcTemplate.queryForObject(TABLE_CHECK_SQL, Boolean.class);
         });
         return Boolean.TRUE.equals(present);
     }
 
     private int deleteOneBatchRequiresNew(Timestamp closedCutoff, Timestamp committedCutoff,
-                                          int batchSize, long remainingBudgetMs) {
-        long timeoutMs = Math.max(1L, Math.min(Math.max(1L, remainingBudgetMs), 30_000L));
+                                          int batchSize, long deadlineNanos, LongSupplier monoClock) {
+        DbDeadlineSupport.requireRemainingMs(deadlineNanos, monoClock, 15_000L);
         TransactionTemplate tx = new TransactionTemplate(transactionManager);
         tx.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
         Integer count = tx.execute(status -> {
-            jdbcTemplate.queryForObject(
-                    "SELECT set_config('lock_timeout', ?, true)", String.class, timeoutMs + "ms");
-            jdbcTemplate.queryForObject(
-                    "SELECT set_config('statement_timeout', ?, true)", String.class, timeoutMs + "ms");
+            DbDeadlineSupport.applyToJdbc(jdbcTemplate, deadlineNanos, monoClock, 15_000L);
             return jdbcTemplate.update(
                     BOUNDED_PRUNE_SQL,
                     closedCutoff,

@@ -27,6 +27,7 @@ import com.proovy.domain.asset.repository.AssetThumbnailJobRepository;
 import com.proovy.domain.asset.repository.StorageCleanupOutboxRepository;
 import com.proovy.domain.asset.repository.StorageReconcileStateRepository;
 import com.proovy.domain.asset.service.AssetsService;
+import com.proovy.domain.asset.service.PdfIsolationRunner;
 import com.proovy.domain.asset.service.StorageCleanupOutboxService;
 import com.proovy.domain.conversation.repository.TurnAttachmentRepository;
 import com.proovy.domain.credit.entity.CreditBalance;
@@ -44,7 +45,13 @@ import com.proovy.global.infra.gcs.GcsService;
 import com.proovy.global.infra.thumbnail.ThumbnailService;
 import com.proovy.global.response.ErrorCode;
 import com.proovy.support.db.PostgresTestDatabase;
+import jakarta.persistence.EntityManager;
+import jakarta.persistence.PersistenceContext;
+import java.awt.image.BufferedImage;
 import java.io.ByteArrayOutputStream;
+import javax.imageio.ImageIO;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Executors;
 import java.sql.Timestamp;
 import java.time.Duration;
 import java.time.Instant;
@@ -74,6 +81,9 @@ import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
+import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.web.context.WebApplicationContext;
 
@@ -126,7 +136,7 @@ class MaintenanceJobPostgresTest {
     @Autowired ConfigurableApplicationContext applicationContext;
     @Autowired MaintenanceJobRunner maintenanceJobRunner;
     @Autowired AssetsService assetsService;
-    @Autowired AssetRepository assetRepository;
+    @MockitoSpyBean AssetRepository assetRepository;
     @Autowired AssetThumbnailJobRepository thumbnailJobRepository;
     @Autowired StorageCleanupOutboxRepository outboxRepository;
     @Autowired StorageReconcileStateRepository reconcileStateRepository;
@@ -141,6 +151,7 @@ class MaintenanceJobPostgresTest {
     @Autowired CreditBalanceRepository creditBalanceRepository;
     @Autowired PlatformTransactionManager transactionManager;
     @Autowired JdbcTemplate jdbcTemplate;
+    @PersistenceContext EntityManager entityManager;
     @Autowired GcsService gcsService;
 
     @org.junit.jupiter.api.BeforeEach
@@ -346,10 +357,13 @@ class MaintenanceJobPostgresTest {
         when(gcsService.readFileBytesBounded(eq(confirmedKey), anyLong(), eq(ErrorCode.ASSET4002)))
                 .thenReturn(pdfBytes);
 
-        try {
+        try (var renderer = org.mockito.Mockito.mockStatic(PdfIsolationRunner.class)) {
+            renderer.when(() -> PdfIsolationRunner.renderPdfThumbnail(eq(pdfBytes), anyLong()))
+                    .thenReturn(tinyImage("jpg"));
             MaintenanceJobRunner.MaintenanceRunReport report = maintenanceJobRunner.executeMaintenancePass();
             assertThat(report.exitCode()).isZero();
             assertThat(report.thumbnailJobsProcessed()).isGreaterThanOrEqualTo(1);
+            renderer.verify(() -> PdfIsolationRunner.renderPdfThumbnail(eq(pdfBytes), anyLong()));
 
             Asset recovered = assetRepository.findById(pdfAsset.getId()).orElseThrow();
             assertThat(recovered.getThumbnailObjectKey())
@@ -893,7 +907,7 @@ class MaintenanceJobPostgresTest {
     }
 
     @Test
-    void realStorageCleanupAndOcrTimeoutStagesStopAtDeadlineAndReportDeferredWork() {
+    void realStorageCleanupAndOcrTimeoutStagesStopAtDeadlineAndReportDeferredWork() throws Exception {
         Asset ocr1 = assetRepository.saveAndFlush(Asset.builder()
                 .userId(ALICE).noteId(ALICE_NOTE).fileName("ocr-t1.pdf").fileSize(128L)
                 .mimeType("application/pdf").objectKey("users/1001/notes/2001/confirmed/uuid-ocr-t1.pdf")
@@ -924,20 +938,75 @@ class MaintenanceJobPostgresTest {
                 .uploadExpiresAt(LocalDateTime.now().minusMinutes(30)).build());
 
         try {
-            // 1) OCR 타임아웃 실제 스테이지: 매 clock 호출마다 10ms 전진해 25ms 예산에서 1건만 확정하고 중단·deferred 보고
-            AtomicLong ocrClock = new AtomicLong(1_000_000L);
-            java.util.function.LongSupplier advancingOcrClock = () ->
-                    ocrClock.addAndGet(TimeUnit.MILLISECONDS.toNanos(10L));
+            AtomicLong ocrClock = new AtomicLong();
+            long budgetMs = 1_000L;
+            long budgetNanos = TimeUnit.MILLISECONDS.toNanos(budgetMs);
 
-            AssetsService.BoundedMaintenanceResult ocrRes = assetsService.markTimedOutOcrAsFailed(
-                    2, 25L, advancingOcrClock);
-            assertThat(ocrRes.processed()).isEqualTo(1);
-            assertThat(ocrRes.deferred()).isTrue();
-            long failedOcrCount = List.of(ocr1.getId(), ocr2.getId(), ocr3.getId()).stream()
-                    .map(id -> assetRepository.findById(id).orElseThrow().getOcrStatus())
-                    .filter(s -> s == Asset.OcrStatus.failed)
-                    .count();
-            assertThat(failedOcrCount).isEqualTo(1);
+            // Expire before the stage can start a transaction.
+            var alreadyExpired = assetsService.markTimedOutOcrAsFailed(2, budgetMs,
+                    () -> ocrClock.getAndSet(budgetNanos));
+            assertThat(alreadyExpired)
+                    .isEqualTo(new AssetsService.BoundedMaintenanceResult(0, true));
+
+            // Expire after the write flushes. The current row must roll back.
+            org.mockito.Mockito.doAnswer(invocation -> {
+                Asset saved = entityManager.merge(invocation.<Asset>getArgument(0));
+                entityManager.flush();
+                ocrClock.addAndGet(budgetNanos);
+                return saved;
+            }).when(assetRepository).saveAndFlush(org.mockito.ArgumentMatchers.argThat(
+                    (Asset candidate) -> candidate != null && ocr1.getId().equals(candidate.getId())));
+            var rolledBack = assetsService.markTimedOutOcrAsFailed(2, budgetMs, ocrClock::get);
+            assertThat(rolledBack).isEqualTo(new AssetsService.BoundedMaintenanceResult(0, true));
+            assertThat(assetRepository.findById(ocr1.getId()).orElseThrow().getOcrStatus())
+                    .isEqualTo(Asset.OcrStatus.processing);
+
+            // Advancing the clock at commit keeps the first update and defers the second.
+            org.mockito.Mockito.doAnswer(invocation -> {
+                Asset saved = entityManager.merge(invocation.<Asset>getArgument(0));
+                entityManager.flush();
+                TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                    @Override
+                    public void afterCommit() {
+                        ocrClock.addAndGet(budgetNanos);
+                    }
+                });
+                return saved;
+            }).when(assetRepository).saveAndFlush(org.mockito.ArgumentMatchers.argThat(
+                    (Asset candidate) -> candidate != null && ocr1.getId().equals(candidate.getId())));
+            var oneCommitted = assetsService.markTimedOutOcrAsFailed(2, budgetMs, ocrClock::get);
+            assertThat(oneCommitted).isEqualTo(new AssetsService.BoundedMaintenanceResult(1, true));
+            assertThat(assetRepository.findById(ocr1.getId()).orElseThrow().getOcrStatus())
+                    .isEqualTo(Asset.OcrStatus.failed);
+            assertThat(assetRepository.findById(ocr2.getId()).orElseThrow().getOcrStatus())
+                    .isEqualTo(Asset.OcrStatus.processing);
+
+            // A DB failure has a different outcome, even when it also aborts the row transaction.
+            jdbcTemplate.execute("""
+                    ALTER TABLE assets ADD CONSTRAINT test_reject_ocr_failure
+                    CHECK (ocr_status <> 'failed' OR id <> %d)
+                    """.formatted(ocr2.getId()));
+            try {
+                assertThatThrownBy(() -> assetsService.markTimedOutOcrAsFailed(2, budgetMs, ocrClock::get))
+                        .isInstanceOf(org.springframework.dao.DataIntegrityViolationException.class);
+            } finally {
+                jdbcTemplate.execute("ALTER TABLE assets DROP CONSTRAINT test_reject_ocr_failure");
+            }
+
+            var executor = Executors.newSingleThreadExecutor();
+            try (var connection = db.connect(); var lock = connection.createStatement()) {
+                connection.setAutoCommit(false);
+                lock.execute("SELECT id FROM assets WHERE id = " + ocr2.getId() + " FOR UPDATE");
+                var blocked = executor.submit(() -> assetsService.markTimedOutOcrAsFailed(2, 1_000L, System::nanoTime));
+                awaitBlockedStatement("update assets");
+                assertThat(blocked.get(2, TimeUnit.SECONDS))
+                        .isEqualTo(new AssetsService.BoundedMaintenanceResult(0, true));
+                connection.rollback();
+                assertThat(assetRepository.findById(ocr2.getId()).orElseThrow().getOcrStatus())
+                        .isEqualTo(Asset.OcrStatus.processing);
+            } finally {
+                executor.shutdownNow();
+            }
 
             // 2) 스토리지 정리 실제 스테이지: batchSize=1로 1건만 처리하고 잔여 행(exp2)은 deferred 보고
             AssetsService.BoundedMaintenanceResult storageRes = assetsService.cleanupFailedUploadAssetsBounded(
@@ -1305,23 +1374,23 @@ class MaintenanceJobPostgresTest {
             thumbnailService.enqueuePdfThumbnailJobInCurrentTx(pdf.getId());
             AssetThumbnailJob seeded = thumbnailJobRepository.findByAssetId(pdf.getId()).orElseThrow();
 
-            // 1) claimThumbnailJobById: 행 잠금이 1,200ms 점유 중일 때 100ms 예산은 250ms 하한 없이 즉시 lock_timeout 실패
+            // 1) claimThumbnailJobById: 행 잠금이 1,200ms 점유 중일 때 100ms 예산은 250ms 하한 없이 즉시 PG timeout 실패
             java.util.concurrent.CountDownLatch claimLockHeld = new java.util.concurrent.CountDownLatch(1);
             var claimBlocker = executor.submit(() -> holdJobRowLock(seeded.getId(), claimLockHeld, 1_200L));
             assertThat(claimLockHeld.await(5, TimeUnit.SECONDS)).isTrue();
 
             long t1 = System.nanoTime();
             assertThatThrownBy(() -> thumbnailService.claimThumbnailJobById(seeded.getId(), 100L))
-                    .isInstanceOf(RuntimeException.class);
+                    .satisfies(ex -> assertThat(hasPostgresTimeoutSqlState(ex)).isTrue());
             long elapsed1 = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - t1);
-            assertThat(elapsed1).isLessThan(900L);
+            assertThat(elapsed1).isLessThan(450L);
             claimBlocker.get(5, TimeUnit.SECONDS);
 
             // 정상 선점 후 intent·link 잠금 타임아웃 검증
             ThumbnailService.ClaimedThumbnailJob claimed = thumbnailService.claimThumbnailJobById(seeded.getId(), 5_000L);
             assertThat(claimed).isNotNull();
 
-            // 2) claimAsyncThumbnailSafetyHandle: 행 잠금 점유 중 100ms 예산으로 즉시 lock_timeout 실패
+            // 2) claimAsyncThumbnailSafetyHandle: 행 잠금 점유 중 100ms 예산으로 즉시 PG timeout 실패
             java.util.concurrent.CountDownLatch intentLockHeld = new java.util.concurrent.CountDownLatch(1);
             var intentBlocker = executor.submit(() -> holdJobRowLock(seeded.getId(), intentLockHeld, 1_200L));
             assertThat(intentLockHeld.await(5, TimeUnit.SECONDS)).isTrue();
@@ -1330,16 +1399,16 @@ class MaintenanceJobPostgresTest {
             long t2 = System.nanoTime();
             assertThatThrownBy(() -> thumbnailService.claimAsyncThumbnailSafetyHandle(
                     pdf.getId(), attemptKey, claimed, 100L))
-                    .isInstanceOf(RuntimeException.class);
+                    .satisfies(ex -> assertThat(hasPostgresTimeoutSqlState(ex)).isTrue());
             long elapsed2 = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - t2);
-            assertThat(elapsed2).isLessThan(900L);
+            assertThat(elapsed2).isLessThan(450L);
             intentBlocker.get(5, TimeUnit.SECONDS);
 
             // 정상 intent 획득 후 link 잠금 타임아웃 검증
             var handle = thumbnailService.claimAsyncThumbnailSafetyHandle(pdf.getId(), attemptKey, claimed, 5_000L);
             assertThat(handle).isNotNull();
 
-            // 3) updateAssetThumbnail: 행 잠금 점유 중 100ms 예산으로 즉시 lock_timeout 실패
+            // 3) updateAssetThumbnail: 행 잠금 점유 중 100ms 예산으로 즉시 PG timeout 실패
             java.util.concurrent.CountDownLatch linkLockHeld = new java.util.concurrent.CountDownLatch(1);
             var linkBlocker = executor.submit(() -> holdJobRowLock(seeded.getId(), linkLockHeld, 1_200L));
             assertThat(linkLockHeld.await(5, TimeUnit.SECONDS)).isTrue();
@@ -1347,9 +1416,9 @@ class MaintenanceJobPostgresTest {
             long t3 = System.nanoTime();
             assertThatThrownBy(() -> thumbnailService.updateAssetThumbnail(
                     pdf.getId(), attemptKey, handle.primaryOutboxId(), handle.followUpOutboxId(), claimed, 100L))
-                    .isInstanceOf(RuntimeException.class);
+                    .satisfies(ex -> assertThat(hasPostgresTimeoutSqlState(ex)).isTrue());
             long elapsed3 = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - t3);
-            assertThat(elapsed3).isLessThan(900L);
+            assertThat(elapsed3).isLessThan(450L);
             linkBlocker.get(5, TimeUnit.SECONDS);
 
             // 4) RunDispatchReservationRetentionService: 테이블 존재 조회 자체도 deadline 예산 내에서 검사됨
@@ -1365,6 +1434,229 @@ class MaintenanceJobPostgresTest {
                     "users/1001/notes/2001/%uuid-locktimeout%");
             assetRepository.findById(pdf.getId()).ifPresent(a -> assetRepository.deleteById(a.getId()));
         }
+    }
+
+    @Test
+    void multiLockThumbnailTransactionEnforcesCumulativeAbsoluteDeadlineAcrossNoteAndJobLocks() throws Exception {
+        byte[] pdfBytes = createSimplePdf(1);
+        String key = "users/1001/notes/2001/confirmed/uuid-cumul-lock_doc.pdf";
+        Asset pdf = assetRepository.saveAndFlush(Asset.builder()
+                .userId(ALICE).noteId(ALICE_NOTE).fileName("cumul-lock.pdf").fileSize((long) pdfBytes.length)
+                .mimeType("application/pdf").objectKey(key)
+                .source(Asset.AssetSource.upload).status(AssetStatus.ACTIVE).build());
+
+        java.util.concurrent.ExecutorService pool = java.util.concurrent.Executors.newFixedThreadPool(2);
+        try {
+            thumbnailService.enqueuePdfThumbnailJobInCurrentTx(pdf.getId());
+            ThumbnailService.ClaimedThumbnailJob claimed = thumbnailService.claimThumbnailJobByAssetId(pdf.getId());
+            assertThat(claimed).isNotNull();
+            String attemptKey = ThumbnailService.generateTrackedThumbnailS3Key(key, "cm111111");
+            var handle = thumbnailService.claimAsyncThumbnailSafetyHandle(pdf.getId(), attemptKey, claimed);
+            assertThat(handle).isNotNull();
+
+            try (var noteConnection = db.connect();
+                 var jobConnection = db.connect();
+                 var noteLock = noteConnection.createStatement();
+                 var jobLock = jobConnection.createStatement()) {
+                noteConnection.setAutoCommit(false);
+                jobConnection.setAutoCommit(false);
+                noteLock.execute("SELECT note_id FROM notes WHERE note_id = " + ALICE_NOTE + " FOR UPDATE");
+                jobLock.execute("SELECT id FROM asset_thumbnail_jobs WHERE id = " + claimed.jobId() + " FOR UPDATE");
+
+                var result = pool.submit(() -> {
+                    long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(2_500L);
+                    thumbnailService.updateAssetThumbnail(
+                            pdf.getId(), attemptKey, handle.primaryOutboxId(), handle.followUpOutboxId(),
+                            claimed, deadline, System::nanoTime);
+                    return null;
+                });
+
+                awaitBlockedStatement("from notes");
+                Thread.sleep(1_300L);
+                noteConnection.commit();
+                awaitBlockedStatement("from asset_thumbnail_jobs");
+
+                // Keep the Job lock held. A fresh 2,500 ms allowance at that lock would fail this check.
+                assertThatThrownBy(() -> result.get(1_750, TimeUnit.MILLISECONDS))
+                        .isInstanceOf(ExecutionException.class)
+                        .satisfies(ex -> assertThat(hasPostgresTimeoutSqlState(ex)).isTrue());
+                jobConnection.rollback();
+            }
+
+            // 링크와 SUCCEEDED 모두 미커밋 상태 유지
+            assertThat(assetRepository.findById(pdf.getId()).orElseThrow().getThumbnailObjectKey()).isNull();
+            assertThat(thumbnailJobRepository.findById(claimed.jobId()).orElseThrow().getStatus())
+                    .isEqualTo(AssetThumbnailJob.Status.RUNNING);
+        } finally {
+            pool.shutdownNow();
+            jdbcTemplate.update("DELETE FROM storage_cleanup_outbox WHERE object_key LIKE ?",
+                    "users/1001/notes/2001/%uuid-cumul-lock%");
+            assetRepository.findById(pdf.getId()).ifPresent(a -> assetRepository.deleteById(a.getId()));
+        }
+    }
+
+    @Test
+    void expiredBudgetAfterThumbnailUploadFailurePreservesDurableOutboxAndLease() throws Exception {
+        byte[] png = tinyImage("png");
+        String key = "users/1001/notes/2001/confirmed/uuid-postexp_image.png";
+        Asset image = assetRepository.saveAndFlush(Asset.builder()
+                .userId(ALICE).noteId(ALICE_NOTE).fileName("postexp.png").fileSize((long) png.length)
+                .mimeType("image/png").objectKey(key)
+                .source(Asset.AssetSource.upload).status(AssetStatus.ACTIVE).build());
+
+        var executor = Executors.newSingleThreadExecutor();
+        try (var lockConnection = db.connect(); var lock = lockConnection.createStatement()) {
+            lockConnection.setAutoCommit(false);
+            thumbnailService.enqueuePdfThumbnailJobInCurrentTx(image.getId());
+            ThumbnailService.ClaimedThumbnailJob claimed = thumbnailService.claimThumbnailJobByAssetId(image.getId());
+            assertThat(claimed).isNotNull();
+
+            AtomicLong thumbClock = new AtomicLong();
+            long thumbDeadline = TimeUnit.MILLISECONDS.toNanos(500L);
+            var failedUpload = new java.util.concurrent.CountDownLatch(1);
+
+            when(gcsService.readFileBytesBounded(eq(key), anyLong(), eq(ErrorCode.ASSET4002))).thenReturn(png);
+            when(gcsService.uploadFile(anyString(), any(), anyLong(), eq("image/jpeg"))).thenAnswer(inv -> {
+                lock.execute("SELECT id FROM asset_thumbnail_jobs WHERE id = " + claimed.jobId() + " FOR UPDATE");
+                thumbClock.set(thumbDeadline);
+                failedUpload.countDown();
+                throw new BusinessException(ErrorCode.COMMON500);
+            });
+
+            var result = executor.submit(
+                    () -> thumbnailService.executeClaimedThumbnailJob(claimed, thumbDeadline, thumbClock::get));
+            assertThat(failedUpload.await(5, TimeUnit.SECONDS)).isTrue();
+            // The stage must return while the Job row remains locked.
+            result.get(1, TimeUnit.SECONDS);
+            lockConnection.rollback();
+
+            // 선행 커밋된 2단계 durable 안전망 outbox(primary/followUp)가 DB에 보존되어 있고 lease TTL도 유지
+            long durableOutboxCount = outboxRepository.findAll().stream()
+                    .filter(o -> o.getObjectKey() != null && o.getObjectKey().contains("uuid-postexp"))
+                    .count();
+            assertThat(durableOutboxCount).isEqualTo(2L);
+            assertThat(assetRepository.findById(image.getId()).orElseThrow().getThumbnailObjectKey()).isNull();
+            AssetThumbnailJob jobAfter = thumbnailJobRepository.findById(claimed.jobId()).orElseThrow();
+            assertThat(jobAfter.getStatus()).isEqualTo(AssetThumbnailJob.Status.RUNNING);
+            assertThat(jobAfter.getClaimedUntil()).isNotNull();
+
+        } finally {
+            executor.shutdownNow();
+            jdbcTemplate.update("DELETE FROM storage_cleanup_outbox WHERE object_key LIKE ?",
+                    "users/1001/notes/2001/%uuid-postexp%");
+            assetRepository.deleteById(image.getId());
+        }
+    }
+
+    @Test
+    void expiredBudgetAfterOrphanDeleteFailurePreservesReconcileCursorAndLease() {
+        try {
+            jdbcTemplate.update("DELETE FROM storage_reconcile_state");
+            LocalDateTime now = LocalDateTime.now();
+            reconcileStateRepository.saveAndFlush(new StorageReconcileState(
+                    "orphan_storage_reconciler", "users/", "tok-keep-expired", 4L,
+                    null, null, now, null, now));
+
+            String orphanKey = "users/1001/notes/2001/confirmed/uuid-exp-orphan_a.png";
+            AtomicLong recClock = new AtomicLong(1_000_000L);
+            long recDeadline = recClock.get() + TimeUnit.MILLISECONDS.toNanos(200L);
+            when(gcsService.listObjectsPage("users/", "tok-keep-expired", 200))
+                    .thenReturn(new GcsService.ListedBlobPage(
+                            List.of(new GcsService.ListedBlob(orphanKey, 777L, Instant.now())), "tok-next-skip"));
+            org.mockito.Mockito.doAnswer(inv -> {
+                recClock.addAndGet(TimeUnit.MILLISECONDS.toNanos(400L));
+                throw new BusinessException(ErrorCode.COMMON500);
+            }).when(gcsService).deleteFile(orphanKey, 777L);
+
+            StorageCleanupOutboxService.ReconcileResult recRes =
+                    storageCleanupOutboxService.reconcileOrphanStorageObjectsUntil(2, recDeadline, recClock::get);
+            assertThat(recRes.deferred()).isTrue();
+            verify(gcsService).deleteFile(orphanKey, 777L);
+            StorageReconcileState stateAfter = reconcileStateRepository.findById("orphan_storage_reconciler").orElseThrow();
+            // 미완료 페이지 커서 보존(tok-next-skip으로 전진 금지) 및 예산 만료 후 무제한 lease 해제 생략(lease TTL 보존)
+            assertThat(stateAfter.getPageToken()).isEqualTo("tok-keep-expired");
+            assertThat(stateAfter.getLeaseToken()).isNotNull();
+            assertThat(outboxRepository.findAll()).extracting("objectKey").doesNotContain(orphanKey);
+
+        } finally {
+            jdbcTemplate.update("DELETE FROM storage_reconcile_state");
+        }
+    }
+
+    @Test
+    void retentionPruneTimesOutOnPostgresTableLock() throws Exception {
+        var executor = Executors.newSingleThreadExecutor();
+        try {
+            jdbcTemplate.execute("""
+                    CREATE TABLE IF NOT EXISTS run_dispatch_reservations (
+                        reservation_id UUID PRIMARY KEY,
+                        operation VARCHAR(20) NOT NULL,
+                        binding_key VARCHAR(128) NOT NULL,
+                        user_id BIGINT NOT NULL,
+                        run_id UUID NOT NULL,
+                        request_fingerprint VARCHAR(64),
+                        generation INTEGER NOT NULL,
+                        state VARCHAR(20) NOT NULL,
+                        task_name VARCHAR(512) NOT NULL,
+                        wake_proven_at TIMESTAMPTZ,
+                        commit_expires_at TIMESTAMPTZ NOT NULL,
+                        created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+                        updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+                    )
+                    """);
+            try (var connection = db.connect(); var lock = connection.createStatement()) {
+                connection.setAutoCommit(false);
+                lock.execute("LOCK TABLE run_dispatch_reservations IN ACCESS EXCLUSIVE MODE");
+                var result = executor.submit(() -> reservationRetentionService.pruneExpiredReservations(
+                        Duration.ofHours(24), Duration.ofHours(24), 10, 1, 1_500L));
+                awaitBlockedStatement("DELETE FROM run_dispatch_reservations");
+                assertThatThrownBy(() -> result.get(2, TimeUnit.SECONDS))
+                        .isInstanceOf(ExecutionException.class)
+                        .satisfies(ex -> assertThat(hasPostgresTimeoutSqlState(ex)).isTrue());
+                connection.rollback();
+            }
+        } finally {
+            executor.shutdownNow();
+            jdbcTemplate.execute("DROP TABLE IF EXISTS run_dispatch_reservations");
+        }
+    }
+
+    private void awaitBlockedStatement(String queryFragment) throws InterruptedException {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(4);
+        do {
+            boolean blocked = Boolean.TRUE.equals(jdbcTemplate.queryForObject("""
+                    SELECT EXISTS (
+                        SELECT 1 FROM pg_stat_activity
+                        WHERE datname = current_database() AND wait_event_type = 'Lock'
+                          AND strpos(lower(query), lower(?)) > 0
+                    )
+                    """, Boolean.class, queryFragment));
+            if (blocked) {
+                return;
+            }
+            Thread.sleep(10L);
+        } while (System.nanoTime() < deadline);
+        throw new AssertionError("PostgreSQL did not block at " + queryFragment);
+    }
+
+    private static byte[] tinyImage(String format) throws java.io.IOException {
+        var out = new ByteArrayOutputStream();
+        assertThat(ImageIO.write(new BufferedImage(8, 8, BufferedImage.TYPE_INT_RGB), format, out)).isTrue();
+        return out.toByteArray();
+    }
+
+    private static boolean hasPostgresTimeoutSqlState(Throwable ex) {
+        Throwable cur = ex;
+        while (cur != null) {
+            if (cur instanceof java.sql.SQLException sqlEx) {
+                String state = sqlEx.getSQLState();
+                if ("55P03".equals(state) || "57014".equals(state)) {
+                    return true;
+                }
+            }
+            cur = cur.getCause();
+        }
+        return false;
     }
 
     private void holdJobRowLock(Long jobId, java.util.concurrent.CountDownLatch lockHeld, long holdMs) {

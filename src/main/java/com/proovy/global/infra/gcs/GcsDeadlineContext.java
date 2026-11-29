@@ -7,10 +7,10 @@ import java.util.concurrent.TimeUnit;
 import java.util.function.LongSupplier;
 
 /**
- * 유지보수 Job 등 시간 예산이 제한된 실행 경로에서 실제 GCS 커넥터(메타·스트림·업로드·목록·삭제·재시도)로
+ * 유지보수 Job 등 시간 예산이 제한된 실행 경로에서 실제 GCS 커넥터(connect·헤더·스트림 읽기/쓰기·재시도)로
  * 동일한 절대 deadline을 전파하는 스레드 로컬 컨텍스트.
  *
- * <p>중첩 진입 시 외부(부모) deadline보다 더 느슨하게 연장할 수 없으며, 동일 시계 기준 더 이른 deadline만 적용된다.
+ * <p>중첩 진입 시 외부(부모) deadline보다 더 느슨하게 연장할 수 없으며, 더 이른 deadline만 적용된다.
  */
 public final class GcsDeadlineContext {
 
@@ -55,9 +55,9 @@ public final class GcsDeadlineContext {
         Entry previous = CURRENT.get();
         Entry next;
         if (previous != null) {
-            long effectiveRemaining = Math.min(previous.remainingNanos(), deadlineNanos - clock.getAsLong());
-            long effectiveDeadline = clock.getAsLong() + effectiveRemaining;
-            next = new Entry(effectiveDeadline, clock);
+            long now = clock.getAsLong();
+            long effectiveRemaining = Math.min(previous.remainingNanos(), deadlineNanos - now);
+            next = new Entry(now + effectiveRemaining, clock);
         } else {
             next = new Entry(deadlineNanos, clock);
         }
@@ -82,6 +82,17 @@ public final class GcsDeadlineContext {
         LongSupplier clock = nanoTimeSupplier != null ? nanoTimeSupplier : System::nanoTime;
         long deadlineNanos = clock.getAsLong() + TimeUnit.MILLISECONDS.toNanos(Math.max(0L, budgetMs));
         return scope(deadlineNanos, clock);
+    }
+
+    /**
+     * 활성 deadline 스코프가 있으면 남은 나노초(만료 시 {@code <= 0}), 없으면 {@code null}을 반환한다.
+     */
+    public static Long remainingNanosOrNull() {
+        Entry current = CURRENT.get();
+        if (current == null) {
+            return null;
+        }
+        return current.remainingNanos();
     }
 
     /**
