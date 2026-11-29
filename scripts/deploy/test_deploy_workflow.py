@@ -131,7 +131,7 @@ def job(image=OLD_IMAGE, *, alias=None):
 
 
 class DeployWorkflowTest(unittest.TestCase):
-    def setUp(self):
+    def new_runner(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.tmp = Path(tmp.name)
@@ -140,6 +140,11 @@ class DeployWorkflowTest(unittest.TestCase):
         stub = self.tmp / "gcloud"
         stub.write_text(GCLOUD)
         stub.chmod(0o700)
+        self.snapshot = self.tmp / "pre-maintenance-job.json"
+        self.summary = self.tmp / "summary"
+
+    def setUp(self):
+        self.new_runner()
         self.replies = {
             "tasks queues describe": [
                 {
@@ -176,7 +181,6 @@ class DeployWorkflowTest(unittest.TestCase):
             TRAFFIC_WRITES: [{}],
             FLOOR_WRITES: [{}],
         }
-        self.snapshot = self.tmp / "pre-maintenance-job.json"
         self.snapshot.write_text(json.dumps(job()))
         self.expressions = {
             **{f"env.{key}": value for key, value in ENV.items()},
@@ -199,7 +203,6 @@ class DeployWorkflowTest(unittest.TestCase):
             "steps.candidate.outputs.rev_name": "candidate",
             "inputs.prev_job_schema_compatible": "true",
         }
-        self.summary = self.tmp / "summary"
 
     def run_step(self, name):
         step = WORKFLOW.split(f"      - name: {name}\n", 1)[1].split(
@@ -379,6 +382,70 @@ class DeployWorkflowTest(unittest.TestCase):
         result = self.run_step(PREFLIGHT)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("job_initial_install=true", (self.tmp / "outputs").read_text())
+
+    def test_initial_sync_can_resume_in_fresh_runner_after_lost_response(self):
+        digest = "sha256:" + "a" * 64
+        self.expressions["env.PUSHED_DIGEST"] = digest
+        self.expressions["inputs.prev_job_schema_compatible"] = "false"
+        skeleton = job(SKELETON)
+        committed = job(f"{ENV['IMAGE']}@{digest}")
+        committed["metadata"]["labels"] = {"proovy-maintenance-bootstrap": "pending"}
+        self.replies["run jobs describe"] = [skeleton, skeleton, committed]
+        self.replies["scheduler jobs describe"] = ["NOT_FOUND"]
+        self.replies[JOB_WRITES] = ["lost response after update"]
+
+        preflight = self.run_step(PREFLIGHT)
+        self.assertEqual(preflight.returncode, 0, preflight.stdout + preflight.stderr)
+        self.assertIn("job_initial_install=true", (self.tmp / "outputs").read_text())
+        self.expressions["steps.preflight.outputs.job_initial_install"] = "true"
+        self.assert_failed(self.run_step(SYNC))
+        (first_update,) = self.calls(JOB_WRITES)
+        self.assertEqual(
+            first_update[-2:],
+            ["--update-labels", "proovy-maintenance-bootstrap=pending"],
+        )
+
+        self.new_runner()
+        self.replies["run jobs describe"] = [committed]
+        self.replies[JOB_WRITES] = [{}]
+        preflight = self.run_step(PREFLIGHT)
+        self.assertEqual(preflight.returncode, 0, preflight.stdout + preflight.stderr)
+        self.assertIn("job_initial_install=true", (self.tmp / "outputs").read_text())
+        sync = self.run_step(SYNC)
+        self.assertEqual(sync.returncode, 0, sync.stdout + sync.stderr)
+        self.replies["run services describe"] = [
+            service("candidate", "candidate"),
+            service("candidate", "candidate", floor=0),
+        ]
+        promotion = self.run_step(PROMOTE)
+        self.assertEqual(promotion.returncode, 0, promotion.stdout + promotion.stderr)
+
+        self.new_runner()
+        committed["status"]["executionCount"] = 1
+        self.assert_failed(self.run_step(PREFLIGHT))
+        # A stale preflight result cannot allow a Job write after execution history appears.
+        result = self.run_step(SYNC)
+        self.assert_failed(result)
+        self.assertIn(
+            "Missing Scheduler requires empty Job execution history", result.stderr
+        )
+        self.assertFalse(self.calls(JOB_WRITES))
+
+        self.new_runner()
+        established = job(f"{ENV['IMAGE']}@{digest}")
+        established["status"]["executionCount"] = 1
+        self.replies["scheduler jobs describe"] = [{"state": "PAUSED"}]
+        self.replies["run jobs describe"] = [committed, committed, established]
+        preflight = self.run_step(PREFLIGHT)
+        self.assertEqual(preflight.returncode, 0, preflight.stdout + preflight.stderr)
+        self.assertIn("job_initial_install=false", (self.tmp / "outputs").read_text())
+        self.expressions["steps.preflight.outputs.job_initial_install"] = "false"
+        sync = self.run_step(SYNC)
+        self.assertEqual(sync.returncode, 0, sync.stdout + sync.stderr)
+        (established_update,) = self.calls(JOB_WRITES)
+        self.assertEqual(
+            established_update[-2:], ["--remove-labels", "proovy-maintenance-bootstrap"]
+        )
 
     def test_scheduler_seen_in_preflight_must_still_exist(self):
         self.replies["run jobs describe"] = [job(SKELETON)]

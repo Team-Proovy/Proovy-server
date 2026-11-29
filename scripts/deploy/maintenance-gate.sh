@@ -24,11 +24,15 @@ check_scheduler_paused() {
 
 check_maintenance_drained() {
   local job executions
+  local history_args=()
   check_scheduler_paused "$1" || return 1
   job="$(gcloud run jobs describe "$MAINTENANCE_JOB_NAME" \
     --region="$GCP_REGION" --project="$DEPLOY_PROJECT" --format=json)" || return 1
   executions="$(gcloud run jobs executions list --job="$MAINTENANCE_JOB_NAME" \
     --region="$GCP_REGION" --project="$DEPLOY_PROJECT" --format=json)" || return 1
-  python3 scripts/deploy/verify-cloud-run.py drained "$job" "$executions" &&
+  if [[ ! -e "${RUNNER_TEMP}/maintenance-scheduler-observed" ]]; then
+    history_args=(require-empty-history)
+  fi
+  python3 scripts/deploy/verify-cloud-run.py drained "$job" "$executions" "${history_args[@]}" &&
     python3 scripts/deploy/verify-cloud-run.py local-secrets "$job"
 }

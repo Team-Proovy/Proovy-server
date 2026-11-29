@@ -21,10 +21,15 @@ def terminal(status):
     )
 
 
-def drained(job, executions):
-    latest = job["status"].get("latestCreatedExecution", {})
+def drained(job, executions, *, require_empty_history=False):
+    status = job["status"]
+    latest = status.get("latestCreatedExecution", {})
     if not isinstance(latest, dict) or not isinstance(executions, list):
         raise TypeError("Invalid Job status or execution list")
+    if require_empty_history:
+        count = status.get("executionCount", 0)
+        if type(count) is not int or count != 0 or latest or executions:
+            raise ValueError("Missing Scheduler requires empty Job execution history")
     if latest:
         timestamp = latest.get("completionTimestamp")
         if (
@@ -105,7 +110,11 @@ if __name__ == "__main__":
     try:
         operation, raw, *args = sys.argv[1:]
         if operation == "drained":
-            drained(json.loads(raw), json.loads(args[0]))
+            drained(
+                json.loads(raw),
+                json.loads(args[0]),
+                require_empty_history=args[1:] == ["require-empty-history"],
+            )
         elif operation == "local-secrets":
             local_secrets(json.loads(raw))
         elif operation == "converged":

@@ -596,7 +596,7 @@ jobs:
             python3 scripts/deploy/verify-cloud-run.py drained "$PRE_JOB_JSON" "$PRE_EXECS_JSON"
             python3 scripts/deploy/verify-cloud-run.py local-secrets "$PRE_JOB_JSON"
             JOB_INITIAL_INSTALL="$(python3 - "${{ env.MAINTENANCE_JOB_NAME }}" "${{ steps.config.outputs.server_sa_email }}" "${PRE_JOB_JSON}" "${PRE_EXECS_JSON}" <<'PY'
-          import json, os, sys
+          import json, os, re, sys
 
           job_name, expected_sa, raw_text, execs_raw = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
           doc = json.loads(raw_text)
@@ -642,8 +642,10 @@ jobs:
           prev_gen = str(meta.get("generation") if meta.get("generation") is not None else "")
           exec_count = status.get("executionCount", 0)
           ready = [c for c in status.get("conditions", []) if c.get("type") == "Ready"]
+          bootstrap_pending = (meta.get("labels") or {}).get("proovy-maintenance-bootstrap") == "pending"
           is_initial_install = (
-              prev_image == "us-docker.pkg.dev/cloudrun/container/hello"
+              (prev_image == "us-docker.pkg.dev/cloudrun/container/hello"
+               or (bootstrap_pending and re.fullmatch(r"[^\s]+@sha256:[a-f0-9]{64}", prev_image)))
               and exec_spec.get("taskCount") == 1 and exec_spec.get("parallelism") == 1
               and type(exec_count) is int and exec_count == 0 and not execs
               and not status.get("latestCreatedExecution")
@@ -1089,13 +1091,21 @@ jobs:
           }
 
           check_maintenance_drained "$JOB_INITIAL_INSTALL"
+          # Persist bootstrap eligibility in the same update as the first real image.
+          BOOTSTRAP_PENDING="false"
+          BOOTSTRAP_LABEL_ARGS=(--remove-labels proovy-maintenance-bootstrap)
+          if [[ "$JOB_INITIAL_INSTALL" == "true" && ! -e "${RUNNER_TEMP}/maintenance-scheduler-observed" ]]; then
+            BOOTSTRAP_PENDING="true"
+            BOOTSTRAP_LABEL_ARGS=(--update-labels proovy-maintenance-bootstrap=pending)
+          fi
           if ! gcloud run jobs update "${{ env.MAINTENANCE_JOB_NAME }}" \
             --image "${EXPECTED_IMAGE}" \
             --region "${{ env.GCP_REGION }}" \
             --project "${{ steps.config.outputs.project_id }}" \
             --service-account "${{ steps.config.outputs.server_sa_email }}" \
             --set-env-vars "${JOB_ENV_VARS}" \
-            --set-secrets "${JOB_SECRETS}"; then
+            --set-secrets "${JOB_SECRETS}" \
+            "${BOOTSTRAP_LABEL_ARGS[@]}"; then
             handle_job_failure
             exit 1
           fi
@@ -1115,7 +1125,7 @@ jobs:
             "${{ steps.config.outputs.project_id }}" \
             "${{ steps.config.outputs.gcs_bucket }}" \
             "${{ steps.preflight.outputs.prev_job_generation }}" \
-            "${JOB_JSON}" <<'PY'
+            "${JOB_JSON}" "${BOOTSTRAP_PENDING}" <<'PY'
           import json, os, sys
 
           job_name = sys.argv[1]
@@ -1125,8 +1135,12 @@ jobs:
           gcs_bucket = sys.argv[5].strip()
           prev_gen_raw = sys.argv[6].strip()
           doc = json.loads(sys.argv[7])
+          expected_bootstrap = sys.argv[8] == "true"
 
           meta = doc.get("metadata") or {}
+          bootstrap_label = (meta.get("labels") or {}).get("proovy-maintenance-bootstrap")
+          if bootstrap_label != ("pending" if expected_bootstrap else None):
+              sys.exit("Maintenance Job bootstrap label did not match the expected state")
           status = doc.get("status") or {}
           exec_spec = (((doc.get("spec") or {}).get("template") or {}).get("spec") or {})
           task_spec = ((exec_spec.get("template") or {}).get("spec") or {})
