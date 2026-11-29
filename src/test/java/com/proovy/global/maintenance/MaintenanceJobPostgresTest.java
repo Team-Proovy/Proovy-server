@@ -60,6 +60,7 @@ import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.util.List;
+import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
@@ -70,6 +71,8 @@ import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.SpringApplication;
 import org.springframework.boot.WebApplicationType;
@@ -1839,6 +1842,75 @@ class MaintenanceJobPostgresTest {
                 .userId(ALICE).noteId(ALICE_NOTE).fileName("expired.png").fileSize(64L)
                 .mimeType("image/png").objectKey(key).source(Asset.AssetSource.upload).status(AssetStatus.PENDING)
                 .uploadExpiresAt(LocalDateTime.now().minusHours(1)).build());
+    }
+
+    private enum AssetCleanupWrite {
+        STAGING_GENERATION, STAGING_TRACKING, FAILED_ASSET_DELETE, PENDING_CONFIRMED_KEY
+    }
+
+    @ParameterizedTest
+    @EnumSource(AssetCleanupWrite.class)
+    void storageStagePreservesAssetRetryStateWhenBudgetExpiresAfterLookup(AssetCleanupWrite write) {
+        String stagingKey = "users/1001/notes/2001/assets/uuid-budget-mutation.png";
+        String confirmedKey = "users/1001/notes/2001/confirmed/uuid-budget-mutation.png";
+        String replacementKey = "users/1001/notes/2001/confirmed/uuid-budget-replacement.png";
+        Long generation = write == AssetCleanupWrite.STAGING_GENERATION ? 731L : null;
+        String pendingKey = write == AssetCleanupWrite.PENDING_CONFIRMED_KEY ? confirmedKey : null;
+        Asset asset = Asset.builder()
+                .userId(ALICE).noteId(ALICE_NOTE).fileName("budget.png").fileSize(64L)
+                .mimeType("image/png").objectKey(confirmedKey).source(Asset.AssetSource.upload)
+                .status(AssetStatus.ACTIVE)
+                .uploadExpiresAt(write == AssetCleanupWrite.STAGING_GENERATION
+                        ? LocalDateTime.now().plusHours(1) : LocalDateTime.now().minusHours(1))
+                .build();
+        asset.claimPromotionIntent(pendingKey, stagingKey, generation, null, null);
+        if (write == AssetCleanupWrite.FAILED_ASSET_DELETE) {
+            asset.markUploadFailed(stagingKey, null);
+        }
+        Long assetId = assetRepository.saveAndFlush(asset).getId();
+        org.mockito.Mockito.clearInvocations(assetRepository);
+
+        AtomicLong clock = new AtomicLong();
+        long budgetMs = 1_000L;
+        org.mockito.Mockito.doAnswer(invocation -> {
+            if (write == AssetCleanupWrite.PENDING_CONFIRMED_KEY) {
+                // The scan saw a matching active key. Commit a concurrent change before the fresh read.
+                try (var connection = db.connect();
+                     var update = connection.prepareStatement("UPDATE assets SET object_key = ? WHERE id = ?")) {
+                    update.setString(1, replacementKey);
+                    update.setLong(2, assetId);
+                    assertThat(update.executeUpdate()).isEqualTo(1);
+                }
+            }
+            Asset selected = entityManager.find(Asset.class, assetId);
+            assertThat(selected).isNotNull();
+            clock.set(TimeUnit.MILLISECONDS.toNanos(budgetMs));
+            return Optional.of(selected);
+        }).when(assetRepository).findById(assetId);
+
+        try {
+            var result = assetsService.cleanupFailedUploadAssetsBounded(1, 10, budgetMs, clock::get);
+            assertThat(result).isEqualTo(new AssetsService.BoundedMaintenanceResult(0, true));
+            verify(assetRepository).findById(assetId);
+            verify(assetRepository, never()).saveAndFlush(any(Asset.class));
+            verify(assetRepository, never()).delete(any(Asset.class));
+            assertThat(jdbcTemplate.queryForMap("""
+                    SELECT object_key, staging_object_key, staging_generation, pending_confirmed_object_key, status
+                    FROM assets WHERE id = ?
+                    """, assetId))
+                    .containsEntry("staging_object_key", stagingKey)
+                    .containsEntry("staging_generation", generation)
+                    .containsEntry("pending_confirmed_object_key", pendingKey)
+                    .containsEntry("object_key", pendingKey == null ? confirmedKey : replacementKey)
+                    .containsEntry("status", asset.getStatus().name());
+            switch (write) {
+                case STAGING_GENERATION -> verify(gcsService).deleteFile(stagingKey, generation);
+                case STAGING_TRACKING, FAILED_ASSET_DELETE -> verify(gcsService).deleteFile(stagingKey);
+                case PENDING_CONFIRMED_KEY -> verify(gcsService, never()).deleteFile(stagingKey);
+            }
+        } finally {
+            jdbcTemplate.update("DELETE FROM assets WHERE id = ?", assetId);
+        }
     }
 
     private <T> T runWhileTableLocked(String table, String blockedQuery, Callable<T> work) throws Exception {

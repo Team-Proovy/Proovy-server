@@ -1130,7 +1130,8 @@ public class AssetsServiceImpl implements AssetsService {
             if (asset.getStatus() == AssetStatus.ACTIVE && pendingKey.equals(asset.getObjectKey())) {
                 try {
                     if (Boolean.TRUE.equals(executeRequiresNewUntil(
-                            () -> clearPendingConfirmedKey(asset.getId(), pendingKey), deadlineNanos, clock))) {
+                            () -> clearPendingConfirmedKey(asset.getId(), pendingKey, deadlineNanos, clock),
+                            deadlineNanos, clock))) {
                         processed++;
                     }
                 } catch (Exception e) {
@@ -1215,7 +1216,8 @@ public class AssetsServiceImpl implements AssetsService {
                         deferred = true;
                         break;
                     }
-                    executeRequiresNewUntil(() -> clearStagingGeneration(failed.getId(), generation),
+                    executeRequiresNewUntil(
+                            () -> clearStagingGeneration(failed.getId(), generation, deadlineNanos, clock),
                             deadlineNanos, clock);
                     processed++;
                 }
@@ -1226,7 +1228,8 @@ public class AssetsServiceImpl implements AssetsService {
                         deferred = true;
                         break;
                     }
-                    executeRequiresNewUntil(() -> deleteFailedAssetById(failed.getId()),
+                    executeRequiresNewUntil(
+                            () -> deleteFailedAssetById(failed.getId(), deadlineNanos, clock),
                             deadlineNanos, clock);
                     processed++;
                     log.info("[Asset] FAILED 업로드 GCS/DB 지연 정리 완료 - assetId: {}", failed.getId());
@@ -1279,7 +1282,8 @@ public class AssetsServiceImpl implements AssetsService {
                         deferred = true;
                         break;
                     }
-                    executeRequiresNewUntil(() -> clearStagingGeneration(asset.getId(), generation),
+                    executeRequiresNewUntil(
+                            () -> clearStagingGeneration(asset.getId(), generation, deadlineNanos, clock),
                             deadlineNanos, clock);
                     processed++;
                 }
@@ -1290,7 +1294,8 @@ public class AssetsServiceImpl implements AssetsService {
                         deferred = true;
                         break;
                     }
-                    executeRequiresNewUntil(() -> clearStagingTracking(asset.getId(), key),
+                    executeRequiresNewUntil(
+                            () -> clearStagingTracking(asset.getId(), key, deadlineNanos, clock),
                             deadlineNanos, clock);
                     processed++;
                     log.info("[Asset] ACTIVE 만료 staging GCS 정리 완료 - assetId: {}", asset.getId());
@@ -1361,11 +1366,13 @@ public class AssetsServiceImpl implements AssetsService {
                 .orElse(false);
     }
 
-    private boolean clearPendingConfirmedKey(Long assetId, String expectedKey) {
+    private boolean clearPendingConfirmedKey(
+            Long assetId, String expectedKey, long deadlineNanos, java.util.function.LongSupplier clock) {
         return assetRepository.findById(assetId)
                 .filter(asset -> expectedKey.equals(asset.getPendingConfirmedObjectKey()))
                 .filter(asset -> !(asset.getStatus() == AssetStatus.ACTIVE && expectedKey.equals(asset.getObjectKey())))
                 .map(asset -> {
+                    applyAssetMutationDeadline(deadlineNanos, clock);
                     asset.clearPendingConfirmedObjectKey();
                     assetRepository.saveAndFlush(asset);
                     return true;
@@ -1374,9 +1381,15 @@ public class AssetsServiceImpl implements AssetsService {
     }
 
     private boolean clearStagingGeneration(Long assetId, Long expectedGeneration) {
+        return clearStagingGeneration(assetId, expectedGeneration, Long.MAX_VALUE, null);
+    }
+
+    private boolean clearStagingGeneration(
+            Long assetId, Long expectedGeneration, long deadlineNanos, java.util.function.LongSupplier clock) {
         return assetRepository.findById(assetId)
                 .filter(asset -> expectedGeneration.equals(asset.getStagingGeneration()))
                 .map(asset -> {
+                    applyAssetMutationDeadline(deadlineNanos, clock);
                     asset.clearStagingGeneration();
                     assetRepository.saveAndFlush(asset);
                     return true;
@@ -1385,9 +1398,15 @@ public class AssetsServiceImpl implements AssetsService {
     }
 
     private boolean clearStagingTracking(Long assetId, String expectedKey) {
+        return clearStagingTracking(assetId, expectedKey, Long.MAX_VALUE, null);
+    }
+
+    private boolean clearStagingTracking(
+            Long assetId, String expectedKey, long deadlineNanos, java.util.function.LongSupplier clock) {
         return assetRepository.findById(assetId)
                 .filter(asset -> expectedKey.equals(asset.getStagingObjectKey()))
                 .map(asset -> {
+                    applyAssetMutationDeadline(deadlineNanos, clock);
                     asset.clearStagingCleanupTracking();
                     assetRepository.saveAndFlush(asset);
                     return true;
@@ -1409,13 +1428,25 @@ public class AssetsServiceImpl implements AssetsService {
     }
 
     private boolean deleteFailedAssetById(Long assetId) {
+        return deleteFailedAssetById(assetId, Long.MAX_VALUE, null);
+    }
+
+    private boolean deleteFailedAssetById(
+            Long assetId, long deadlineNanos, java.util.function.LongSupplier clock) {
         return assetRepository.findById(assetId)
                 .filter(failed -> failed.getStatus() == AssetStatus.FAILED)
                 .map(failed -> {
+                    applyAssetMutationDeadline(deadlineNanos, clock);
                     assetRepository.delete(failed);
                     assetRepository.flush();
                     return true;
                 })
                 .orElse(false);
+    }
+
+    private void applyAssetMutationDeadline(long deadlineNanos, java.util.function.LongSupplier clock) {
+        if (DbDeadlineSupport.isBounded(deadlineNanos)) {
+            DbDeadlineSupport.applyToEntityManager(entityManager, deadlineNanos, clock, DEFAULT_OCR_TIMEOUT_BUDGET_MS);
+        }
     }
 }
