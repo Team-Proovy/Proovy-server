@@ -9,6 +9,7 @@ import com.proovy.domain.run.terminal.TerminalSettlement;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.Collection;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -91,7 +92,7 @@ public class RunCoordinator implements SmartLifecycle {
     private final AtomicBoolean redispatch = new AtomicBoolean();
     private final Object lifecycleLock = new Object();
     private final Object executionFinishMonitor = new Object();
-    private final Set<Thread> claimPhaseThreads = ConcurrentHashMap.newKeySet();
+    private final Set<Thread> claimPhaseThreads = new HashSet<>();  // guarded by lifecycleLock
     private final Set<Thread> activeWakeThreads = ConcurrentHashMap.newKeySet();
     private int activeWakeEntries;
     private volatile long stopDeadlineNanos;
@@ -162,7 +163,6 @@ public class RunCoordinator implements SmartLifecycle {
     @Override
     public void stop() {
         List<RunExecution> snapshot;
-        List<Thread> pendingClaimThreads;
         long deadline;
         synchronized (lifecycleLock) {
             if (!running.compareAndSet(true, false)) {
@@ -171,10 +171,9 @@ public class RunCoordinator implements SmartLifecycle {
             deadline = System.nanoTime() + properties.shutdownTimeout().toNanos();
             stopDeadlineNanos = deadline;
             snapshot = List.copyOf(executions.values());
-            pendingClaimThreads = List.copyOf(claimPhaseThreads);
+            // Deliver claim interrupts before a committed wake can leave the claim phase and expire its lease.
+            claimPhaseThreads.forEach(Thread::interrupt);
         }
-        // 이미 진입해 DB 연결 획득·claim/takeover 단계에 있는 wake 스레드를 즉시 인터럽트해 늦은 DB 커밋을 차단한다.
-        pendingClaimThreads.forEach(Thread::interrupt);
         control.shutdownNow();
         try {
             // 진행 중인 heartbeat·claim이 끝난 뒤에 worker를 멈춘다 — 늦은 heartbeat가 만료시킨 lease를 되살리지 않게.
@@ -202,15 +201,16 @@ public class RunCoordinator implements SmartLifecycle {
             // cloud-tasks 워커는 HTTP 스레드에서 동기 실행되므로 DB claim 진입~lease 만료(finally)가 모두 끝날 때까지 대기한다.
             synchronized (executionFinishMonitor) {
                 while (!executions.isEmpty() || activeWakeEntries > 0) {
-                    long remMs = TimeUnit.NANOSECONDS.toMillis(remaining(deadline));
-                    if (remMs <= 0) {
+                    long remainingNanos = remaining(deadline);
+                    if (remainingNanos == 0) {
                         log.warn("sync wake executions did not finish in time: remaining={}, activeWakeEntries={}",
                                 executions.size(), activeWakeEntries);
                         // 종료 예산 소진 시 남아 있는 동기 wake 스레드도 인터럽트해 연결 풀 대기·늦은 DB 쓰기를 끊는다.
                         List.copyOf(activeWakeThreads).forEach(Thread::interrupt);
                         break;
                     }
-                    executionFinishMonitor.wait(Math.min(remMs, 50L));
+                    TimeUnit.NANOSECONDS.timedWait(executionFinishMonitor,
+                            Math.min(remainingNanos, TimeUnit.MILLISECONDS.toNanos(50)));
                 }
             }
             // A local poll claim can finish JDBC commit after shutdown begins too.
@@ -218,7 +218,10 @@ public class RunCoordinator implements SmartLifecycle {
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             workers.shutdownNow();
-            List.copyOf(activeWakeThreads).forEach(Thread::interrupt);
+            // An interrupted stopper leaves synchronous wakes their remaining time to hand off committed leases.
+            if (remaining(deadline) == 0) {
+                List.copyOf(activeWakeThreads).forEach(Thread::interrupt);
+            }
         }
         log.info("run coordinator stopped: owner={}", owner);
     }
@@ -683,7 +686,9 @@ public class RunCoordinator implements SmartLifecycle {
                 }
             }
         } finally {
-            claimPhaseThreads.remove(current);
+            synchronized (lifecycleLock) {
+                claimPhaseThreads.remove(current);
+            }
             activeWakeThreads.remove(current);
             synchronized (executionFinishMonitor) {
                 activeWakeEntries = Math.max(0, activeWakeEntries - 1);

@@ -17,6 +17,7 @@ import com.proovy.domain.run.event.RunEventStore;
 import com.proovy.domain.run.terminal.RunTerminalService;
 import com.proovy.domain.usage.service.RequestUsageService;
 import com.proovy.support.db.PostgresTestDatabase;
+import java.lang.management.ManagementFactory;
 import java.sql.Connection;
 import java.sql.ResultSet;
 import java.sql.Statement;
@@ -38,8 +39,10 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.locks.LockSupport;
 import java.util.function.BooleanSupplier;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
@@ -577,18 +580,7 @@ class RunCoordinatorPostgresTest {
             }
         };
         var isolatedClaims = new RunClaimStore(jdbc, new TransactionTemplate(manager));
-        var props = new RunCoordinatorProperties(
-                true, "commit-stop-test", 1,
-                new RunCoordinatorProperties.BrainCapacity(1, 1),
-                Duration.ofSeconds(10), Duration.ofSeconds(10), Duration.ofSeconds(90),
-                Duration.ofSeconds(10), Duration.ZERO,
-                new RunCoordinatorProperties.Redelivery(1, 1, Duration.ofMillis(100), Duration.ofMillis(500)),
-                new RunCoordinatorProperties.Recovery(Duration.ofSeconds(10), 1, 1),
-                Duration.ZERO, Duration.ofSeconds(3));
-        var metrics = new RunCoordinatorMetrics(new io.micrometer.core.instrument.simple.SimpleMeterRegistry());
-        var deps = new RunExecution.Dependencies(null, null, null, isolatedClaims, null, null, props, metrics,
-                "commit-stop-test", java.time.Clock.systemUTC());
-        var wakeCoordinator = new RunCoordinator(props, isolatedClaims, null, deps, metrics, false);
+        var wakeCoordinator = isolatedWakeCoordinator(isolatedClaims);
         ExecutorService pool = Executors.newSingleThreadExecutor();
         try {
             wakeCoordinator.start();
@@ -612,6 +604,115 @@ class RunCoordinatorPostgresTest {
             coordinator.start();
             await(coordinator::isLeader);
         }
+    }
+
+    @Test
+    void claimPhaseInterruptCannotReachCommittedLeaseHandoff() throws Exception {
+        coordinator.stop();
+        UUID runId = insertPendingRun(newUser(), Instant.now().plusSeconds(300));
+        var atCommit = new CountDownLatch(1);
+        var allowCommit = new CountDownLatch(1);
+        var claimInterruptDelivered = new CountDownLatch(1);
+        var expiryEntered = new CountDownLatch(1);
+        var phaseBlockedOnStop = new AtomicBoolean();
+        var firstCommit = new AtomicBoolean(true);
+        var manager = new DataSourceTransactionManager(jdbc.getDataSource()) {
+            @Override
+            protected void doCommit(DefaultTransactionStatus status) {
+                if (firstCommit.getAndSet(false)) {
+                    atCommit.countDown();
+                    try {
+                        assertThat(allowCommit.await(5, TimeUnit.SECONDS)).isTrue();
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        throw new AssertionError(e);
+                    }
+                }
+                super.doCommit(status);
+            }
+        };
+        var isolatedClaims = new RunClaimStore(jdbc, new TransactionTemplate(manager)) {
+            @Override
+            public boolean expireLeaseBounded(ClaimedRun claim, String owner, Duration timeout,
+                    BooleanSupplier shouldAbort) {
+                expiryEntered.countDown();
+                try {
+                    assertThat(claimInterruptDelivered.await(2, TimeUnit.SECONDS)).isTrue();
+                } catch (InterruptedException expected) {
+                    Thread.currentThread().interrupt();
+                }
+                return super.expireLeaseBounded(claim, owner, timeout, shouldAbort);
+            }
+        };
+        var wakeCoordinator = isolatedWakeCoordinator(isolatedClaims);
+        var wake = new FutureTask<>(() -> wakeCoordinator.executeSynchronouslyForWake(runId));
+        Thread stopper = Thread.currentThread();
+        var threads = ManagementFactory.getThreadMXBean();
+        Thread wakeThread = new Thread(wake, "committed-wake-test") {
+            @Override
+            public void interrupt() {
+                if (Thread.currentThread() == stopper && claimInterruptDelivered.getCount() != 0) {
+                    // Give the committed wake a chance to cross phases before delivering stop's interrupt.
+                    allowCommit.countDown();
+                    long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+                    while (expiryEntered.getCount() != 0 && System.nanoTime() < until) {
+                        var info = threads.getThreadInfo(threadId());
+                        if (info != null && info.getThreadState() == State.BLOCKED
+                                && info.getLockOwnerId() == stopper.threadId()) {
+                            phaseBlockedOnStop.set(true);
+                            break;
+                        }
+                        LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(1));
+                    }
+                    try {
+                        super.interrupt();
+                    } finally {
+                        claimInterruptDelivered.countDown();
+                    }
+                } else {
+                    super.interrupt();
+                }
+            }
+        };
+        try {
+            wakeCoordinator.start();
+            wakeThread.start();
+            assertThat(atCommit.await(5, TimeUnit.SECONDS)).isTrue();
+            long stopStarted = System.nanoTime();
+            wakeCoordinator.stop();
+            assertThat(Duration.ofNanos(System.nanoTime() - stopStarted)).isLessThan(Duration.ofMillis(3_500));
+            assertThat(wake.get(5, TimeUnit.SECONDS)).isEqualTo(RunCoordinator.WakeExecutionOutcome.NONTERMINAL_RETRY);
+            assertThat(runRow(runId)).containsEntry("status", "RUNNING").containsEntry("attempt", 1);
+            assertThat(wakeCoordinator.slotsInUse()).isZero();
+            assertThat(brain.deliveries()).noneMatch(delivery -> delivery.runId().equals(runId.toString()));
+            assertThat(claims.takeOverById(runId, "next-instance", Duration.ofSeconds(30))).isPresent();
+            assertThat(phaseBlockedOnStop).isTrue();
+        } finally {
+            allowCommit.countDown();
+            claimInterruptDelivered.countDown();
+            wakeCoordinator.stop();
+            wakeThread.join(5_000);
+            Map<String, Object> row = runRow(runId);
+            terminals.failByServer(runId, (int) row.get("attempt"), (String) row.get("fence_token"),
+                    RunFailureCode.INTERNAL_ERROR, true);
+            coordinator.start();
+            await(coordinator::isLeader);
+        }
+    }
+
+    private RunCoordinator isolatedWakeCoordinator(RunClaimStore isolatedClaims) {
+        var props = new RunCoordinatorProperties(
+                true, "commit-stop-test", 1,
+                new RunCoordinatorProperties.BrainCapacity(1, 1),
+                Duration.ofSeconds(10), Duration.ofSeconds(10), Duration.ofSeconds(90),
+                Duration.ofSeconds(10), Duration.ZERO,
+                new RunCoordinatorProperties.Redelivery(1, 1, Duration.ofMillis(100), Duration.ofMillis(500)),
+                new RunCoordinatorProperties.Recovery(Duration.ofSeconds(10), 1, 1),
+                Duration.ZERO, Duration.ofSeconds(3));
+        var metrics = new RunCoordinatorMetrics(new io.micrometer.core.instrument.simple.SimpleMeterRegistry());
+        var deps = new RunExecution.Dependencies(null, null, null, isolatedClaims, null, null, props, metrics,
+                "commit-stop-test", java.time.Clock.systemUTC());
+        return new RunCoordinator(props, isolatedClaims, null, deps, metrics, false);
     }
 
     @Test
