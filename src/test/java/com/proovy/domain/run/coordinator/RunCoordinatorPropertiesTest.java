@@ -103,15 +103,17 @@ class RunCoordinatorPropertiesTest {
     }
 
     @Test
-    void coordinatorStopRemainsBoundedUnderBlockedDbAndInterruptsReleaseThread() {
-        AtomicBoolean releaseInterrupted = new AtomicBoolean(false);
+    void coordinatorStopRemainsBoundedUnderBlockedDbAndInterruptsReleaseThread() throws InterruptedException {
+        CountDownLatch releaseEntered = new CountDownLatch(1);
+        CountDownLatch releaseInterrupted = new CountDownLatch(1);
         RunClaimStore blockedDbClaims = new RunClaimStore(null, null) {
             @Override
             public void releaseCoordinatorLeaseBounded(String owner, Duration timeout, BooleanSupplier shouldAbort) {
+                releaseEntered.countDown();
                 try {
                     Thread.sleep(3_000);
                 } catch (InterruptedException e) {
-                    releaseInterrupted.set(true);
+                    releaseInterrupted.countDown();
                     Thread.currentThread().interrupt();
                 }
             }
@@ -128,8 +130,10 @@ class RunCoordinatorPropertiesTest {
         long started = System.nanoTime();
         boundedCoordinator.stop();
         assertThat(Duration.ofNanos(System.nanoTime() - started)).isLessThan(Duration.ofMillis(1_200));
-        assertThat(releaseInterrupted.get())
-                .as("stop() must actually interrupt the blocked coordinator lease release thread").isTrue();
+        assertThat(releaseEntered.await(1, TimeUnit.SECONDS))
+                .as("coordinator lease release entered the blocked DB stub").isTrue();
+        assertThat(releaseInterrupted.await(1, TimeUnit.SECONDS))
+                .as("stop() interrupted the blocked coordinator lease release thread").isTrue();
         assertThat(boundedCoordinator.executeSynchronouslyForWake(UUID.randomUUID()))
                 .isEqualTo(RunCoordinator.WakeExecutionOutcome.NONTERMINAL_RETRY);
     }
