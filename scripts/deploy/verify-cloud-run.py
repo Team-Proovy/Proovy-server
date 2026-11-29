@@ -57,20 +57,35 @@ def drained(job, executions, *, require_empty_history=False):
                 raise ValueError("Conflicting Job and execution completion status")
 
 
-def local_secrets(job):
+def supported_job_template(job):
     template = job["spec"]["template"]
     annotations = template.get("metadata", {}).get("annotations", {})
     if "run.googleapis.com/secrets" in annotations:
         raise ValueError("Maintenance Job Secret aliases are unsupported")
-    containers = template["spec"]["template"]["spec"]["containers"]
-    for container in containers:
-        for entry in container.get("env", []):
-            if "valueFrom" in entry:
-                name = entry["valueFrom"]["secretKeyRef"]["name"]
-                if not re.fullmatch(r"[A-Za-z0-9_-]{1,255}", name):
-                    raise ValueError(
-                        "Maintenance Job Secret references must use local names"
-                    )
+    task = template["spec"]["template"]["spec"]
+    (container,) = task["containers"]
+    overrides = [
+        field
+        for config, fields in (
+            (task, ("volumes",)),
+            (container, ("command", "args", "volumeMounts", "envFrom")),
+        )
+        for field in fields
+        if config.get(field) not in (None, [])
+    ]
+    if container.get("workingDir") not in (None, ""):
+        overrides.append("workingDir")
+    if overrides:
+        raise ValueError(
+            f"Unsupported Maintenance Job template fields: {', '.join(overrides)}"
+        )
+    for entry in container.get("env", []):
+        if "valueFrom" in entry:
+            name = entry["valueFrom"]["secretKeyRef"]["name"]
+            if not re.fullmatch(r"[A-Za-z0-9_-]{1,255}", name):
+                raise ValueError(
+                    "Maintenance Job Secret references must use local names"
+                )
 
 
 def job_config(job, origin, *, require_brain):
@@ -151,8 +166,8 @@ if __name__ == "__main__":
                 json.loads(args[0]),
                 require_empty_history=args[1:] == ["require-empty-history"],
             )
-        elif operation == "local-secrets":
-            local_secrets(json.loads(raw))
+        elif operation == "job-template":
+            supported_job_template(json.loads(raw))
         elif operation == "job-config":
             job_config(
                 json.loads(raw), args[0], require_brain=args[1:] == ["require-brain"]

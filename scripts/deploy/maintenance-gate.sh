@@ -34,5 +34,5 @@ check_maintenance_drained() {
     history_args=(require-empty-history)
   fi
   python3 scripts/deploy/verify-cloud-run.py drained "$job" "$executions" "${history_args[@]}" &&
-    python3 scripts/deploy/verify-cloud-run.py local-secrets "$job"
+    python3 scripts/deploy/verify-cloud-run.py job-template "$job"
 }

@@ -595,7 +595,7 @@ jobs:
               --format='json')"
 
             python3 scripts/deploy/verify-cloud-run.py drained "$PRE_JOB_JSON" "$PRE_EXECS_JSON"
-            python3 scripts/deploy/verify-cloud-run.py local-secrets "$PRE_JOB_JSON"
+            python3 scripts/deploy/verify-cloud-run.py job-template "$PRE_JOB_JSON"
             python3 scripts/deploy/verify-cloud-run.py job-config "$PRE_JOB_JSON" "$BRAIN_ORIGIN"
             JOB_INITIAL_INSTALL="$(python3 - "${{ env.MAINTENANCE_JOB_NAME }}" "${{ steps.config.outputs.server_sa_email }}" "${PRE_JOB_JSON}" "${PRE_EXECS_JSON}" <<'PY'
           import json, os, re, sys
@@ -622,17 +622,7 @@ jobs:
               print(f"Pre-provisioned maintenance job serviceAccountName={sa_name!r}, expected {expected_sa!r}", file=sys.stderr)
               sys.exit(1)
 
-          # Reject unsupported Job template features (volumes, volumeMounts, envFrom, non-secretKeyRef valueFrom)
-          # that gcloud run jobs update --set-env-vars/--set-secrets cannot safely round-trip on rollback.
           c0 = containers[0]
-          if task_spec.get("volumes") or c0.get("volumeMounts") or c0.get("envFrom"):
-              print(
-                  f"Unsupported Maintenance Job template fields detected on {job_name} "
-                  f"(volumes/volumeMounts/envFrom cannot be safely round-tripped): "
-                  f"volumes={task_spec.get('volumes')}, volumeMounts={c0.get('volumeMounts')}, envFrom={c0.get('envFrom')}",
-                  file=sys.stderr,
-              )
-              sys.exit(1)
           for entry in (c0.get("env") or []):
               if "value" not in entry and isinstance(entry.get("valueFrom"), dict):
                   if set(entry["valueFrom"].keys()) != {"secretKeyRef"}:
@@ -950,7 +940,7 @@ jobs:
               return 0
             fi
 
-            if ! python3 scripts/deploy/verify-cloud-run.py local-secrets "$(<"${PRE_JOB_SNAPSHOT}")" ||
+            if ! python3 scripts/deploy/verify-cloud-run.py job-template "$(<"${PRE_JOB_SNAPSHOT}")" ||
               ! python3 scripts/deploy/verify-cloud-run.py job-config "$(<"${PRE_JOB_SNAPSHOT}")" "$BRAIN_ORIGIN" ||
               ! RESTORE_CMD_JSON="$(python3 - "${PRE_JOB_SNAPSHOT}" <<'PY'
           import json, sys
@@ -959,8 +949,6 @@ jobs:
           exec_spec = (((doc.get("spec") or {}).get("template") or {}).get("spec") or {})
           task_spec = ((exec_spec.get("template") or {}).get("spec") or {})
           containers = task_spec.get("containers") or []
-          if len(containers) != 1 or task_spec.get("volumes") or containers[0].get("volumeMounts") or containers[0].get("envFrom"):
-              sys.exit(1)
           c = containers[0]
           img = (c.get("image") or "").strip()
           sa = (task_spec.get("serviceAccountName") or "").strip()
@@ -1037,7 +1025,7 @@ jobs:
                 --region "${{ env.GCP_REGION }}" \
                 --project "${{ steps.config.outputs.project_id }}" \
                 --format='json')" && \
-              python3 scripts/deploy/verify-cloud-run.py local-secrets "${RESTORED_JOB_JSON}" &&
+              python3 scripts/deploy/verify-cloud-run.py job-template "${RESTORED_JOB_JSON}" &&
               python3 scripts/deploy/verify-cloud-run.py job-config "${RESTORED_JOB_JSON}" "$BRAIN_ORIGIN" &&
               python3 - "${RESTORE_CMD_JSON}" "${RESTORED_JOB_JSON}" "${{ env.MAINTENANCE_JOB_NAME }}" <<'PY'
           import json, sys
@@ -1052,8 +1040,6 @@ jobs:
           if meta.get("name") != job_name or len(containers) != 1:
               sys.exit(1)
           c0 = containers[0]
-          if task_spec.get("volumes") or c0.get("volumeMounts") or c0.get("envFrom"):
-              sys.exit(1)
           img = (c0.get("image") or "").strip()
           sa = (task_spec.get("serviceAccountName") or "").strip()
           ready = [c for c in (status.get("conditions") or []) if c.get("type") == "Ready"]
@@ -1123,7 +1109,7 @@ jobs:
             exit 1
           fi
 
-          if ! python3 scripts/deploy/verify-cloud-run.py local-secrets "${JOB_JSON}" ||
+          if ! python3 scripts/deploy/verify-cloud-run.py job-template "${JOB_JSON}" ||
             ! python3 scripts/deploy/verify-cloud-run.py job-config "${JOB_JSON}" "$BRAIN_ORIGIN" require-brain ||
             ! python3 - "${{ env.MAINTENANCE_JOB_NAME }}" \
             "${EXPECTED_IMAGE}" \
@@ -1388,7 +1374,7 @@ jobs:
 
             if [[ "${ON_PREV}" == "true" && "${PREV_JOB_COMPATIBLE}" == "true" && -f "${PRE_JOB_SNAPSHOT}" ]]; then
               echo "Service converged on ${PREV_SERVING_REV} and prev_job_schema_compatible=true; attempting full-template verified Maintenance Job restoration."
-              if python3 scripts/deploy/verify-cloud-run.py local-secrets "$(<"${PRE_JOB_SNAPSHOT}")" &&
+              if python3 scripts/deploy/verify-cloud-run.py job-template "$(<"${PRE_JOB_SNAPSHOT}")" &&
                 python3 scripts/deploy/verify-cloud-run.py job-config "$(<"${PRE_JOB_SNAPSHOT}")" "$BRAIN_ORIGIN" &&
                 RESTORE_CMD_JSON="$(python3 - "${PRE_JOB_SNAPSHOT}" <<'PY'
           import json, sys
@@ -1396,8 +1382,6 @@ jobs:
           exec_spec = (((doc.get("spec") or {}).get("template") or {}).get("spec") or {})
           task_spec = ((exec_spec.get("template") or {}).get("spec") or {})
           containers = task_spec.get("containers") or []
-          if len(containers) != 1 or task_spec.get("volumes") or containers[0].get("volumeMounts") or containers[0].get("envFrom"):
-              sys.exit(1)
           c = containers[0]
           img = (c.get("image") or "").strip()
           sa = (task_spec.get("serviceAccountName") or "").strip()
@@ -1451,7 +1435,7 @@ jobs:
                     --region "${{ env.GCP_REGION }}" \
                     --project "${{ steps.config.outputs.project_id }}" \
                     --format='json')" && \
-                  python3 scripts/deploy/verify-cloud-run.py local-secrets "${RESTORED_JOB_JSON}" &&
+                  python3 scripts/deploy/verify-cloud-run.py job-template "${RESTORED_JOB_JSON}" &&
                   python3 scripts/deploy/verify-cloud-run.py job-config "${RESTORED_JOB_JSON}" "$BRAIN_ORIGIN" &&
                   python3 - "${RESTORE_CMD_JSON}" "${RESTORED_JOB_JSON}" "${{ env.MAINTENANCE_JOB_NAME }}" <<'PY'
           import json, sys
@@ -1462,7 +1446,6 @@ jobs:
           containers = task_spec.get("containers") or []
           ready = [c for c in (status.get("conditions") or []) if c.get("type") == "Ready"]
           if (meta.get("name") != job_name or len(containers) != 1
-              or task_spec.get("volumes") or containers[0].get("volumeMounts") or containers[0].get("envFrom")
               or (containers[0].get("image") or "").strip() != expected["image"]
               or (task_spec.get("serviceAccountName") or "").strip() != expected["service_account"]
               or exec_spec.get("taskCount") != expected["task_count"] or exec_spec.get("parallelism") != expected["parallelism"]

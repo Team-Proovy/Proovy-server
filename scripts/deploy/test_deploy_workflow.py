@@ -468,6 +468,11 @@ class DeployWorkflowTest(unittest.TestCase):
         candidate = job(
             f"{ENV['IMAGE']}@{ENV['PUSHED_DIGEST']}", brain_origin=BRAIN_ORIGIN
         )
+        task = candidate["spec"]["template"]["spec"]["template"]["spec"]
+        task["volumes"] = []
+        task["containers"][0].update(
+            command=[], args=[], volumeMounts=[], envFrom=[], workingDir=""
+        )
         self.replies["run jobs describe"] = [job(), candidate]
 
         sync = self.run_step(SYNC)
@@ -572,6 +577,104 @@ class DeployWorkflowTest(unittest.TestCase):
         self.assert_failed(result)
         self.assertIn("only its five DB Secrets", result.stderr)
         self.assertFalse(self.calls(JOB_WRITES))
+
+    def test_existing_job_with_launcher_override_is_rejected_before_writes(self):
+        altered = job(brain_origin=BRAIN_ORIGIN)
+        task = altered["spec"]["template"]["spec"]["template"]["spec"]
+        task["containers"][0].update(command=["/bin/sh"], args=["-c", "exit 0"])
+        self.replies["run jobs describe"] = [altered]
+
+        for step in (PREFLIGHT, SYNC):
+            with self.subTest(step=step):
+                result = self.run_step(step)
+                self.assert_failed(result)
+                self.assertIn(
+                    "Unsupported Maintenance Job template fields: command, args",
+                    result.stderr,
+                )
+                self.assertFalse(self.calls(JOB_WRITES))
+
+    def test_sync_readback_rejects_each_runtime_override_without_attempting_rollback(
+        self,
+    ):
+        for field, value in (
+            ("command", ["/bin/sh"]),
+            ("args", ["--spring.main.web-application-type=servlet"]),
+            ("volumes", [{"name": "override", "emptyDir": {}}]),
+            ("volumeMounts", [{"name": "override", "mountPath": "/app"}]),
+            ("workingDir", "/different-app"),
+            ("envFrom", [{"configMapRef": {"name": "override"}}]),
+        ):
+            with self.subTest(field=field):
+                self.new_runner()
+                previous = job(brain_origin=BRAIN_ORIGIN)
+                self.snapshot.write_text(json.dumps(previous))
+                altered = job(
+                    f"{ENV['IMAGE']}@{ENV['PUSHED_DIGEST']}", brain_origin=BRAIN_ORIGIN
+                )
+                task = altered["spec"]["template"]["spec"]["template"]["spec"]
+                target = task if field == "volumes" else task["containers"][0]
+                target[field] = value
+                self.replies["run jobs describe"] = [
+                    previous,
+                    altered,
+                    altered,
+                    altered,
+                ]
+
+                result = self.run_step(SYNC)
+                self.assert_failed(result)
+                self.assertIn(
+                    f"Unsupported Maintenance Job template fields: {field}",
+                    result.stderr,
+                )
+                self.assertEqual(len(self.calls(JOB_WRITES)), 1)
+                self.assertNotIn(
+                    "restored_and_verified_previous_template", self.summary.read_text()
+                )
+
+    def test_both_rollbacks_reject_unsupported_snapshot_and_restored_template(self):
+        for step in (SYNC, PROMOTE):
+            for invalid_snapshot in (True, False):
+                with self.subTest(step=step, invalid_snapshot=invalid_snapshot):
+                    self.new_runner()
+                    previous = job(brain_origin=BRAIN_ORIGIN)
+                    altered = job(brain_origin=BRAIN_ORIGIN)
+                    task = altered["spec"]["template"]["spec"]["template"]["spec"]
+                    if invalid_snapshot:
+                        task["containers"][0]["args"] = [
+                            "--spring.main.web-application-type=servlet"
+                        ]
+                        self.snapshot.write_text(json.dumps(altered))
+                    else:
+                        task["volumes"] = [{"name": "override", "emptyDir": {}}]
+                        self.snapshot.write_text(json.dumps(previous))
+                    self.replies["run jobs describe"] = [
+                        previous,
+                        previous,
+                        previous,
+                        altered,
+                    ]
+                    self.replies[JOB_WRITES] = (
+                        ["lost update response", {}] if step == SYNC else [{}]
+                    )
+                    self.replies[TRAFFIC_WRITES] = (
+                        ["lost traffic response"] if step == PROMOTE else [{}]
+                    )
+
+                    result = self.run_step(step)
+                    self.assert_failed(result)
+                    field = "args" if invalid_snapshot else "volumes"
+                    self.assertIn(
+                        f"Unsupported Maintenance Job template fields: {field}",
+                        result.stderr,
+                    )
+                    expected_writes = int(step == SYNC) + int(not invalid_snapshot)
+                    self.assertEqual(len(self.calls(JOB_WRITES)), expected_writes)
+                    self.assertNotIn(
+                        "restored_and_verified_previous_template",
+                        self.summary.read_text(),
+                    )
 
     def test_preflight_rejects_remote_secret_alias(self):
         self.replies["run jobs describe"] = [job(alias="projects/123/secrets/remote")]

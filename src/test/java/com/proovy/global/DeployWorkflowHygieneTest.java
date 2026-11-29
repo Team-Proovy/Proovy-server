@@ -209,14 +209,17 @@ class DeployWorkflowHygieneTest {
                 .contains("is_only_rev(spec_traffic")
                 .contains("FAILED_UNRECOVERED_KEEP_SCHEDULER_PAUSED")
                 .contains("obs_plain != expected[\"plain_map\"] or obs_secrets != expected[\"secret_map\"]")
-                .contains("Unsupported Maintenance Job template fields")
+                .contains("job-template")
                 .contains("FORBIDDEN because prev_job_schema_compatible != true")
                 .contains("restored_and_verified_previous_template")
                 .doesNotContain("json(template.template.containers)");
 
         assertThat(Files.readString(Path.of("scripts/deploy/maintenance-gate.sh")))
                 .contains("gcloud scheduler jobs describe")
-                .contains("gcloud run jobs executions list");
+                .contains("gcloud run jobs executions list")
+                .contains("job-template");
+        assertThat(Files.readString(Path.of("scripts/deploy/verify-cloud-run.py")))
+                .contains("Unsupported Maintenance Job template fields");
     }
 
     @Test
