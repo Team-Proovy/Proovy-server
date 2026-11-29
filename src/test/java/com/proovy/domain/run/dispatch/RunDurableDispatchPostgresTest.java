@@ -51,6 +51,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.time.Instant;
+import java.time.OffsetDateTime;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.List;
@@ -171,6 +172,8 @@ class RunDurableDispatchPostgresTest {
         private final ExecutorService pool = Executors.newCachedThreadPool();
         private final Map<String, CountDownLatch> holds = new ConcurrentHashMap<>();
         private final Map<String, String> cancelStates = new ConcurrentHashMap<>();
+        private final Map<String, CountDownLatch> cleanupHolds = new ConcurrentHashMap<>();
+        private final List<URI> retirementStatusCalls = new CopyOnWriteArrayList<>();
         private final Map<String, String> cleanupOutcomes = new ConcurrentHashMap<>();
         private final Map<String, JsonNode> lastByRun = new ConcurrentHashMap<>();
         private final Map<String, String> lastFingerprint = new ConcurrentHashMap<>();
@@ -210,6 +213,17 @@ class RunDurableDispatchPostgresTest {
             cleanupOutcomes.put(runId, outcome);
         }
 
+        void retirementTerminal(String runId, int attempt, String fence) {
+            lastByRun.put(runId, JSON.createObjectNode().put("attempt", attempt).put("fence_token", fence));
+            lastFingerprint.put(runId, "a".repeat(64));
+        }
+
+        CountDownLatch holdCleanup(String runId) {
+            CountDownLatch latch = new CountDownLatch(1);
+            cleanupHolds.put(runId, latch);
+            return latch;
+        }
+
         List<String> cleanupCalls() {
             return List.copyOf(cleanupCalls);
         }
@@ -219,6 +233,7 @@ class RunDurableDispatchPostgresTest {
                 String[] parts = exchange.getRequestURI().getPath().split("/");
                 String runId = parts[4];
                 if ("GET".equals(exchange.getRequestMethod())) {
+                    retirementStatusCalls.add(exchange.getRequestURI());
                     JsonNode last = lastByRun.get(runId);
                     ObjectNode resp = JSON.createObjectNode()
                             .put("contract_version", "internal-run-v1")
@@ -250,6 +265,10 @@ class RunDurableDispatchPostgresTest {
                 }
                 if (parts.length == 6 && "cleanup".equals(parts[5])) {
                     cleanupCalls.add(runId);
+                    CountDownLatch hold = cleanupHolds.get(runId);
+                    if (hold != null) {
+                        hold.await(10, TimeUnit.SECONDS);
+                    }
                     String outcome = cleanupOutcomes.getOrDefault(runId, "cleaned");
                     String state = "protected".equals(outcome) ? "executing" : "absent";
                     ObjectNode resp = JSON.createObjectNode()
@@ -335,6 +354,7 @@ class RunDurableDispatchPostgresTest {
         @Override
         public void close() {
             holds.values().forEach(CountDownLatch::countDown);
+            cleanupHolds.values().forEach(CountDownLatch::countDown);
             server.stop(0);
             pool.shutdownNow();
         }
@@ -1006,7 +1026,7 @@ class RunDurableDispatchPostgresTest {
                                             WHERE pid <> ?
                                               AND wait_event_type = 'Lock'
                                               AND ? = ANY(pg_blocking_pids(pid))
-                                              AND query ILIKE '%FROM ai_runs WHERE run_id%'
+                                              AND query ILIKE '%cancel_requested_from, last_event_seq%FROM ai_runs WHERE run_id%'
                                               AND query ILIKE '%FOR UPDATE%'
                                         )
                                         """, Boolean.class, bPid, bPid);
@@ -1509,6 +1529,51 @@ class RunDurableDispatchPostgresTest {
     }
 
     @Test
+    void heartbeatWaitingOnUnchangedRowCannotRenewExpiredLease() throws Exception {
+        UUID runId = admit(newUser(), UUID.randomUUID().toString()).runId();
+        String fence = "fence-heartbeat-lock-" + UUID.randomUUID();
+        var claim = claimStore.claimById(runId, "heartbeat-lock-owner", fence,
+                Duration.ofSeconds(2), Duration.ZERO).orElseThrow();
+        var locked = new CountDownLatch(1);
+        var unlock = new CountDownLatch(1);
+        var blockerPid = new AtomicInteger();
+        try (ExecutorService pool = Executors.newFixedThreadPool(2)) {
+            Future<?> holder = pool.submit(() -> tx.executeWithoutResult(status -> {
+                blockerPid.set(jdbc.queryForObject("SELECT pg_backend_pid()", Integer.class));
+                jdbc.queryForList("SELECT run_id FROM ai_runs WHERE run_id = ? FOR UPDATE", UUID.class, runId);
+                locked.countDown();
+                try {
+                    assertThat(unlock.await(8, TimeUnit.SECONDS)).isTrue();
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new AssertionError(e);
+                }
+            }));
+            try {
+                assertThat(locked.await(5, TimeUnit.SECONDS)).isTrue();
+                Future<Boolean> heartbeat =
+                        pool.submit(() -> claimStore.heartbeat(claim, "heartbeat-lock-owner", Duration.ofSeconds(30)));
+                await(() -> blockedBy(blockerPid.get(), "%UPDATE ai_runs%SET heartbeat_at%"));
+                assertThat(leaseLive(runId)).isTrue();
+                await(() -> !leaseLive(runId));
+                unlock.countDown();
+                holder.get(5, TimeUnit.SECONDS);
+                assertThat(heartbeat.get(5, TimeUnit.SECONDS)).isFalse();
+                assertThat(claimStore.takeOverById(runId, "heartbeat-next-owner", Duration.ofSeconds(30))).isPresent();
+            } finally {
+                unlock.countDown();
+                terminalService.failByServer(runId, 1, fence, RunFailureCode.INTERNAL_ERROR, true);
+            }
+        }
+    }
+
+    private boolean leaseLive(UUID runId) {
+        return Boolean.TRUE.equals(jdbc.queryForObject(
+                "SELECT lease_expires_at > clock_timestamp() FROM ai_runs WHERE run_id = ?",
+                Boolean.class, runId));
+    }
+
+    @Test
     @DisplayName("Slice B3 P1#2: 활성 Note cascade 삭제는 deadline 전 이른 NOOP 완료를 차단하고, PROTECTED·지연 cleanup은 수동 /repair 없이 기존 영속 wake 및 2.39 API로 자동 완료된다")
     void noteDeleteCascadePreservesDurableCleanupOutboxAndConsumerDrainsBrainCleanup() throws Exception {
         // 1) attempt=1인 활성 RUNNING run을 Note hard-delete cascade로 삭제
@@ -1521,6 +1586,14 @@ class RunDurableDispatchPostgresTest {
                 Duration.ofSeconds(30), Duration.ZERO, 2).outcome())
                 .isEqualTo(RunClaimStore.ClaimByIdOutcome.CLAIMED);
 
+        // Shorten only the test fixture's original run deadline before the real cascade.
+        OffsetDateTime originalDeadline = tx.execute(status -> {
+            jdbc.execute("SET LOCAL session_replication_role = replica");
+            return jdbc.queryForObject("""
+                    UPDATE ai_runs SET request_deadline_at = clock_timestamp() + interval '4 seconds'
+                    WHERE run_id = ? RETURNING request_deadline_at
+                    """, OffsetDateTime.class, claimedRun.runId());
+        });
         jdbc.update("DELETE FROM notes WHERE note_id = ?", noteId1);
         assertThat(jdbc.queryForObject("SELECT count(*) FROM ai_runs WHERE run_id = ?",
                 Long.class, claimedRun.runId())).isZero();
@@ -1532,7 +1605,8 @@ class RunDurableDispatchPostgresTest {
         assertThat(outbox.get("source_terminal")).isEqualTo(false);
         assertThat(outbox.get("attempt")).isEqualTo(1);
         assertThat(outbox.get("fence_token")).isEqualTo(fence1);
-        assertThat(outbox.get("request_deadline_at")).isNotNull();
+        assertThat(jdbc.queryForObject("SELECT request_deadline_at FROM run_runtime_cleanup_outbox WHERE run_id = ?",
+                OffsetDateTime.class, claimedRun.runId())).isEqualTo(originalDeadline);
         assertThat(outbox.get("completed_at")).isNull();
 
         // request_deadline_at 전에는 Brain이 noop을 반환할 수 있는 상태라도 절대 /cleanup을 조기 호출하거나 완료 처리하지 않는다(503 재시도)
@@ -1544,28 +1618,47 @@ class RunDurableDispatchPostgresTest {
         assertThat(brain.cleanupCalls()).hasSize(cleanupCallsBefore);
         assertThat(runtimeCleanupService.hasPendingCleanupRecord(claimedRun.runId())).isTrue();
 
-        // request_deadline_at 경과 뒤: Brain이 protected면 수동 /repair 없이 기존 영속 wake가 503으로 재시도를 유지한다
-        jdbc.update("""
-                UPDATE run_runtime_cleanup_outbox
-                SET request_deadline_at = clock_timestamp() - interval '1 second',
-                    available_at = clock_timestamp() - interval '1 second'
-                WHERE run_id = ?
-                """, claimedRun.runId());
-        brain.cleanupOutcome(claimedRun.runId().toString(), "protected");
-        HttpResponse<String> deferredWake = postWake(claimedWake, WORKER_TOKEN);
-        assertThat(deferredWake.statusCode()).isEqualTo(503);
-        assertThat(deferredWake.body()).contains("DELETED_CLEANUP_DEFERRED_RETRY");
+        await(() -> !reservationStore.currentDbWallClock().isBefore(originalDeadline.toInstant()));
+        HttpResponse<String> absent = postWake(claimedWake, WORKER_TOKEN);
+        assertThat(absent.statusCode()).isEqualTo(503);
+        assertThat(absent.body()).contains("DELETED_CLEANUP_DEFERRED_RETRY");
+        assertThat(brain.cleanupCalls()).hasSize(cleanupCallsBefore);
         assertThat(runtimeCleanupService.hasPendingCleanupRecord(claimedRun.runId())).isTrue();
+        String runPath = "/internal/v1/runs/" + claimedRun.runId();
+        assertThat(brain.retirementStatusCalls).anySatisfy(uri -> {
+            assertThat(uri.getPath()).isEqualTo(runPath);
+            assertThat(uri.getQuery()).contains("attempt=1", "fence_token=" + fence1);
+        });
 
-        // 백오프 만료 뒤 Brain이 cleaned를 답하면 동일 영속 wake 재전달(수동 /repair 없음)만으로 완료·200 ACK된다
-        brain.cleanupOutcome(claimedRun.runId().toString(), "cleaned");
-        jdbc.update("UPDATE run_runtime_cleanup_outbox SET available_at = clock_timestamp() - interval '1 second' WHERE run_id = ?",
-                claimedRun.runId());
+        brain.retirementTerminal(claimedRun.runId().toString(), 1, "different-fence");
+        makeCleanupDue(claimedRun.runId());
+        assertThat(postWake(claimedWake, WORKER_TOKEN).statusCode()).isEqualTo(503);
+        assertThat(brain.cleanupCalls()).hasSize(cleanupCallsBefore);
+
+        brain.retirementTerminal(claimedRun.runId().toString(), 1, fence1);
+        brain.cleanupOutcome(claimedRun.runId().toString(), "protected");
+        makeCleanupDue(claimedRun.runId());
+        assertThat(postWake(claimedWake, WORKER_TOKEN).statusCode()).isEqualTo(503);
+        assertThat(jdbc.queryForObject("""
+                SELECT retired_terminal ->> 'fence_token'
+                FROM run_runtime_cleanup_outbox WHERE run_id = ?
+                """, String.class, claimedRun.runId())).isEqualTo(fence1);
+        assertThat(brain.cleanupCalls()).hasSize(cleanupCallsBefore + 1);
+        assertThat(postWake(claimedWake, WORKER_TOKEN).statusCode()).isEqualTo(503);
+        assertThat(brain.cleanupCalls()).hasSize(cleanupCallsBefore + 1);
+
+        // Brain may have cleaned the record after a response was lost. A durable terminal receipt
+        // makes a subsequent NOOP safe and the same wake can ACK.
+        brain.cleanupOutcome(claimedRun.runId().toString(), "noop");
+        makeCleanupDue(claimedRun.runId());
         HttpResponse<String> completedWake = postWake(claimedWake, WORKER_TOKEN);
         assertThat(completedWake.statusCode()).isEqualTo(200);
         assertThat(completedWake.body()).contains("DELETED_CLEANUP_COMPLETED");
         assertThat(runtimeCleanupService.hasPendingCleanupRecord(claimedRun.runId())).isFalse();
-        assertThat(brain.cleanupCalls()).contains(claimedRun.runId().toString());
+        assertThat(jdbc.queryForObject("""
+                SELECT retired_terminal IS NULL AND retired_terminal_stored_at IS NOT NULL
+                FROM run_runtime_cleanup_outbox WHERE run_id = ?
+                """, Boolean.class, claimedRun.runId())).isTrue();
 
         // 2) 정상 terminal run에서도 PROTECTED 시 영속 wake가 503을 유지하다 재전달로 완료되며,
         //    Task 2.39 MaintenanceJobRunner 통합용 유한 예산 API(drainDueCleanups(limit, deadline))도 미래 항목을 소비한다
@@ -1706,6 +1799,7 @@ class RunDurableDispatchPostgresTest {
         RunAdmission admitted = admit(user, UUID.randomUUID().toString());
         UUID runId = admitted.runId();
 
+        AtomicInteger blockerPid = new AtomicInteger();
         CountDownLatch lockHeld = new CountDownLatch(1);
         CountDownLatch releaseLock = new CountDownLatch(1);
         java.util.concurrent.atomic.AtomicBoolean stopped = new java.util.concurrent.atomic.AtomicBoolean(false);
@@ -1713,6 +1807,7 @@ class RunDurableDispatchPostgresTest {
         try {
             // 1) 전역 claim advisory 잠금을 쥔 채로 claimById가 잠금 대기하도록 만든 뒤 stop 플래그를 켠다.
             Future<?> holder = pool.submit(() -> tx.executeWithoutResult(status -> {
+                blockerPid.set(jdbc.queryForObject("SELECT pg_backend_pid()", Integer.class));
                 jdbc.query("SELECT pg_advisory_xact_lock(hashtextextended('proovy:run:global-claim-slot', 0))",
                         rs -> null);
                 lockHeld.countDown();
@@ -1727,9 +1822,9 @@ class RunDurableDispatchPostgresTest {
             Future<RunClaimStore.ClaimByIdResult> claimFuture = pool.submit(() -> claimStore.claimById(
                     runId, "w-stop-race", "fence-stop-" + UUID.randomUUID(),
                     Duration.ofSeconds(30), Duration.ZERO, 4,
-                    stopped::get, Duration.ofMillis(1000)));
+                    stopped::get, Duration.ofSeconds(5)));
             // claim 트랜잭션이 advisory lock 대기에 들어간 뒤 stop 신호를 켜고 잠금을 해제한다.
-            Thread.sleep(150);
+            await(() -> blockedBy(blockerPid.get(), "%pg_advisory_xact_lock%proovy:run:global-claim-slot%"));
             stopped.set(true);
             releaseLock.countDown();
 
@@ -1742,14 +1837,37 @@ class RunDurableDispatchPostgresTest {
             assertThat(afterClaim.get("attempt")).isEqualTo(0);
             assertThat(afterClaim.get("lease_owner")).isNull();
 
-            // 2) 만료된 stale RUNNING에 대한 takeOverById도 stop 신호가 true면 인수 쓰기를 커밋하지 않는다.
             String origFence = "fence-stale-" + UUID.randomUUID();
             assertThat(claimStore.claimById(runId, "w-orig", origFence, Duration.ofSeconds(30), Duration.ZERO, 4)
                     .outcome()).isEqualTo(RunClaimStore.ClaimByIdOutcome.CLAIMED);
             jdbc.update("UPDATE ai_runs SET lease_expires_at = clock_timestamp() - interval '1 second' WHERE run_id = ?",
                     runId);
-            assertThat(claimStore.takeOverById(runId, "w-stop-takeover", Duration.ofSeconds(30),
-                    () -> true, Duration.ofMillis(500))).isEmpty();
+            stopped.set(false);
+            var tableLocked = new CountDownLatch(1);
+            var releaseTable = new CountDownLatch(1);
+            Future<?> tableHolder = pool.submit(() -> tx.executeWithoutResult(status -> {
+                blockerPid.set(jdbc.queryForObject("SELECT pg_backend_pid()", Integer.class));
+                jdbc.execute("LOCK TABLE ai_runs IN EXCLUSIVE MODE");
+                tableLocked.countDown();
+                try {
+                    assertThat(releaseTable.await(8, TimeUnit.SECONDS)).isTrue();
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new AssertionError(e);
+                }
+            }));
+            try {
+                assertThat(tableLocked.await(5, TimeUnit.SECONDS)).isTrue();
+                var takeover = pool.submit(() -> claimStore.takeOverById(runId, "w-stop-takeover",
+                        Duration.ofSeconds(30), stopped::get, Duration.ofSeconds(5)));
+                await(() -> blockedBy(blockerPid.get(), "%WITH picked AS%UPDATE ai_runs%recovery_count%"));
+                stopped.set(true);
+                releaseTable.countDown();
+                assertThat(takeover.get(5, TimeUnit.SECONDS)).isEmpty();
+            } finally {
+                releaseTable.countDown();
+            }
+            tableHolder.get(5, TimeUnit.SECONDS);
             Map<String, Object> afterTakeOver = runRow(runId);
             assertThat(afterTakeOver.get("lease_owner")).isEqualTo("w-orig");
             assertThat(afterTakeOver.get("recovery_count")).isEqualTo(0);
@@ -1761,6 +1879,78 @@ class RunDurableDispatchPostgresTest {
             releaseLock.countDown();
             pool.shutdownNow();
         }
+    }
+
+    @Test
+    void drainBudgetCoversStalledHttpAndTheRowCanBeRetried() {
+        UUID runId = UUID.randomUUID();
+        jdbc.update("INSERT INTO run_runtime_cleanup_outbox (run_id, available_at) VALUES (?, 'epoch')", runId);
+        var release = brain.holdCleanup(runId.toString());
+        try {
+            assertThat(runtimeCleanupService.drainDueCleanups(100, Instant.now().minusSeconds(1))).isZero();
+            assertThat(brain.cleanupCalls()).doesNotContain(runId.toString());
+
+            Instant started = Instant.now();
+            assertThat(runtimeCleanupService.drainDueCleanups(100, started.plusMillis(900))).isZero();
+            assertThat(Duration.between(started, Instant.now())).isLessThan(Duration.ofSeconds(2));
+            assertThat(brain.cleanupCalls()).contains(runId.toString());
+            assertThat(runtimeCleanupService.hasPendingCleanupRecord(runId)).isTrue();
+        } finally {
+            release.countDown();
+        }
+        assertThat(runtimeCleanupService.drainDueCleanups(100, Instant.now().plusSeconds(5))).isPositive();
+        assertThat(runtimeCleanupService.hasPendingCleanupRecord(runId)).isFalse();
+    }
+
+    @Test
+    void drainBudgetCoversPostgresLockContention() throws Exception {
+        var release = new CountDownLatch(1);
+        var locked = new CountDownLatch(1);
+        var blockerPid = new AtomicInteger();
+        try (ExecutorService pool = Executors.newFixedThreadPool(2)) {
+            Future<?> holder = pool.submit(() -> tx.executeWithoutResult(status -> {
+                blockerPid.set(jdbc.queryForObject("SELECT pg_backend_pid()", Integer.class));
+                jdbc.execute("LOCK TABLE run_runtime_cleanup_outbox IN ACCESS EXCLUSIVE MODE");
+                locked.countDown();
+                try {
+                    assertThat(release.await(8, TimeUnit.SECONDS)).isTrue();
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new AssertionError(e);
+                }
+            }));
+            try {
+                assertThat(locked.await(5, TimeUnit.SECONDS)).isTrue();
+                Future<Integer> expired = pool.submit(
+                        () -> runtimeCleanupService.drainDueCleanups(10, Instant.now().minusSeconds(1)));
+                assertThat(expired.get(1, TimeUnit.SECONDS)).isZero();
+                Instant started = Instant.now();
+                Future<Integer> drain = pool.submit(
+                        () -> runtimeCleanupService.drainDueCleanups(10, started.plusMillis(900)));
+                await(() -> blockedBy(blockerPid.get(), "%INSERT INTO run_runtime_cleanup_outbox%"));
+                assertThat(drain.get(2, TimeUnit.SECONDS)).isZero();
+                assertThat(Duration.between(started, Instant.now())).isLessThan(Duration.ofSeconds(2));
+                assertThat(holder.isDone()).isFalse();
+            } finally {
+                release.countDown();
+            }
+            holder.get(5, TimeUnit.SECONDS);
+        }
+    }
+
+    private void makeCleanupDue(UUID runId) {
+        jdbc.update("UPDATE run_runtime_cleanup_outbox SET available_at = clock_timestamp() WHERE run_id = ?", runId);
+    }
+
+    private boolean blockedBy(int blockerPid, String queryPattern) {
+        return Boolean.TRUE.equals(jdbc.queryForObject("""
+                SELECT EXISTS (
+                    SELECT 1 FROM pg_stat_activity
+                    WHERE ? = ANY(pg_blocking_pids(pid))
+                      AND wait_event_type = 'Lock'
+                      AND query ILIKE ?
+                )
+                """, Boolean.class, blockerPid, queryPattern));
     }
 
     // ------------------------------------------------------------------

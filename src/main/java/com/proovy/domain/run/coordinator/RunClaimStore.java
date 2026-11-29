@@ -347,14 +347,24 @@ public class RunClaimStore {
      * 원자적으로 요구한다. false면 이 attempt·fence·owner의 활성 실행이 아니다.
      */
     public boolean heartbeat(ClaimedRun run, String owner, Duration leaseTtl) {
+        // The materialized row is returned only after FOR UPDATE acquires the lock.
         return jdbc.update("""
-                UPDATE ai_runs
-                SET heartbeat_at = clock_timestamp(),
-                    lease_expires_at = clock_timestamp() + make_interval(secs => ?)
-                WHERE status IN ('RUNNING', 'RETRYING', 'CANCELING')
-                  AND lease_expires_at > clock_timestamp()
-                  AND
-                """ + OWNED, seconds(leaseTtl), run.runId(), run.attempt(), run.fenceToken(), owner) == 1;
+                WITH locked AS MATERIALIZED (
+                    SELECT run_id, lease_expires_at
+                    FROM ai_runs
+                    WHERE status IN ('RUNNING', 'RETRYING', 'CANCELING') AND
+                """ + OWNED + """
+                    FOR UPDATE
+                ), observed AS MATERIALIZED (
+                    SELECT run_id, lease_expires_at, clock_timestamp() AS renewed_at
+                    FROM locked
+                )
+                UPDATE ai_runs r
+                SET heartbeat_at = observed.renewed_at,
+                    lease_expires_at = observed.renewed_at + make_interval(secs => ?)
+                FROM observed
+                WHERE r.run_id = observed.run_id AND observed.lease_expires_at > observed.renewed_at
+                """, run.runId(), run.attempt(), run.fenceToken(), owner, seconds(leaseTtl)) == 1;
     }
 
     /** 같은 attempt 재전달 전: {@code RUNNING|RETRYING → RETRYING}, retry_count + 1. false면 이 실행이 아니다. */
