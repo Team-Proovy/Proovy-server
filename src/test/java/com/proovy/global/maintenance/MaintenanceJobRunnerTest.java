@@ -1,0 +1,157 @@
+package com.proovy.global.maintenance;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
+
+import com.proovy.domain.asset.service.AssetsService;
+import com.proovy.domain.credit.service.CreditBalanceService;
+import com.proovy.domain.user.service.SubscriptionService;
+import com.proovy.global.infra.thumbnail.ThumbnailService;
+import java.time.Duration;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
+import org.junit.jupiter.api.Test;
+
+class MaintenanceJobRunnerTest {
+
+    @Test
+    void runnerHonorsOverallTimeBudgetAndSkipsRemainingStepsWhenExhausted() {
+        AssetsService assetsService = mock(AssetsService.class);
+        ThumbnailService thumbnailService = mock(ThumbnailService.class);
+        SubscriptionService subscriptionService = mock(SubscriptionService.class);
+        CreditBalanceService creditBalanceService = mock(CreditBalanceService.class);
+        RunDispatchReservationRetentionService retentionService = mock(RunDispatchReservationRetentionService.class);
+
+        MaintenanceJobProperties properties = new MaintenanceJobProperties();
+        properties.setTotalTimeBudgetMs(50L);
+        properties.setThumbnailTimeBudgetMs(50L);
+        properties.setReconcileTimeBudgetMs(50L);
+
+        AtomicLong clockNanos = new AtomicLong(1_000_000L);
+        when(thumbnailService.processDueThumbnailJobsBounded(anyInt(), anyLong(), any())).thenAnswer(inv -> {
+            // 첫 단계에서 전체 예산(50ms)을 모두 소비한 상황 시뮬레이션
+            clockNanos.addAndGet(TimeUnit.MILLISECONDS.toNanos(60L));
+            return new ThumbnailService.ThumbnailBatchResult(2, 0, true);
+        });
+
+        MaintenanceJobRunner runner = new MaintenanceJobRunner(
+                assetsService, thumbnailService, subscriptionService, creditBalanceService,
+                retentionService, properties, clockNanos::get);
+
+        MaintenanceJobRunner.MaintenanceRunReport report = runner.executeMaintenancePass();
+
+        assertThat(report.exitCode()).isZero();
+        assertThat(report.thumbnailJobsProcessed()).isEqualTo(2);
+        assertThat(report.completedSteps()).containsExactly("thumbnail-jobs");
+        assertThat(report.deferredSteps()).containsExactly("thumbnail-jobs");
+        assertThat(report.skippedSteps()).containsExactly(
+                "storage-cleanup-and-reconcile",
+                "ocr-timeout",
+                "subscription-plan-transitions",
+                "subscription-auto-renewals",
+                "daily-credit-safety-sweep",
+                "dispatch-reservation-retention");
+        assertThat(report.failedSteps()).isEmpty();
+        verify(assetsService, never()).cleanupFailedUploadAssetsBounded(anyInt(), anyInt(), anyLong(), any());
+        verify(subscriptionService, never()).processDuePlanTransitions(anyLong(), anyInt());
+        verify(retentionService, never()).pruneExpiredReservations(any(), any(), anyInt(), anyInt(), anyLong(), any());
+    }
+
+    @Test
+    void runnerIsolatesStepFailureContinuesOtherStepsAndReturnsNonZeroExitCode() {
+        AssetsService assetsService = mock(AssetsService.class);
+        ThumbnailService thumbnailService = mock(ThumbnailService.class);
+        SubscriptionService subscriptionService = mock(SubscriptionService.class);
+        CreditBalanceService creditBalanceService = mock(CreditBalanceService.class);
+        RunDispatchReservationRetentionService retentionService = mock(RunDispatchReservationRetentionService.class);
+
+        MaintenanceJobProperties properties = new MaintenanceJobProperties();
+        when(thumbnailService.processDueThumbnailJobsBounded(anyInt(), anyLong(), any()))
+                .thenReturn(new ThumbnailService.ThumbnailBatchResult(0, 0, false));
+        doThrow(new RuntimeException("GCS unavailable"))
+                .when(assetsService).cleanupFailedUploadAssetsBounded(anyInt(), anyInt(), anyLong(), any());
+        when(assetsService.markTimedOutOcrAsFailed(anyInt(), anyLong(), any()))
+                .thenReturn(new AssetsService.BoundedMaintenanceResult(0, false));
+        when(subscriptionService.processDuePlanTransitions(anyLong(), anyInt())).thenReturn(3);
+        when(subscriptionService.processAutoRenewals(anyLong(), anyInt())).thenReturn(1);
+        when(creditBalanceService.resetExpiredDailyCredits(anyLong())).thenReturn(4);
+        when(retentionService.pruneExpiredReservations(
+                any(Duration.class), any(Duration.class), anyInt(), anyInt(), anyLong(), any()))
+                .thenReturn(new RunDispatchReservationRetentionService.RetentionPruneResult(5, true, false));
+
+        MaintenanceJobRunner runner = new MaintenanceJobRunner(
+                assetsService, thumbnailService, subscriptionService, creditBalanceService,
+                retentionService, properties, System::nanoTime);
+
+        MaintenanceJobRunner.MaintenanceRunReport report = runner.executeMaintenancePass();
+
+        assertThat(report.exitCode()).isEqualTo(1);
+        assertThat(runner.getExitCode()).isEqualTo(1);
+        assertThat(report.failedSteps()).containsExactly("storage-cleanup-and-reconcile");
+        assertThat(report.completedSteps()).containsExactly(
+                "thumbnail-jobs",
+                "ocr-timeout",
+                "subscription-plan-transitions",
+                "subscription-auto-renewals",
+                "daily-credit-safety-sweep",
+                "dispatch-reservation-retention");
+        assertThat(report.planTransitionsProcessed()).isEqualTo(3);
+        assertThat(report.autoRenewalsProcessed()).isEqualTo(1);
+        assertThat(report.dailyCreditsReset()).isEqualTo(4);
+        assertThat(report.reservationsPruned()).isEqualTo(5);
+    }
+
+    @Test
+    void runnerMarksAbsentV12TableAsSkippedAndRecordsStageOverrunAsDeferred() {
+        AssetsService assetsService = mock(AssetsService.class);
+        ThumbnailService thumbnailService = mock(ThumbnailService.class);
+        SubscriptionService subscriptionService = mock(SubscriptionService.class);
+        CreditBalanceService creditBalanceService = mock(CreditBalanceService.class);
+        RunDispatchReservationRetentionService retentionService = mock(RunDispatchReservationRetentionService.class);
+
+        MaintenanceJobProperties properties = new MaintenanceJobProperties();
+        properties.setTotalTimeBudgetMs(500L);
+        properties.setThumbnailTimeBudgetMs(20L);
+        properties.setReconcileTimeBudgetMs(100L);
+        properties.setOcrTimeBudgetMs(100L);
+        properties.setSubscriptionTimeBudgetMs(100L);
+        properties.setDailyCreditSweepTimeBudgetMs(100L);
+        properties.setReservationRetentionTimeBudgetMs(100L);
+
+        AtomicLong clockNanos = new AtomicLong(1_000_000L);
+        // 마지막 원소 실행이 썸네일 단계 예산(20ms)을 넘겼지만 서비스가 deferred=false를 반환한 경우에도
+        // runner가 초과 시간을 관측해 deferredSteps에 기록한다
+        when(thumbnailService.processDueThumbnailJobsBounded(anyInt(), anyLong(), any())).thenAnswer(inv -> {
+            clockNanos.addAndGet(TimeUnit.MILLISECONDS.toNanos(35L));
+            return new ThumbnailService.ThumbnailBatchResult(1, 0, false);
+        });
+        when(assetsService.cleanupFailedUploadAssetsBounded(anyInt(), anyInt(), anyLong(), any()))
+                .thenReturn(new AssetsService.BoundedMaintenanceResult(0, false));
+        when(assetsService.markTimedOutOcrAsFailed(anyInt(), anyLong(), any()))
+                .thenReturn(new AssetsService.BoundedMaintenanceResult(0, false));
+        when(subscriptionService.processDuePlanTransitions(anyLong(), anyInt())).thenReturn(0);
+        when(subscriptionService.processAutoRenewals(anyLong(), anyInt())).thenReturn(0);
+        when(creditBalanceService.resetExpiredDailyCredits(anyLong())).thenReturn(0);
+        when(retentionService.pruneExpiredReservations(
+                any(Duration.class), any(Duration.class), anyInt(), anyInt(), anyLong(), any()))
+                .thenReturn(new RunDispatchReservationRetentionService.RetentionPruneResult(0, false, false));
+
+        MaintenanceJobRunner runner = new MaintenanceJobRunner(
+                assetsService, thumbnailService, subscriptionService, creditBalanceService,
+                retentionService, properties, clockNanos::get);
+
+        MaintenanceJobRunner.MaintenanceRunReport report = runner.executeMaintenancePass();
+
+        assertThat(report.exitCode()).isZero();
+        assertThat(report.deferredSteps()).containsExactly("thumbnail-jobs");
+        assertThat(report.skippedSteps()).containsExactly("dispatch-reservation-retention");
+        assertThat(report.completedSteps()).doesNotContain("dispatch-reservation-retention");
+    }
+}

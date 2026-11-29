@@ -76,6 +76,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
         "openrouter.api.key=test",
         "spring.data.redis.host=127.0.0.1", "spring.data.redis.port=1",
         "spring.task.scheduling.pool.size=1",
+        "proovy.in-process-schedulers-enabled=false",
         "proovy.subscription.plan-transition-fixed-delay-ms=3600000",
         "proovy.subscription.auto-renew-fixed-delay-ms=3600000"
 })
@@ -116,6 +117,12 @@ class AssetsConfirmPostgresTest {
     @Autowired PlatformTransactionManager transactionManager;
     @Autowired org.springframework.jdbc.core.JdbcTemplate jdbcTemplate;
     @MockitoBean GcsService gcsService;
+
+    @org.junit.jupiter.api.BeforeEach
+    void setUpDefaultGcsPageStub() {
+        when(gcsService.listObjectsPage(anyString(), any(), org.mockito.ArgumentMatchers.anyInt()))
+                .thenReturn(new GcsService.ListedBlobPage(java.util.List.of(), null));
+    }
 
     @Test
     void validationRejectionCommitsRequiresNewPendingDeletionEvenWhenOuterTxRollsBack() {
@@ -1406,8 +1413,9 @@ class AssetsConfirmPostgresTest {
             verify(gcsService, never()).deleteFile(committedThumbKey);
 
             // 후속 outbox sweep과 버킷 대조 역시 DB ACTIVE 참조를 확인하고 객체를 보존해야 한다
-            when(gcsService.listObjects("users/")).thenReturn(java.util.List.of(
-                    new GcsService.ListedBlob(committedThumbKey, 888L, java.time.Instant.now())));
+            when(gcsService.listObjectsPage("users/", null, StorageCleanupOutboxService.RECONCILE_PAGE_SIZE))
+                    .thenReturn(new GcsService.ListedBlobPage(java.util.List.of(
+                            new GcsService.ListedBlob(committedThumbKey, 888L, java.time.Instant.now())), null));
             assetsService.cleanupFailedUploadAssets();
 
             verify(gcsService, never()).deleteFile(committedThumbKey);
@@ -1942,7 +1950,7 @@ class AssetsConfirmPostgresTest {
                 .thenReturn(new GcsService.ListedBlobPage(
                         java.util.List.of(new GcsService.ListedBlob(orphanRecovered, 980L, now)), null));
         when(gcsService.listObjectsPage("users/", "tok-expired", pageSize))
-                .thenThrow(new BusinessException(ErrorCode.COMMON500));
+                .thenThrow(new GcsService.InvalidPageTokenException("expired page token", null));
 
         storageCleanupOutboxService.reconcileOrphanStorageObjects();
         verify(gcsService, never()).deleteFile(orphanRecovered, 980L);
@@ -1979,8 +1987,21 @@ class AssetsConfirmPostgresTest {
         verify(gcsService, never()).deleteFile(orphanSlow2, 982L);
         verify(gcsService, never()).listObjectsPage("users/", "tok-after-slow", pageSize);
 
-        // 다음 주기(충분한 예산)에서 같은 페이지를 이어 처리해 두 번째 객체를 수거하고 tok-after-slow까지 완료한다
-        storageCleanupOutboxService.reconcileOrphanStorageObjects(5_000L);
+        // The expired stage leaves its lease in place. A contender must wait for that lease to expire.
+        var whileLeased = storageCleanupOutboxService.reconcileOrphanStorageObjects(2, 5_000L);
+        assertThat(whileLeased.leaseAcquired()).isFalse();
+        assertThat(whileLeased.deferred()).isTrue();
+        verify(gcsService, never()).deleteFile(orphanSlow2, 982L);
+        verify(gcsService, never()).listObjectsPage("users/", "tok-after-slow", pageSize);
+
+        assertThat(jdbcTemplate.update("""
+                UPDATE storage_reconcile_state SET lease_until = ?
+                WHERE reconciler_name = ? AND page_token IS NULL AND lease_token IS NOT NULL
+                """, java.sql.Timestamp.valueOf(LocalDateTime.now().minusSeconds(1)),
+                StorageCleanupOutboxService.ORPHAN_RECONCILER_NAME)).isEqualTo(1);
+
+        var recovered = storageCleanupOutboxService.reconcileOrphanStorageObjects(2, 5_000L);
+        assertThat(recovered.leaseAcquired()).isTrue();
         verify(gcsService, times(1)).deleteFile(orphanSlow2, 982L);
         verify(gcsService, times(1)).listObjectsPage("users/", "tok-after-slow", pageSize);
     }

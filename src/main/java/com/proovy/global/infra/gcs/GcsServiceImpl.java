@@ -1,6 +1,8 @@
 package com.proovy.global.infra.gcs;
 
+import com.google.api.gax.retrying.RetrySettings;
 import com.google.cloud.ReadChannel;
+import com.google.cloud.http.HttpTransportOptions;
 import com.google.cloud.storage.*;
 import com.proovy.global.config.GcsProperties;
 import com.proovy.global.exception.BusinessException;
@@ -43,6 +45,48 @@ public class GcsServiceImpl implements GcsService {
         this.localSigning = localSigning != null ? localSigning : GcsLocalSigning.disabled();
     }
 
+    private static final long MAX_SCOPED_RPC_TIMEOUT_MS = 30_000L;
+
+    /**
+     * 활성 {@link GcsDeadlineContext}가 있으면 호출 직전 만료 여부를 검사하고,
+     * 남은 wall-clock 예산으로 HTTP connect/read 타임아웃과 SDK {@link RetrySettings}를 구속한
+     * {@link Storage} 클라이언트를 반환한다.
+     */
+    private Storage clientForRemainingBudget() {
+        Long remainingMs = GcsDeadlineContext.requireRemainingBudgetMsOrNull();
+        if (remainingMs == null) {
+            return storage;
+        }
+        StorageOptions baseOptions = storage.getOptions();
+        if (baseOptions == null) {
+            return storage;
+        }
+        int timeoutMs = (int) Math.max(1L, Math.min(remainingMs, MAX_SCOPED_RPC_TIMEOUT_MS));
+        HttpTransportOptions transportOptions = HttpTransportOptions.newBuilder()
+                .setConnectTimeout(timeoutMs)
+                .setReadTimeout(timeoutMs)
+                .setHttpTransportFactory(DeadlineAwareHttpTransport::new)
+                .build();
+        org.threeten.bp.Duration rpcTimeout = org.threeten.bp.Duration.ofMillis(timeoutMs);
+        long initialRetryDelayMs = Math.max(1L, Math.min(100L, timeoutMs / 4L));
+        long maxRetryDelayMs = Math.max(initialRetryDelayMs, Math.min(250L, timeoutMs / 2L));
+        RetrySettings retrySettings = RetrySettings.newBuilder()
+                .setTotalTimeout(rpcTimeout)
+                .setInitialRpcTimeout(rpcTimeout)
+                .setMaxRpcTimeout(rpcTimeout)
+                .setRpcTimeoutMultiplier(1.0)
+                .setInitialRetryDelay(org.threeten.bp.Duration.ofMillis(initialRetryDelayMs))
+                .setMaxRetryDelay(org.threeten.bp.Duration.ofMillis(maxRetryDelayMs))
+                .setRetryDelayMultiplier(1.0)
+                .setMaxAttempts(timeoutMs < 500 ? 1 : 2)
+                .build();
+        return baseOptions.toBuilder()
+                .setTransportOptions(transportOptions)
+                .setRetrySettings(retrySettings)
+                .build()
+                .getService();
+    }
+
     @Override
     public void deleteFile(String gcsKey) {
         deleteFile(gcsKey, null);
@@ -53,14 +97,17 @@ public class GcsServiceImpl implements GcsService {
         if (gcsKey == null || gcsKey.isBlank()) return;
 
         try {
+            Storage client = clientForRemainingBudget();
             if (generation != null) {
-                storage.delete(
+                client.delete(
                         BlobId.of(bucketName, gcsKey),
                         Storage.BlobSourceOption.generationMatch(generation));
             } else {
-                storage.delete(BlobId.of(bucketName, gcsKey));
+                client.delete(BlobId.of(bucketName, gcsKey));
             }
             log.info("[GCS] 파일 삭제 성공: {}, generation={}", gcsKey, generation);
+        } catch (BusinessException e) {
+            throw e;
         } catch (StorageException e) {
             if (e.getCode() == 404 || (generation != null && e.getCode() == 412)) {
                 log.info("[GCS] 삭제 대상 generation 부재/선행 교체로 건너뜀: {}, generation={}, code={}",
@@ -79,12 +126,14 @@ public class GcsServiceImpl implements GcsService {
             return List.of();
         }
         try {
+            Storage client = clientForRemainingBudget();
             List<ListedBlob> result = new ArrayList<>();
-            com.google.api.gax.paging.Page<Blob> page = storage.list(
+            com.google.api.gax.paging.Page<Blob> page = client.list(
                     bucketName,
                     Storage.BlobListOption.prefix(prefix));
             if (page != null) {
                 for (Blob blob : page.iterateAll()) {
+                    GcsDeadlineContext.requireRemainingBudgetMsOrNull();
                     ListedBlob mapped = toListedBlob(blob);
                     if (mapped != null) {
                         result.add(mapped);
@@ -92,6 +141,8 @@ public class GcsServiceImpl implements GcsService {
                 }
             }
             return result;
+        } catch (BusinessException e) {
+            throw e;
         } catch (StorageException e) {
             log.error("[GCS] 객체 목록 조회 실패: prefix={}, message={}", prefix, e.getMessage(), e);
             throw new BusinessException(ErrorCode.COMMON500);
@@ -105,20 +156,26 @@ public class GcsServiceImpl implements GcsService {
         }
         int boundedPageSize = Math.max(1, Math.min(pageSize, 1000));
         try {
+            Storage client = clientForRemainingBudget();
             List<Storage.BlobListOption> options = new ArrayList<>();
             options.add(Storage.BlobListOption.prefix(prefix));
             options.add(Storage.BlobListOption.pageSize(boundedPageSize));
             if (pageToken != null && !pageToken.isBlank()) {
                 options.add(Storage.BlobListOption.pageToken(pageToken));
             }
-            com.google.api.gax.paging.Page<Blob> page = storage.list(
+            com.google.api.gax.paging.Page<Blob> page = client.list(
                     bucketName,
                     options.toArray(Storage.BlobListOption[]::new));
             if (page == null) {
+                if (pageToken != null && !pageToken.isBlank()) {
+                    log.warn("[GCS] pageToken 요청에 null 페이지 응답 수신 (커서 보존 후 실패 전파) - prefix={}", prefix);
+                    throw new BusinessException(ErrorCode.COMMON500);
+                }
                 return new ListedBlobPage(List.of(), null);
             }
             List<ListedBlob> result = new ArrayList<>();
             for (Blob blob : page.getValues()) {
+                GcsDeadlineContext.requireRemainingBudgetMsOrNull();
                 ListedBlob mapped = toListedBlob(blob);
                 if (mapped != null) {
                     result.add(mapped);
@@ -126,10 +183,40 @@ public class GcsServiceImpl implements GcsService {
             }
             String nextToken = page.getNextPageToken();
             return new ListedBlobPage(result, (nextToken != null && !nextToken.isBlank()) ? nextToken : null);
+        } catch (BusinessException e) {
+            throw e;
         } catch (StorageException e) {
-            log.error("[GCS] 페이지 객체 목록 조회 실패: prefix={}, message={}", prefix, e.getMessage(), e);
+            if (pageToken != null && !pageToken.isBlank() && isInvalidPageTokenError(e)) {
+                log.warn("[GCS] 무효/만료 pageToken 확정: prefix={}, code={}, reason={}, location={}, message={}",
+                        prefix, e.getCode(), e.getReason(), e.getLocation(), e.getMessage());
+                throw new GcsService.InvalidPageTokenException(
+                        "Invalid/expired GCS pageToken (code=" + e.getCode() + ", reason=" + e.getReason() + ")", e);
+            }
+            log.error("[GCS] 페이지 객체 목록 조회 실패: prefix={}, code={}, reason={}, message={}",
+                    prefix, e.getCode(), e.getReason(), e.getMessage(), e);
             throw new BusinessException(ErrorCode.COMMON500);
         }
+    }
+
+    /**
+     * HTTP 400 중에서도 오류 location 또는 메시지가 pageToken(page_token/continuation token)을
+     * 명시적으로 지목한 경우에만 커서 무효로 판정한다.
+     * 버킷/prefix/권한/일반 파라미터 400({@code invalid}/{@code invalidArgument}/{@code invalid value})은
+     * 커서를 지우지 않고 일반 실패({@code COMMON500})로 보존한다.
+     */
+    static boolean isInvalidPageTokenError(StorageException e) {
+        if (e == null || e.getCode() != 400) {
+            return false;
+        }
+        String location = e.getLocation() != null ? e.getLocation().toLowerCase(java.util.Locale.ROOT) : "";
+        if ("pagetoken".equals(location) || "page_token".equals(location)) {
+            return true;
+        }
+        String msg = e.getMessage() != null ? e.getMessage().toLowerCase(java.util.Locale.ROOT) : "";
+        return msg.contains("pagetoken")
+                || msg.contains("page_token")
+                || msg.contains("page token")
+                || msg.contains("continuation token");
     }
 
     private static ListedBlob toListedBlob(Blob blob) {
@@ -163,7 +250,8 @@ public class GcsServiceImpl implements GcsService {
         }
 
         try {
-            List<Boolean> results = storage.delete(blobIds);
+            Storage client = clientForRemainingBudget();
+            List<Boolean> results = client.delete(blobIds);
             long missingCount = results.stream().filter(Boolean.FALSE::equals).count();
 
             if (missingCount > 0) {
@@ -171,6 +259,8 @@ public class GcsServiceImpl implements GcsService {
             }
 
             log.info("[GCS] 파일 일괄 삭제 성공: {} 개", results.size());
+        } catch (BusinessException e) {
+            throw e;
         } catch (StorageException e) {
             log.error("[GCS] 파일 일괄 삭제 실패: {}", e.getMessage(), e);
             throw new BusinessException(ErrorCode.COMMON500);
@@ -184,14 +274,20 @@ public class GcsServiceImpl implements GcsService {
         }
 
         try {
+            Storage client = clientForRemainingBudget();
             BlobInfo blobInfo = BlobInfo.newBuilder(bucketName, gcsKey)
                     .setContentType(contentType)
                     .build();
 
-            storage.createFrom(blobInfo, inputStream);
+            InputStream effectiveStream = GcsDeadlineContext.remainingBudgetMsOrNull() != null
+                    ? new DeadlineAwareHttpTransport.DeadlineEnforcingInputStream(inputStream)
+                    : inputStream;
+            client.createFrom(blobInfo, effectiveStream);
             log.info("[GCS] 파일 업로드 성공: {}", gcsKey);
 
             return getFileUrl(gcsKey);
+        } catch (BusinessException e) {
+            throw e;
         } catch (IOException | StorageException e) {
             log.error("[GCS] 파일 업로드 실패: {}, message={}", gcsKey, e.getMessage(), e);
             throw new BusinessException(ErrorCode.COMMON500);
@@ -222,8 +318,11 @@ public class GcsServiceImpl implements GcsService {
         if (gcsKey == null || gcsKey.isBlank()) return false;
 
         try {
-            Blob blob = storage.get(BlobId.of(bucketName, gcsKey));
+            Storage client = clientForRemainingBudget();
+            Blob blob = client.get(BlobId.of(bucketName, gcsKey));
             return blob != null && blob.exists();
+        } catch (BusinessException e) {
+            throw e;
         } catch (StorageException e) {
             log.error("[GCS] 파일 존재 확인 실패: {}, message={}", gcsKey, e.getMessage(), e);
             throw new BusinessException(ErrorCode.COMMON500);
@@ -265,11 +364,15 @@ public class GcsServiceImpl implements GcsService {
         }
 
         try {
-            byte[] bytes = storage.readAllBytes(bucketName, gcsKey);
+            Storage client = clientForRemainingBudget();
+            byte[] bytes = client.readAllBytes(bucketName, gcsKey);
             if (bytes == null) {
                 throw new BusinessException(ErrorCode.COMMON500);
             }
+            GcsDeadlineContext.requireRemainingBudgetMsOrNull();
             return bytes;
+        } catch (BusinessException e) {
+            throw e;
         } catch (StorageException e) {
             log.error("[GCS] 파일 읽기 실패: {}, message={}", gcsKey, e.getMessage(), e);
             throw new BusinessException(ErrorCode.COMMON500);
@@ -288,7 +391,9 @@ public class GcsServiceImpl implements GcsService {
         }
 
         try {
-            Blob blob = storage.get(BlobId.of(bucketName, gcsKey));
+            Storage metaClient = clientForRemainingBudget();
+            Blob blob = metaClient.get(BlobId.of(bucketName, gcsKey));
+            GcsDeadlineContext.requireRemainingBudgetMsOrNull();
             if (blob == null || !blob.exists()) {
                 throw new BusinessException(ErrorCode.ASSET4007);
             }
@@ -304,10 +409,13 @@ public class GcsServiceImpl implements GcsService {
             byte[] buffer = new byte[8192];
             ByteBuffer byteBuffer = ByteBuffer.wrap(buffer);
             long total = 0L;
-            try (ReadChannel channel = storage.reader(blob.getBlobId())) {
+            Storage streamClient = clientForRemainingBudget();
+            try (ReadChannel channel = streamClient.reader(blob.getBlobId())) {
                 while (true) {
+                    GcsDeadlineContext.requireRemainingBudgetMsOrNull();
                     byteBuffer.clear();
                     int read = channel.read(byteBuffer);
+                    GcsDeadlineContext.requireRemainingBudgetMsOrNull();
                     if (read == -1) {
                         break;
                     }
