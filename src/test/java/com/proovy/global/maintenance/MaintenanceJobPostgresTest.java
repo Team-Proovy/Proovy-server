@@ -21,6 +21,7 @@ import com.proovy.domain.asset.entity.Asset;
 import com.proovy.domain.asset.entity.AssetPurpose;
 import com.proovy.domain.asset.entity.AssetStatus;
 import com.proovy.domain.asset.entity.AssetThumbnailJob;
+import com.proovy.domain.asset.entity.StorageCleanupOutbox;
 import com.proovy.domain.asset.entity.StorageReconcileState;
 import com.proovy.domain.asset.repository.AssetRepository;
 import com.proovy.domain.asset.repository.AssetThumbnailJobRepository;
@@ -29,6 +30,7 @@ import com.proovy.domain.asset.repository.StorageReconcileStateRepository;
 import com.proovy.domain.asset.service.AssetsService;
 import com.proovy.domain.asset.service.PdfIsolationRunner;
 import com.proovy.domain.asset.service.StorageCleanupOutboxService;
+import com.proovy.domain.asset.service.TurnAttachmentStagingService;
 import com.proovy.domain.conversation.repository.TurnAttachmentRepository;
 import com.proovy.domain.credit.entity.CreditBalance;
 import com.proovy.domain.credit.repository.CreditBalanceRepository;
@@ -61,6 +63,7 @@ import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.Callable;
 import org.apache.pdfbox.pdmodel.PDDocument;
 import org.apache.pdfbox.pdmodel.PDPage;
 import org.junit.jupiter.api.AfterAll;
@@ -137,10 +140,11 @@ class MaintenanceJobPostgresTest {
     @Autowired MaintenanceJobRunner maintenanceJobRunner;
     @Autowired AssetsService assetsService;
     @MockitoSpyBean AssetRepository assetRepository;
-    @Autowired AssetThumbnailJobRepository thumbnailJobRepository;
-    @Autowired StorageCleanupOutboxRepository outboxRepository;
+    @MockitoSpyBean AssetThumbnailJobRepository thumbnailJobRepository;
+    @MockitoSpyBean StorageCleanupOutboxRepository outboxRepository;
     @Autowired StorageReconcileStateRepository reconcileStateRepository;
     @Autowired StorageCleanupOutboxService storageCleanupOutboxService;
+    @Autowired TurnAttachmentStagingService turnAttachmentStagingService;
     @Autowired TurnAttachmentRepository turnAttachmentRepository;
     @Autowired ThumbnailService thumbnailService;
     @Autowired SubscriptionService subscriptionService;
@@ -1618,6 +1622,256 @@ class MaintenanceJobPostgresTest {
         } finally {
             executor.shutdownNow();
             jdbcTemplate.execute("DROP TABLE IF EXISTS run_dispatch_reservations");
+        }
+    }
+
+    @Test
+    void expiredPendingCleanupCommitsDueOutboxWithoutCallingGcsAfterCommit() {
+        String key = "users/1001/notes/2001/assets/uuid-pending-due.png";
+        Asset pending = expiredPendingAsset(key);
+        AtomicLong clock = new AtomicLong();
+        long budgetMs = 1_000L;
+        AtomicLong dueInsert = expireBudgetAtOutboxCommit(key, clock, budgetMs);
+
+        try {
+            var result = assetsService.cleanupFailedUploadAssetsBounded(1, 10, budgetMs, clock::get);
+            assertThat(result).isEqualTo(new AssetsService.BoundedMaintenanceResult(1, true));
+            assertThat(assetRepository.findById(pending.getId())).isEmpty();
+            var outbox = outboxRepository.findById(dueInsert.get()).orElseThrow();
+            assertThat(outbox.getNotBefore()).isBeforeOrEqualTo(LocalDateTime.now());
+            assertThat(outbox.getClaimToken()).isNull();
+            verify(gcsService, never()).deleteFile(key);
+        } finally {
+            jdbcTemplate.update("DELETE FROM storage_cleanup_outbox WHERE object_key = ?", key);
+            assetRepository.deleteById(pending.getId());
+        }
+    }
+
+    @Test
+    void expiredPendingCleanupRollsBackDeletionWhenDurableOutboxInsertFails() {
+        String key = "users/1001/notes/2001/assets/uuid-outbox-rollback.png";
+        Asset pending = expiredPendingAsset(key);
+        jdbcTemplate.execute("""
+                ALTER TABLE storage_cleanup_outbox ADD CONSTRAINT test_reject_outbox_insert
+                CHECK (object_key <> 'users/1001/notes/2001/assets/uuid-outbox-rollback.png')
+                """);
+        try {
+            var result = assetsService.cleanupFailedUploadAssetsBounded(1, 10, 5_000L, System::nanoTime);
+            assertThat(result.processed()).isZero();
+            assertThat(assetRepository.findById(pending.getId())).isPresent();
+            assertThat(outboxRepository.existsByObjectKey(key)).isFalse();
+            verify(gcsService, never()).deleteFile(key);
+        } finally {
+            jdbcTemplate.execute("ALTER TABLE storage_cleanup_outbox DROP CONSTRAINT test_reject_outbox_insert");
+            assetRepository.deleteById(pending.getId());
+        }
+    }
+
+    @Test
+    void storageStageDefersWhenAnAssetSelectorWaitsOnPostgres() throws Exception {
+        var result = runWhileTableLocked("assets", "from assets",
+                () -> assetsService.cleanupFailedUploadAssetsBounded(1, 10, 1_500L, System::nanoTime));
+        assertThat(result).isEqualTo(new AssetsService.BoundedMaintenanceResult(0, true));
+    }
+
+    @Test
+    void storageStageDefersWhenTheDueOutboxSelectorWaitsOnPostgres() throws Exception {
+        var result = runWhileTableLocked("storage_cleanup_outbox", "from storage_cleanup_outbox",
+                () -> assetsService.cleanupFailedUploadAssetsBounded(1, 10, 1_500L, System::nanoTime));
+        assertThat(result).isEqualTo(new AssetsService.BoundedMaintenanceResult(0, true));
+    }
+
+    @Test
+    void thumbnailStageDefersWhenTheDueJobSelectorWaitsOnPostgres() throws Exception {
+        // Isolate the SELECT from the preceding reaper, which targets the same table.
+        org.mockito.Mockito.doReturn(0).when(thumbnailJobRepository)
+                .markExhaustedExpiredRunningJobsFailedBounded(any(LocalDateTime.class), eq(1));
+        var result = runWhileTableLocked("asset_thumbnail_jobs", "from asset_thumbnail_jobs",
+                () -> thumbnailService.processDueThumbnailJobsBounded(1, 1_500L));
+        assertThat(result).isEqualTo(new ThumbnailService.ThumbnailBatchResult(0, 0, true));
+    }
+
+    @Test
+    void turnAttachmentCleanupSharesBudgetAcrossNoteLockAndDependencyQuery() throws Exception {
+        String key = "users/1001/notes/2001/confirmed/uuid-turn-budget.png";
+        Asset asset = turnAttachmentAsset(key);
+        UUID attachmentId = expireTurnAttachment(asset);
+        try {
+            var result = runAcrossTwoLocks(
+                    "SELECT note_id FROM notes WHERE note_id = " + ALICE_NOTE + " FOR UPDATE", "from notes",
+                    "LOCK TABLE run_asset_dependencies IN ACCESS EXCLUSIVE MODE", "from run_asset_dependencies",
+                    () -> assetsService.cleanupFailedUploadAssetsBounded(1, 10, 2_500L, System::nanoTime));
+            assertThat(result).isEqualTo(new AssetsService.BoundedMaintenanceResult(0, true));
+            assertThat(assetRepository.findById(asset.getId())).isPresent();
+            assertThat(jdbcTemplate.queryForObject(
+                    "SELECT COUNT(*) FROM turn_attachment_staging WHERE attachment_id = ?", Long.class, attachmentId))
+                    .isEqualTo(1L);
+            assertThat(outboxRepository.existsByObjectKey(key)).isFalse();
+        } finally {
+            jdbcTemplate.update("DELETE FROM turn_attachment_staging WHERE attachment_id = ?", attachmentId);
+            assetRepository.deleteById(asset.getId());
+        }
+    }
+
+    @Test
+    void outboxDrainSharesBudgetAcrossAssetAndTurnReferenceQueries() throws Exception {
+        String key = "users/1001/notes/2001/confirmed/uuid-outbox-reference.png";
+        Long id = storageCleanupOutboxService.enqueueRequiresNew(key, null, LocalDateTime.now());
+        try {
+            var result = runAcrossTwoLocks(
+                    "LOCK TABLE assets IN ACCESS EXCLUSIVE MODE", "from assets",
+                    "LOCK TABLE turn_attachments IN ACCESS EXCLUSIVE MODE", "from turn_attachments",
+                    () -> storageCleanupOutboxService.processDueOutboxItemsBounded(
+                            10, System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(2_500L), System::nanoTime));
+            assertThat(result).isEqualTo(new StorageCleanupOutboxService.OutboxBatchResult(0, true));
+            assertThat(outboxRepository.findById(id).orElseThrow().getClaimToken()).isNull();
+            verify(gcsService, never()).deleteFile(key);
+        } finally {
+            outboxRepository.deleteById(id);
+        }
+    }
+
+    @Test
+    void outboxDrainRollsBackCompletionWhenBudgetExpiresBetweenDeleteAndReferenceCheck() {
+        String key = "users/1001/notes/2001/confirmed/uuid-outbox-completion.png";
+        Long id = storageCleanupOutboxService.enqueueRequiresNew(key, null, LocalDateTime.now());
+        AtomicLong clock = new AtomicLong();
+        long deadline = TimeUnit.SECONDS.toNanos(2);
+        AtomicLong deleted = new AtomicLong();
+        org.mockito.Mockito.doAnswer(invocation -> {
+            deleted.set(jdbcTemplate.update("DELETE FROM storage_cleanup_outbox WHERE id = ? AND claim_token = ?",
+                    id, invocation.getArgument(1, String.class)));
+            clock.set(deadline);
+            return (int) deleted.get();
+        }).when(outboxRepository).deleteIfOwned(eq(id), anyString());
+        try {
+            var result = storageCleanupOutboxService.processDueOutboxItemsBounded(10, deadline, clock::get);
+            assertThat(result).isEqualTo(new StorageCleanupOutboxService.OutboxBatchResult(1, true));
+            assertThat(deleted.get()).isEqualTo(1L);
+            verify(outboxRepository, never()).existsByObjectKey(key);
+            assertThat(outboxRepository.findById(id).orElseThrow().getClaimToken()).isNotNull();
+            verify(gcsService).deleteFile(key);
+        } finally {
+            outboxRepository.deleteById(id);
+        }
+    }
+
+    @Test
+    void storageStageDefersWhenTheExpiredAttachmentSelectorWaitsOnPostgres() throws Exception {
+        var result = runWhileTableLocked("turn_attachment_staging", "from turn_attachment_staging",
+                () -> assetsService.cleanupFailedUploadAssetsBounded(1, 10, 1_500L, System::nanoTime));
+        assertThat(result).isEqualTo(new AssetsService.BoundedMaintenanceResult(0, true));
+    }
+
+    @Test
+    void expiredTurnAttachmentCleanupCommitsDueOutboxWithoutCallingGcsAfterCommit() {
+        String key = "users/1001/notes/2001/confirmed/uuid-turn-due.png";
+        Asset asset = turnAttachmentAsset(key);
+        UUID attachmentId = expireTurnAttachment(asset);
+        AtomicLong clock = new AtomicLong();
+        long budgetMs = 1_000L;
+        AtomicLong dueInsert = expireBudgetAtOutboxCommit(key, clock, budgetMs);
+
+        try {
+            var result = assetsService.cleanupFailedUploadAssetsBounded(1, 10, budgetMs, clock::get);
+            assertThat(result).isEqualTo(new AssetsService.BoundedMaintenanceResult(1, true));
+            assertThat(assetRepository.findById(asset.getId())).isEmpty();
+            assertThat(jdbcTemplate.queryForObject(
+                    "SELECT COUNT(*) FROM turn_attachment_staging WHERE attachment_id = ?", Long.class, attachmentId))
+                    .isZero();
+            var outbox = outboxRepository.findById(dueInsert.get()).orElseThrow();
+            assertThat(outbox.getNotBefore()).isBeforeOrEqualTo(LocalDateTime.now());
+            assertThat(outbox.getClaimToken()).isNull();
+            verify(gcsService, never()).deleteFile(key);
+        } finally {
+            jdbcTemplate.update("DELETE FROM storage_cleanup_outbox WHERE object_key = ?", key);
+            assetRepository.deleteById(asset.getId());
+        }
+    }
+
+    private AtomicLong expireBudgetAtOutboxCommit(String key, AtomicLong clock, long budgetMs) {
+        AtomicLong dueInsert = new AtomicLong();
+        org.mockito.stubbing.Answer<StorageCleanupOutbox> expireAtCommit = invocation -> {
+            StorageCleanupOutbox item = invocation.getArgument(0);
+            entityManager.persist(item);
+            entityManager.flush();
+            dueInsert.set(item.getId());
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCommit() {
+                    clock.set(TimeUnit.MILLISECONDS.toNanos(budgetMs));
+                }
+            });
+            return item;
+        };
+        org.mockito.ArgumentMatcher<StorageCleanupOutbox> isTarget =
+                item -> item != null && key.equals(item.getObjectKey());
+        org.mockito.Mockito.doAnswer(expireAtCommit).when(outboxRepository)
+                .saveAndFlush(org.mockito.ArgumentMatchers.argThat(isTarget));
+        org.mockito.Mockito.doAnswer(expireAtCommit).when(outboxRepository)
+                .save(org.mockito.ArgumentMatchers.argThat(isTarget));
+        org.mockito.Mockito.doAnswer(invocation -> {
+            throw new AssertionError("A due DELETE started after the maintenance deadline");
+        }).when(gcsService).deleteFile(key);
+
+        return dueInsert;
+    }
+
+    private Asset turnAttachmentAsset(String key) {
+        Asset asset = Asset.builder()
+                .userId(ALICE).noteId(ALICE_NOTE).fileName("turn.png").fileSize(64L)
+                .mimeType("image/png").objectKey(key)
+                .purpose(AssetPurpose.TURN_ATTACHMENT).source(Asset.AssetSource.upload).status(AssetStatus.ACTIVE)
+                .build();
+        asset.confirmMetadata("a".repeat(64), 64L, null, 8, 8, 64L);
+        return assetRepository.saveAndFlush(asset);
+    }
+
+    private UUID expireTurnAttachment(Asset asset) {
+        UUID attachmentId = turnAttachmentStagingService.createOrGetForConfirmedTurnAttachment(asset);
+        jdbcTemplate.update("UPDATE turn_attachment_staging SET expires_at = now() - interval '1 hour' WHERE attachment_id = ?",
+                attachmentId);
+        return attachmentId;
+    }
+
+    private Asset expiredPendingAsset(String key) {
+        return assetRepository.saveAndFlush(Asset.builder()
+                .userId(ALICE).noteId(ALICE_NOTE).fileName("expired.png").fileSize(64L)
+                .mimeType("image/png").objectKey(key).source(Asset.AssetSource.upload).status(AssetStatus.PENDING)
+                .uploadExpiresAt(LocalDateTime.now().minusHours(1)).build());
+    }
+
+    private <T> T runWhileTableLocked(String table, String blockedQuery, Callable<T> work) throws Exception {
+        var executor = Executors.newSingleThreadExecutor();
+        try (var connection = db.connect(); var lock = connection.createStatement()) {
+            connection.setAutoCommit(false);
+            lock.execute("LOCK TABLE " + table + " IN ACCESS EXCLUSIVE MODE");
+            var result = executor.submit(work);
+            awaitBlockedStatement(blockedQuery);
+            return result.get(2, TimeUnit.SECONDS);
+        } finally {
+            executor.shutdownNow();
+        }
+    }
+
+    private <T> T runAcrossTwoLocks(
+            String firstLock, String firstQuery, String secondLock, String secondQuery, Callable<T> work)
+            throws Exception {
+        var executor = Executors.newSingleThreadExecutor();
+        try (var first = db.connect(); var second = db.connect();
+             var firstStatement = first.createStatement(); var secondStatement = second.createStatement()) {
+            first.setAutoCommit(false);
+            second.setAutoCommit(false);
+            firstStatement.execute(firstLock);
+            secondStatement.execute(secondLock);
+            var result = executor.submit(work);
+            awaitBlockedStatement(firstQuery);
+            Thread.sleep(1_300L);
+            first.commit();
+            awaitBlockedStatement(secondQuery);
+            return result.get(1_750L, TimeUnit.MILLISECONDS);
+        } finally {
+            executor.shutdownNow();
         }
     }
 

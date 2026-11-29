@@ -7,7 +7,6 @@ import com.google.cloud.NoCredentials;
 import com.google.cloud.http.HttpTransportOptions;
 import com.google.cloud.storage.Storage;
 import com.google.cloud.storage.StorageOptions;
-import com.proovy.global.infra.gcs.DeadlineAwareHttpTransport;
 import com.proovy.global.infra.gcs.GcsLocalSigning;
 import java.io.IOException;
 import java.net.URI;
@@ -42,10 +41,10 @@ public class GcsConfig {
 
     @Bean
     public Storage gcsStorage(GcsProperties properties) throws IOException {
+        // Public transfers use the SDK transport's socket inactivity timeout.
         HttpTransportOptions transportOptions = HttpTransportOptions.newBuilder()
                 .setConnectTimeout(DEFAULT_CONNECT_TIMEOUT_MS)
                 .setReadTimeout(DEFAULT_READ_TIMEOUT_MS)
-                .setHttpTransportFactory(DeadlineAwareHttpTransport::new)
                 .build();
         RetrySettings retrySettings = RetrySettings.newBuilder()
                 .setTotalTimeout(org.threeten.bp.Duration.ofMillis(DEFAULT_READ_TIMEOUT_MS))

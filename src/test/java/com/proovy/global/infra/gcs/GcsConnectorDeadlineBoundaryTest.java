@@ -12,6 +12,9 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.google.api.client.http.AbstractInputStreamContent;
+import com.google.api.client.http.GenericUrl;
+import com.google.cloud.http.HttpTransportOptions;
 import com.google.cloud.storage.Storage;
 import com.proovy.domain.asset.entity.Asset;
 import com.proovy.domain.asset.entity.AssetStatus;
@@ -396,7 +399,77 @@ class GcsConnectorDeadlineBoundaryTest {
         return job;
     }
 
+    @Test
+    void publicGcsTransportUsesReadInactivityTimeoutAndAllowsProgressingUploads() throws Exception {
+        try (var server = new DelayingGcsHttpServer(BUCKET)) {
+            Storage storage = new GcsConfig().gcsStorage(localProperties(server.baseUrl()));
+            var options = (HttpTransportOptions) storage.getOptions().getTransportOptions();
+            assertThat(options.getConnectTimeout()).isEqualTo(10_000);
+            assertThat(options.getReadTimeout()).isEqualTo(30_000);
+            var requests = options.getHttpTransportFactory().create().createRequestFactory();
+
+            String key = "public-stream";
+            server.objects.put(key, new byte[] {1});
+            server.streamTrickleChunks = 20;
+            server.streamTrickleChunkDelayMs = 75L;
+            var mediaUrl = new GenericUrl(server.baseUrl() + "/download/storage/v1/b/" + BUCKET + "/o/" + key);
+            var read = requests.buildGetRequest(mediaUrl).setReadTimeout(500).setNumberOfRetries(0);
+            var download = read.execute();
+            try {
+                assertThat(download.getContent().readAllBytes()).hasSize(20 * 64);
+            } finally {
+                download.disconnect();
+            }
+
+            var uploadBody = new AbstractInputStreamContent("application/octet-stream") {
+                @Override
+                public long getLength() {
+                    return 20L * 1024;
+                }
+
+                @Override
+                public boolean retrySupported() {
+                    return false;
+                }
+
+                @Override
+                public java.io.InputStream getInputStream() {
+                    return new ByteArrayInputStream(new byte[(int) getLength()]) {
+                        @Override
+                        public synchronized int read(byte[] bytes, int offset, int length) {
+                            DelayingGcsHttpServer.sleepQuietly(75L);
+                            return super.read(bytes, offset, Math.min(1_024, length));
+                        }
+                    };
+                }
+            };
+            var uploadUrl = new GenericUrl(server.baseUrl() + "/upload/storage/v1/b/" + BUCKET + "/o");
+            var write = requests.buildPostRequest(uploadUrl, uploadBody).setReadTimeout(500).setNumberOfRetries(0);
+            long uploadStarted = System.nanoTime();
+            var uploaded = write.execute();
+            try {
+                assertThat(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - uploadStarted)).isGreaterThan(500L);
+                assertThat(uploaded.getStatusCode()).isEqualTo(200);
+                assertThat(server.uploadBytesReceived.get()).isEqualTo(20 * 1024);
+            } finally {
+                uploaded.disconnect();
+            }
+
+            server.streamTrickleChunks = 0;
+            server.mediaDelayMs = 2_000L;
+            assertThatThrownBy(() -> requests.buildGetRequest(mediaUrl)
+                    .setReadTimeout(500).setNumberOfRetries(0).execute())
+                    .isInstanceOf(SocketTimeoutException.class);
+        }
+    }
+
     private static GcsServiceImpl createRealGcsService(String baseUrl) throws Exception {
+        GcsConfig config = new GcsConfig();
+        GcsProperties props = localProperties(baseUrl);
+        return new GcsServiceImpl(config.gcsStorage(props), props, config.gcsLocalSigning(props));
+    }
+
+    private static GcsProperties localProperties(String baseUrl) throws Exception {
         KeyPairGenerator kpg = KeyPairGenerator.getInstance("RSA");
         kpg.initialize(2048);
         KeyPair kp = kpg.generateKeyPair();
@@ -404,16 +477,12 @@ class GcsConnectorDeadlineBoundaryTest {
                 + Base64.getMimeEncoder(64, "\n".getBytes(StandardCharsets.US_ASCII))
                         .encodeToString(kp.getPrivate().getEncoded())
                 + "\n-----END PRIVATE KEY-----\n";
-        GcsConfig config = new GcsConfig();
-        GcsProperties props = new GcsProperties(
+        return new GcsProperties(
                 "local-project",
                 BUCKET,
                 baseUrl,
                 15,
                 new LocalEmulator(true, "https://storage.proovy.local", null, pem, "local-signer@proovy.local"));
-        Storage storage = config.gcsStorage(props);
-        GcsLocalSigning signing = config.gcsLocalSigning(props);
-        return new GcsServiceImpl(storage, props, signing);
     }
 
     private static byte[] createTinyPng() throws IOException {
@@ -430,6 +499,7 @@ class GcsConnectorDeadlineBoundaryTest {
         private final Map<String, byte[]> objects = new ConcurrentHashMap<>();
         private final AtomicInteger listCalls = new AtomicInteger();
         private final AtomicInteger uploadCalls = new AtomicInteger();
+        private final AtomicInteger uploadBytesReceived = new AtomicInteger();
         private final AtomicInteger mediaCalls = new AtomicInteger();
         private final AtomicInteger trickleChunksSent = new AtomicInteger();
 
@@ -464,7 +534,7 @@ class GcsConnectorDeadlineBoundaryTest {
                 if (path.startsWith("/upload/storage/v1/b/" + bucket + "/o")) {
                     uploadCalls.incrementAndGet();
                     sleepQuietly(uploadDelayMs);
-                    ex.getRequestBody().readAllBytes();
+                    uploadBytesReceived.set(ex.getRequestBody().readAllBytes().length);
                     if (uploadStatus != 200) {
                         sendJson(ex, uploadStatus, "{\"error\":{\"code\":403,\"message\":\"Test failure\"}}");
                     } else {

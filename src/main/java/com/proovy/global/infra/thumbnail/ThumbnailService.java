@@ -9,6 +9,7 @@ import com.proovy.domain.asset.service.AssetContentValidator;
 import com.proovy.domain.asset.service.PdfIsolationRunner;
 import com.proovy.domain.asset.service.StorageCleanupOutboxService;
 import com.proovy.domain.note.repository.NoteRepository;
+import com.proovy.global.maintenance.DbDeadlineSupport;
 import com.proovy.global.exception.BusinessException;
 import com.proovy.global.infra.gcs.GcsService;
 import com.proovy.global.response.ErrorCode;
@@ -232,16 +233,21 @@ public class ThumbnailService {
         if (reapRemainingMs <= 0L) {
             return new ThumbnailBatchResult(0, 0, true);
         }
-        int exhausted = getSelf().reapExhaustedExpiredThumbnailJobs(boundedMaxJobs, deadlineNanos, nanoTimeSupplier);
-        boolean deferred = exhausted >= boundedMaxJobs;
-
-        if (nanoTimeSupplier.getAsLong() >= deadlineNanos) {
-            log.info("[Thumbnail] 소진 작업 정리 후 시간 예산 도달 - exhausted: {}", exhausted);
-            return new ThumbnailBatchResult(0, exhausted, true);
+        int exhausted = 0;
+        java.util.List<AssetThumbnailJob> dueJobs;
+        try {
+            exhausted = getSelf().reapExhaustedExpiredThumbnailJobs(boundedMaxJobs, deadlineNanos, nanoTimeSupplier);
+            if (isDeadlineExceeded(deadlineNanos, nanoTimeSupplier)) {
+                return new ThumbnailBatchResult(0, exhausted, true);
+            }
+            dueJobs = getSelf().findDueThumbnailJobs(boundedMaxJobs + 1, deadlineNanos, nanoTimeSupplier);
+        } catch (RuntimeException failure) {
+            if (DbDeadlineSupport.isBudgetExhaustion(failure, deadlineNanos, nanoTimeSupplier)) {
+                return new ThumbnailBatchResult(0, exhausted, true);
+            }
+            throw failure;
         }
-
-        java.util.List<AssetThumbnailJob> dueJobs = thumbnailJobRepository.findDueJobs(
-                java.time.LocalDateTime.now(), boundedMaxJobs + 1);
+        boolean deferred = exhausted >= boundedMaxJobs;
         boolean hasMoreBeyondBatch = dueJobs.size() > boundedMaxJobs;
         java.util.List<AssetThumbnailJob> slice = hasMoreBeyondBatch
                 ? dueJobs.subList(0, boundedMaxJobs)
@@ -256,8 +262,16 @@ public class ThumbnailService {
                 deferred = true;
                 break;
             }
-            if (executeDurableThumbnailJob(slice.get(i).getId(), deadlineNanos, nanoTimeSupplier)) {
-                processed++;
+            try {
+                if (executeDurableThumbnailJob(slice.get(i).getId(), deadlineNanos, nanoTimeSupplier)) {
+                    processed++;
+                }
+            } catch (RuntimeException failure) {
+                if (!DbDeadlineSupport.isBudgetExhaustion(failure, deadlineNanos, nanoTimeSupplier)) {
+                    throw failure;
+                }
+                deferred = true;
+                break;
             }
             if (nanoTimeSupplier.getAsLong() >= deadlineNanos) {
                 log.info("[Thumbnail] 항목 실행 후 시간 예산 초과 감지 (다음 주기 이월 표시) - processed: {}, index: {}/{}",
@@ -267,6 +281,13 @@ public class ThumbnailService {
             }
         }
         return new ThumbnailBatchResult(processed, exhausted, deferred);
+    }
+
+    @Transactional(propagation = Propagation.REQUIRES_NEW, readOnly = true)
+    public java.util.List<AssetThumbnailJob> findDueThumbnailJobs(
+            int limit, long deadlineNanos, java.util.function.LongSupplier clock) {
+        applyDbDeadline(deadlineNanos, clock);
+        return thumbnailJobRepository.findDueJobs(java.time.LocalDateTime.now(), limit);
     }
 
     private static long remainingBudgetMs(long deadlineNanos, java.util.function.LongSupplier nanoTimeSupplier) {
@@ -502,7 +523,7 @@ public class ThumbnailService {
                     assetId, thumbnailS3Key);
 
         } catch (Exception e) {
-            boolean bounded = com.proovy.global.maintenance.DbDeadlineSupport.isBounded(deadlineNanos);
+            boolean bounded = DbDeadlineSupport.isBounded(deadlineNanos);
             boolean budgetExpired = isDeadlineExceeded(deadlineNanos, nanoTimeSupplier);
             if (thumbnailS3Key != null) {
                 if (linkPhaseEntered) {
@@ -602,7 +623,7 @@ public class ThumbnailService {
     }
 
     private static long reserveCleanupMargin(long deadlineNanos, java.util.function.LongSupplier clock) {
-        if (!com.proovy.global.maintenance.DbDeadlineSupport.isBounded(deadlineNanos)) {
+        if (!DbDeadlineSupport.isBounded(deadlineNanos)) {
             return Long.MAX_VALUE;
         }
         long remMs = remainingBudgetMs(deadlineNanos, clock);
@@ -646,7 +667,7 @@ public class ThumbnailService {
     }
 
     private void applyDbDeadline(long deadlineNanos, java.util.function.LongSupplier clock) {
-        com.proovy.global.maintenance.DbDeadlineSupport.applyToEntityManager(
+        DbDeadlineSupport.applyToEntityManager(
                 entityManager, deadlineNanos, clock, DEFAULT_THUMBNAIL_TIME_BUDGET_MS);
     }
 
@@ -1312,9 +1333,14 @@ public class ThumbnailService {
                 && !previousThumbnailKey.equals(thumbnailS3Key)
                 && !previousThumbnailKey.equals(locked.getObjectKey())) {
             // 기존에 연결되어 있던 별도 썸네일 키를 교체할 경우 같은 트랜잭션에서 outbox에 수거 등록한다.
-            storageCleanupOutboxService.enqueueAndScheduleAfterCommit(
-                    java.util.List.of(new StorageCleanupOutboxService.CleanupTarget(
-                            previousThumbnailKey, null, now)));
+            var cleanup = java.util.List.of(
+                    new StorageCleanupOutboxService.CleanupTarget(previousThumbnailKey, null, now));
+            if (DbDeadlineSupport.isBounded(deadlineNanos)) {
+                storageCleanupOutboxService.enqueueInCurrentTxUntil(cleanup, deadlineNanos, clock);
+                applyDbDeadline(deadlineNanos, clock);
+            } else {
+                storageCleanupOutboxService.enqueueAndScheduleAfterCommit(cleanup);
+            }
         }
         locked.updateThumbnail(thumbnailS3Key);
         if (thumbnailS3Key.equals(locked.getPendingThumbnailObjectKey())) {

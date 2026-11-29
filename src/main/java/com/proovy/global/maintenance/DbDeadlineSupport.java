@@ -79,6 +79,12 @@ public final class DbDeadlineSupport {
         return false;
     }
 
+    public static boolean isBudgetExhaustion(Throwable failure, long deadlineNanos, LongSupplier clock) {
+        return failure instanceof DeadlineExceededException
+                || (isBounded(deadlineNanos) && isPostgresTimeout(failure)
+                    && remainingMs(deadlineNanos, clock, 1L) <= 1L);
+    }
+
     /**
      * 현재 JPA 트랜잭션에 남은 wall-clock 예산 기반 {@code lock_timeout}·{@code statement_timeout}을 재적용한다.
      * 복수 잠금/SQL이 이어지는 트랜잭션에서는 각 잠금 직전에 호출하여 누적 대기가 절대 deadline을 넘지 못하게 한다.

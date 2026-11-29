@@ -96,7 +96,6 @@ public final class DeadlineAwareHttpTransport extends HttpTransport {
         private final String method;
         private final URI uri;
         private final List<String[]> headers = new ArrayList<>();
-        private int connectTimeoutMs = DEFAULT_CONNECT_TIMEOUT_MS;
         private int readTimeoutMs = DEFAULT_READ_TIMEOUT_MS;
 
         private DeadlineAwareLowLevelHttpRequest(String method, URI uri) {
@@ -117,7 +116,6 @@ public final class DeadlineAwareHttpTransport extends HttpTransport {
 
         @Override
         public void setTimeout(int connectTimeout, int readTimeout) {
-            this.connectTimeoutMs = connectTimeout;
             this.readTimeoutMs = readTimeout;
         }
 
