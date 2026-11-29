@@ -505,6 +505,8 @@ jobs:
         id: preflight
         run: |
           set -euo pipefail
+          DEPLOY_PROJECT="${{ steps.config.outputs.project_id }}"
+          source scripts/deploy/maintenance-gate.sh
           PRE_JOB_SNAPSHOT="${RUNNER_TEMP}/pre-maintenance-job.json"
           rm -f "${PRE_JOB_SNAPSHOT}"
 
@@ -591,6 +593,8 @@ jobs:
               --project="${{ steps.config.outputs.project_id }}" \
               --format='json')"
 
+            python3 scripts/deploy/verify-cloud-run.py drained "$PRE_JOB_JSON" "$PRE_EXECS_JSON"
+            python3 scripts/deploy/verify-cloud-run.py local-secrets "$PRE_JOB_JSON"
             JOB_INITIAL_INSTALL="$(python3 - "${{ env.MAINTENANCE_JOB_NAME }}" "${{ steps.config.outputs.server_sa_email }}" "${PRE_JOB_JSON}" "${PRE_EXECS_JSON}" <<'PY'
           import json, os, sys
 
@@ -633,43 +637,19 @@ jobs:
                       print(f"Unsupported env valueFrom on {job_name}: {entry}", file=sys.stderr)
                       sys.exit(1)
 
-          # Fail closed if ANY execution of the Maintenance Job is active, pending, or undrained
-          # (do not rely solely on status.latestCreatedExecution).
-          active_execs = []
-          for ex in execs:
-              ename = (ex.get("metadata") or {}).get("name") or "<unknown>"
-              st = ex.get("status") or {}
-              running = int(st.get("runningCount") or 0)
-              comp_time = str(st.get("completionTime") or "").strip()
-              completed = [c for c in (st.get("conditions") or []) if c.get("type") == "Completed"]
-              comp_state = completed[0].get("status") if len(completed) == 1 else None
-              if running > 0 or not comp_time or comp_state not in ("True", "False"):
-                  active_execs.append(f"{ename}(running={running},completed={comp_state},completionTime={comp_time or 'NONE'})")
-          if active_execs:
-              print(
-                  f"Active or undrained Maintenance Job execution(s) detected on {job_name}; drain all executions before deploy: {active_execs}",
-                  file=sys.stderr,
-              )
-              sys.exit(1)
-
-          status = doc.get("status") or {}
-          latest_exec = status.get("latestCreatedExecution") or {}
-          if latest_exec:
-              comp_status = str(latest_exec.get("completionStatus") or "").strip()
-              comp_ts = str(latest_exec.get("completionTimestamp") or "").strip()
-              create_ts = str(latest_exec.get("creationTimestamp") or "").strip()
-              terminal_statuses = {"EXECUTION_SUCCEEDED", "EXECUTION_FAILED", "EXECUTION_CANCELLED"}
-              if comp_status not in terminal_statuses or (create_ts and not comp_ts):
-                  print(
-                      f"Active or undrained Maintenance Job execution detected on {job_name}: {latest_exec}",
-                      file=sys.stderr,
-                  )
-                  sys.exit(1)
-
+          status = doc["status"]
           prev_image = (c0.get("image") or "").strip()
           prev_gen = str(meta.get("generation") if meta.get("generation") is not None else "")
-          exec_count = int(status.get("executionCount") or 0)
-          is_initial_install = (prev_image == "us-docker.pkg.dev/cloudrun/container/hello") or (exec_count == 0 and len(execs) == 0)
+          exec_count = status.get("executionCount", 0)
+          ready = [c for c in status.get("conditions", []) if c.get("type") == "Ready"]
+          is_initial_install = (
+              prev_image == "us-docker.pkg.dev/cloudrun/container/hello"
+              and exec_spec.get("taskCount") == 1 and exec_spec.get("parallelism") == 1
+              and type(exec_count) is int and exec_count == 0 and not execs
+              and not status.get("latestCreatedExecution")
+              and bool(prev_gen) and status.get("observedGeneration") == meta.get("generation")
+              and len(ready) == 1 and ready[0].get("status") == "True"
+          )
 
           gh_out = os.environ.get("GITHUB_OUTPUT")
           if gh_out:
@@ -688,35 +668,7 @@ jobs:
           PY
             )"
 
-            # Verify existing Cloud Scheduler is PAUSED; allow NOT_FOUND ONLY when initial install is proven above.
-            SCHED_ERR_FILE="$(mktemp)"
-            if SCHED_JSON="$(gcloud scheduler jobs describe "${{ env.MAINTENANCE_SCHEDULER_JOB_NAME }}" \
-              --location="${{ env.GCP_REGION }}" \
-              --project="${{ steps.config.outputs.project_id }}" \
-              --format='json' 2>"${SCHED_ERR_FILE}")"; then
-              rm -f "${SCHED_ERR_FILE}"
-              python3 - "${SCHED_JSON}" "${{ env.MAINTENANCE_SCHEDULER_JOB_NAME }}" <<'PY'
-          import json, sys
-          doc = json.loads(sys.argv[1])
-          name = sys.argv[2]
-          state = doc.get("state")
-          if state != "PAUSED":
-              print(
-                  f"Cloud Scheduler {name} must be PAUSED before updating Maintenance Job or cutting over (got state={state!r}).",
-                  file=sys.stderr,
-              )
-              sys.exit(1)
-          PY
-            else
-              SCHED_ERR="$(<"${SCHED_ERR_FILE}")"
-              rm -f "${SCHED_ERR_FILE}"
-              if [[ "$JOB_INITIAL_INSTALL" == "true" && ( "$SCHED_ERR" == *"NOT_FOUND"* || "$SCHED_ERR" == *"not found"* || "$SCHED_ERR" == *"does not exist"* || "$SCHED_ERR" == *"404"* ) ]]; then
-                echo "Cloud Scheduler ${{ env.MAINTENANCE_SCHEDULER_JOB_NAME }} not yet created on proven initial install; proceeding."
-              else
-                echo "::error::Cloud Scheduler ${{ env.MAINTENANCE_SCHEDULER_JOB_NAME }} missing or unreadable on non-initial Job (initial_install=${JOB_INITIAL_INSTALL}): ${SCHED_ERR}"
-                exit 1
-              fi
-            fi
+            check_scheduler_paused "$JOB_INITIAL_INSTALL"
           fi
 
           # Detect missing/unknown traffic state or existing revision tags BEFORE build/mutation,
@@ -923,55 +875,8 @@ jobs:
           PREV_SERVING_REV="${{ steps.preflight.outputs.prev_serving_rev }}"
           JOB_INITIAL_INSTALL="${{ steps.preflight.outputs.job_initial_install }}"
 
-          # Re-verify Scheduler PAUSED (or proven initial-install NOT_FOUND) and ALL Job executions drained
-          # immediately before mutating the Job (closes build-duration TOCTOU window).
-          PRE_UPD_SCHED_ERR="$(mktemp)"
-          if PRE_UPD_SCHED_JSON="$(gcloud scheduler jobs describe "${{ env.MAINTENANCE_SCHEDULER_JOB_NAME }}" \
-            --location="${{ env.GCP_REGION }}" \
-            --project="${{ steps.config.outputs.project_id }}" \
-            --format='json' 2>"${PRE_UPD_SCHED_ERR}")"; then
-            rm -f "${PRE_UPD_SCHED_ERR}"
-            python3 - "${PRE_UPD_SCHED_JSON}" "${{ env.MAINTENANCE_SCHEDULER_JOB_NAME }}" <<'PY'
-          import json, sys
-          doc = json.loads(sys.argv[1])
-          if doc.get("state") != "PAUSED":
-              print(f"Cloud Scheduler {sys.argv[2]} is no longer PAUSED before Job update (state={doc.get('state')!r}).", file=sys.stderr)
-              sys.exit(1)
-          PY
-          else
-            ERR_MSG="$(<"${PRE_UPD_SCHED_ERR}")"
-            rm -f "${PRE_UPD_SCHED_ERR}"
-            if [[ "$JOB_INITIAL_INSTALL" != "true" || ( "$ERR_MSG" != *"NOT_FOUND"* && "$ERR_MSG" != *"not found"* && "$ERR_MSG" != *"does not exist"* && "$ERR_MSG" != *"404"* ) ]]; then
-              echo "::error::Cloud Scheduler pause re-check failed before Job update (initial_install=${JOB_INITIAL_INSTALL}): ${ERR_MSG}"
-              exit 1
-            fi
-          fi
-
-          PRE_UPD_EXECS_JSON="$(gcloud run jobs executions list \
-            --job="${{ env.MAINTENANCE_JOB_NAME }}" \
-            --region="${{ env.GCP_REGION }}" \
-            --project="${{ steps.config.outputs.project_id }}" \
-            --format='json')"
-          python3 - "${PRE_UPD_EXECS_JSON}" "${{ env.MAINTENANCE_JOB_NAME }}" <<'PY'
-          import json, sys
-          execs = json.loads(sys.argv[1])
-          if not isinstance(execs, list):
-              print("Expected JSON list from gcloud run jobs executions list", file=sys.stderr)
-              sys.exit(1)
-          active = []
-          for ex in execs:
-              ename = (ex.get("metadata") or {}).get("name") or "<unknown>"
-              st = ex.get("status") or {}
-              running = int(st.get("runningCount") or 0)
-              comp_time = str(st.get("completionTime") or "").strip()
-              completed = [c for c in (st.get("conditions") or []) if c.get("type") == "Completed"]
-              comp_state = completed[0].get("status") if len(completed) == 1 else None
-              if running > 0 or not comp_time or comp_state not in ("True", "False"):
-                  active.append(f"{ename}(running={running},completed={comp_state})")
-          if active:
-              print(f"Active or undrained Maintenance Job execution(s) detected immediately before Job update: {active}", file=sys.stderr)
-              sys.exit(1)
-          PY
+          DEPLOY_PROJECT="${{ steps.config.outputs.project_id }}"
+          source scripts/deploy/maintenance-gate.sh
 
           handle_job_failure() {
             echo "::warning::Maintenance Job update or verification failed before traffic promotion; querying actual live state."
@@ -1040,7 +945,8 @@ jobs:
               return 0
             fi
 
-            if ! RESTORE_CMD_JSON="$(python3 - "${PRE_JOB_SNAPSHOT}" <<'PY'
+            if ! python3 scripts/deploy/verify-cloud-run.py local-secrets "$(<"${PRE_JOB_SNAPSHOT}")" ||
+              ! RESTORE_CMD_JSON="$(python3 - "${PRE_JOB_SNAPSHOT}" <<'PY'
           import json, sys
 
           doc = json.loads(open(sys.argv[1], encoding="utf-8").read())
@@ -1113,6 +1019,10 @@ jobs:
             )
 
             echo "Restoring schema-compatible pre-deploy template for ${{ env.MAINTENANCE_JOB_NAME }} (attested prev_job_schema_compatible=true, service converged on ${PREV_SERVING_REV})."
+            if ! check_maintenance_drained "$JOB_INITIAL_INSTALL"; then
+              echo "::error::Skipping Job recovery because Scheduler pause or execution drain could not be verified."
+              return 0
+            fi
             if gcloud run jobs update "${{ env.MAINTENANCE_JOB_NAME }}" \
               --region "${{ env.GCP_REGION }}" \
               --project "${{ steps.config.outputs.project_id }}" \
@@ -1121,6 +1031,7 @@ jobs:
                 --region "${{ env.GCP_REGION }}" \
                 --project "${{ steps.config.outputs.project_id }}" \
                 --format='json')" && \
+              python3 scripts/deploy/verify-cloud-run.py local-secrets "${RESTORED_JOB_JSON}" &&
               python3 - "${RESTORE_CMD_JSON}" "${RESTORED_JOB_JSON}" "${{ env.MAINTENANCE_JOB_NAME }}" <<'PY'
           import json, sys
           expected = json.loads(sys.argv[1])
@@ -1177,6 +1088,7 @@ jobs:
             fi
           }
 
+          check_maintenance_drained "$JOB_INITIAL_INSTALL"
           if ! gcloud run jobs update "${{ env.MAINTENANCE_JOB_NAME }}" \
             --image "${EXPECTED_IMAGE}" \
             --region "${{ env.GCP_REGION }}" \
@@ -1196,7 +1108,8 @@ jobs:
             exit 1
           fi
 
-          if ! python3 - "${{ env.MAINTENANCE_JOB_NAME }}" \
+          if ! python3 scripts/deploy/verify-cloud-run.py local-secrets "${JOB_JSON}" ||
+            ! python3 - "${{ env.MAINTENANCE_JOB_NAME }}" \
             "${EXPECTED_IMAGE}" \
             "${{ steps.config.outputs.server_sa_email }}" \
             "${{ steps.config.outputs.project_id }}" \
@@ -1341,6 +1254,9 @@ jobs:
           JOB_INITIAL_INSTALL="${{ steps.preflight.outputs.job_initial_install }}"
           PRE_JOB_SNAPSHOT="${RUNNER_TEMP}/pre-maintenance-job.json"
 
+          DEPLOY_PROJECT="${{ steps.config.outputs.project_id }}"
+          source scripts/deploy/maintenance-gate.sh
+
           handle_promotion_failure() {
             echo "::error::Promotion, floor convergence, or post-promotion verification failed; re-querying actual live spec/status/generation, floor, and Maintenance Job state."
             OBS_SVC_JSON="$(gcloud run services describe "${{ env.SERVICE_NAME }}" \
@@ -1397,6 +1313,9 @@ jobs:
           PY
             )"
             IFS='|' read -r ON_PREV ON_CAND NEED_FLOOR_RESTORE <<<"${EVAL_OUT}"
+            if [[ "${1:-}" == "report-only" ]]; then
+              return 0
+            fi
 
             FLOOR_VERIFIED="true"
             if [[ "${NEED_FLOOR_RESTORE}" == "true" ]]; then
@@ -1404,8 +1323,7 @@ jobs:
               if gcloud run services update "${{ env.SERVICE_NAME }}" \
                 --region "${{ env.GCP_REGION }}" \
                 --project "${{ steps.config.outputs.project_id }}" \
-                --min "${PREV_SERVICE_MIN}" \
-                --max "${TARGET_MAX}" && \
+                --min "${PREV_SERVICE_MIN}" && \
                 RESTORED_SVC_JSON="$(gcloud run services describe "${{ env.SERVICE_NAME }}" \
                   --region "${{ env.GCP_REGION }}" \
                   --project "${{ steps.config.outputs.project_id }}" \
@@ -1445,7 +1363,8 @@ jobs:
 
             if [[ "${ON_PREV}" == "true" && "${PREV_JOB_COMPATIBLE}" == "true" && -f "${PRE_JOB_SNAPSHOT}" ]]; then
               echo "Service converged on ${PREV_SERVING_REV} and prev_job_schema_compatible=true; attempting full-template verified Maintenance Job restoration."
-              if RESTORE_CMD_JSON="$(python3 - "${PRE_JOB_SNAPSHOT}" <<'PY'
+              if python3 scripts/deploy/verify-cloud-run.py local-secrets "$(<"${PRE_JOB_SNAPSHOT}")" &&
+                RESTORE_CMD_JSON="$(python3 - "${PRE_JOB_SNAPSHOT}" <<'PY'
           import json, sys
           doc = json.loads(open(sys.argv[1], encoding="utf-8").read())
           exec_spec = (((doc.get("spec") or {}).get("template") or {}).get("spec") or {})
@@ -1494,6 +1413,10 @@ jobs:
           for a in args: print(a)
           PY
                 )
+                if ! check_maintenance_drained "$JOB_INITIAL_INSTALL"; then
+                  echo "::error::Skipping Job recovery because Scheduler pause or execution drain could not be verified."
+                  return 0
+                fi
                 if gcloud run jobs update "${{ env.MAINTENANCE_JOB_NAME }}" \
                   --region "${{ env.GCP_REGION }}" \
                   --project "${{ steps.config.outputs.project_id }}" \
@@ -1502,6 +1425,7 @@ jobs:
                     --region "${{ env.GCP_REGION }}" \
                     --project "${{ steps.config.outputs.project_id }}" \
                     --format='json')" && \
+                  python3 scripts/deploy/verify-cloud-run.py local-secrets "${RESTORED_JOB_JSON}" &&
                   python3 - "${RESTORE_CMD_JSON}" "${RESTORED_JOB_JSON}" "${{ env.MAINTENANCE_JOB_NAME }}" <<'PY'
           import json, sys
           expected, doc, job_name = json.loads(sys.argv[1]), json.loads(sys.argv[2]), sys.argv[3]
@@ -1549,64 +1473,11 @@ jobs:
             fi
           }
 
-          # 0. Re-verify Scheduler PAUSED (or proven initial-install NOT_FOUND) and ALL Job executions drained
-          #    immediately BEFORE promoting traffic.
-          if [[ "${{ steps.config.outputs.run_dispatch_mode }}" == "cloud-tasks" ]]; then
-            PRE_PROM_SCHED_ERR="$(mktemp)"
-            if PRE_PROM_SCHED_JSON="$(gcloud scheduler jobs describe "${{ env.MAINTENANCE_SCHEDULER_JOB_NAME }}" \
-              --location="${{ env.GCP_REGION }}" \
-              --project="${{ steps.config.outputs.project_id }}" \
-              --format='json' 2>"${PRE_PROM_SCHED_ERR}")"; then
-              rm -f "${PRE_PROM_SCHED_ERR}"
-              if ! python3 - "${PRE_PROM_SCHED_JSON}" "${{ env.MAINTENANCE_SCHEDULER_JOB_NAME }}" <<'PY'
-          import json, sys
-          doc = json.loads(sys.argv[1])
-          if doc.get("state") != "PAUSED":
-              print(f"Cloud Scheduler {sys.argv[2]} is no longer PAUSED before traffic promotion (state={doc.get('state')!r}).", file=sys.stderr)
-              sys.exit(1)
-          PY
-              then
-                handle_promotion_failure
-                exit 1
-              fi
-            else
-              ERR_MSG="$(<"${PRE_PROM_SCHED_ERR}")"
-              rm -f "${PRE_PROM_SCHED_ERR}"
-              if [[ "$JOB_INITIAL_INSTALL" != "true" || ( "$ERR_MSG" != *"NOT_FOUND"* && "$ERR_MSG" != *"not found"* && "$ERR_MSG" != *"does not exist"* && "$ERR_MSG" != *"404"* ) ]]; then
-                echo "::error::Cloud Scheduler pause check failed before traffic promotion (initial_install=${JOB_INITIAL_INSTALL}): ${ERR_MSG}"
-                handle_promotion_failure
-                exit 1
-              fi
-            fi
-
-            if ! PRE_PROM_EXECS_JSON="$(gcloud run jobs executions list \
-              --job="${{ env.MAINTENANCE_JOB_NAME }}" \
-              --region="${{ env.GCP_REGION }}" \
-              --project="${{ steps.config.outputs.project_id }}" \
-              --format='json')" || \
-              ! python3 - "${PRE_PROM_EXECS_JSON}" "${{ env.MAINTENANCE_JOB_NAME }}" <<'PY'
-          import json, sys
-          execs = json.loads(sys.argv[1])
-          if not isinstance(execs, list):
-              sys.exit(1)
-          active = []
-          for ex in execs:
-              ename = (ex.get("metadata") or {}).get("name") or "<unknown>"
-              st = ex.get("status") or {}
-              running = int(st.get("runningCount") or 0)
-              comp_time = str(st.get("completionTime") or "").strip()
-              completed = [c for c in (st.get("conditions") or []) if c.get("type") == "Completed"]
-              comp_state = completed[0].get("status") if len(completed) == 1 else None
-              if running > 0 or not comp_time or comp_state not in ("True", "False"):
-                  active.append(f"{ename}(running={running},completed={comp_state})")
-          if active:
-              print(f"Active or undrained Maintenance Job execution(s) detected before traffic promotion: {active}", file=sys.stderr)
-              sys.exit(1)
-          PY
-            then
-              handle_promotion_failure
-              exit 1
-            fi
+          # 0. A failed pause/drain check permits observation only.
+          if [[ "${{ steps.config.outputs.run_dispatch_mode }}" == "cloud-tasks" ]] &&
+            ! check_maintenance_drained "$JOB_INITIAL_INSTALL"; then
+            handle_promotion_failure report-only
+            exit 1
           fi
 
           # 1. Promote traffic to the verified candidate revision BEFORE changing service-level --min.
@@ -1622,20 +1493,8 @@ jobs:
           if ! POST_TRAFFIC_JSON="$(gcloud run services describe "${{ env.SERVICE_NAME }}" \
             --region "${{ env.GCP_REGION }}" \
             --project "${{ steps.config.outputs.project_id }}" \
-            --format='json(status.traffic)')" || \
-            ! python3 -c '
-          import json, sys
-          rev = sys.argv[1]
-          traffic = json.loads(sys.argv[2]).get("status", {}).get("traffic")
-          if not isinstance(traffic, list) or not traffic:
-              print(f"Missing or empty post-promotion status.traffic: {sys.argv[2]}", file=sys.stderr)
-              sys.exit(1)
-          tagged = [t for t in traffic if t.get("tag")]
-          positive = [t for t in traffic if t.get("percent", 0) > 0]
-          if tagged or len(positive) != 1 or positive[0].get("revisionName") != rev or positive[0].get("percent") != 100:
-              print(f"Unexpected Cloud Run traffic or tag state for {rev}: {traffic}", file=sys.stderr)
-              sys.exit(1)
-          ' "${REV_NAME}" "${POST_TRAFFIC_JSON}"; then
+            --format='json')" ||
+            ! python3 scripts/deploy/verify-cloud-run.py converged "${POST_TRAFFIC_JSON}" "${REV_NAME}"; then
             handle_promotion_failure
             exit 1
           fi
@@ -1655,6 +1514,7 @@ jobs:
             --region "${{ env.GCP_REGION }}" \
             --project "${{ steps.config.outputs.project_id }}" \
             --format='json')" || \
+            ! python3 scripts/deploy/verify-cloud-run.py converged "${POST_SVC_JSON}" "${REV_NAME}" ||
             ! ACTIVE_REV_JSON="$(gcloud run revisions describe "${REV_NAME}" \
               --region "${{ env.GCP_REGION }}" \
               --project "${{ steps.config.outputs.project_id }}" \
@@ -1664,16 +1524,6 @@ jobs:
           rev, expected_min, expected_max = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
           doc = json.loads(sys.argv[4])
           rev_doc = json.loads(sys.argv[5])
-          traffic = (doc.get("status") or {}).get("traffic")
-          if not isinstance(traffic, list) or not traffic:
-              print(f"Missing or empty post-floor status.traffic: {sys.argv[4]}", file=sys.stderr)
-              sys.exit(1)
-          tagged = [t for t in traffic if t.get("tag")]
-          positive = [t for t in traffic if t.get("percent", 0) > 0]
-          if tagged or len(positive) != 1 or positive[0].get("revisionName") != rev or positive[0].get("percent") != 100:
-              print(f"Unexpected Cloud Run traffic or tag state after floor convergence for {rev}: {traffic}", file=sys.stderr)
-              sys.exit(1)
-
           def parse_scale(val):
               if val is None or str(val).strip() == "":
                   return 0
@@ -1712,33 +1562,9 @@ jobs:
             exit 1
           fi
 
-          # 5. Confirm Cloud Scheduler remains PAUSED (or proven initial-install NOT_FOUND) until verify.sh passes;
-          #    route any failure through handle_promotion_failure so live state is reconciled & recorded.
-          if [[ "${{ steps.config.outputs.run_dispatch_mode }}" == "cloud-tasks" ]]; then
-            POST_SCHED_ERR="$(mktemp)"
-            if POST_SCHED_JSON="$(gcloud scheduler jobs describe "${{ env.MAINTENANCE_SCHEDULER_JOB_NAME }}" \
-              --location="${{ env.GCP_REGION }}" \
-              --project="${{ steps.config.outputs.project_id }}" \
-              --format='json' 2>"${POST_SCHED_ERR}")"; then
-              rm -f "${POST_SCHED_ERR}"
-              if ! python3 - "${POST_SCHED_JSON}" "${{ env.MAINTENANCE_SCHEDULER_JOB_NAME }}" <<'PY'
-          import json, sys
-          doc = json.loads(sys.argv[1])
-          if doc.get("state") != "PAUSED":
-              print(f"Cloud Scheduler {sys.argv[2]} must remain PAUSED until verify.sh passes (got state={doc.get('state')!r}).", file=sys.stderr)
-              sys.exit(1)
-          PY
-              then
-                handle_promotion_failure
-                exit 1
-              fi
-            else
-              ERR_MSG="$(<"${POST_SCHED_ERR}")"
-              rm -f "${POST_SCHED_ERR}"
-              if [[ "$JOB_INITIAL_INSTALL" != "true" || ( "$ERR_MSG" != *"NOT_FOUND"* && "$ERR_MSG" != *"not found"* && "$ERR_MSG" != *"does not exist"* && "$ERR_MSG" != *"404"* ) ]]; then
-                echo "::error::Failed to re-verify Cloud Scheduler pause state (initial_install=${JOB_INITIAL_INSTALL}): ${ERR_MSG}"
-                handle_promotion_failure
-                exit 1
-              fi
-            fi
+          # 5. Record live state if Scheduler safety is lost after promotion.
+          if [[ "${{ steps.config.outputs.run_dispatch_mode }}" == "cloud-tasks" ]] &&
+            ! check_scheduler_paused "$JOB_INITIAL_INSTALL"; then
+            handle_promotion_failure report-only
+            exit 1
           fi

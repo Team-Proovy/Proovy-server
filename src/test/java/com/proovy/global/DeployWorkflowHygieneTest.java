@@ -203,7 +203,8 @@ class DeployWorkflowHygieneTest {
                 .contains("gcloud run jobs executions list")
                 .contains("job_initial_install")
                 .contains("latestCreatedExecution")
-                .contains("gcloud scheduler jobs describe")
+                .contains("source scripts/deploy/maintenance-gate.sh")
+                .contains("check_maintenance_drained")
                 .contains("obs_gen == gen")
                 .contains("is_only_rev(spec_traffic")
                 .contains("FAILED_UNRECOVERED_KEEP_SCHEDULER_PAUSED")
@@ -212,6 +213,10 @@ class DeployWorkflowHygieneTest {
                 .contains("FORBIDDEN because prev_job_schema_compatible != true")
                 .contains("restored_and_verified_previous_template")
                 .doesNotContain("json(template.template.containers)");
+
+        assertThat(Files.readString(Path.of("scripts/deploy/maintenance-gate.sh")))
+                .contains("gcloud scheduler jobs describe")
+                .contains("gcloud run jobs executions list");
     }
 
     @Test
