@@ -283,36 +283,48 @@ class ServerBrainIntegrationTest {
     // V4 — 결과 분류별 canonical 결과·순사용량
     // ==================================================================
 
-    record Outcome(String scenario, List<String> tasks, String terminal, String status, String disposition,
-                   String failureCode, long netUsage, String firstBlock) {
+    record Outcome(String scenario, List<String> tasks, String text, String terminal, String status,
+                   String disposition, String failureCode, long netUsage, String firstBlock) {
     }
 
     @Test
     @DisplayName("V4: 정상·check·미검증·clarification·unsupported_only·혼합·자료 부재(scripted)·최종 실패의 결과와 순사용량")
     void outcomeMatrixMatchesCanonicalResultsAndNetUsagePolicy() throws Exception {
+        String equation = "x^2 - 5x + 6 = 0";
+        String inlineSubmission = equation + "\n제출 풀이: (x - 2)(x - 3) = 0이므로 x = 2 또는 x = 3.";
         List<Outcome> matrix = List.of(
-                new Outcome("default", List.of("solve"), "run.completed", "COMPLETED", "substantive", null, 1, "solution"),
-                new Outcome("default", List.of("check"), "run.completed", "COMPLETED", "substantive", null, 1, "check"),
-                new Outcome("inconclusive", List.of(), "run.completed", "COMPLETED", "substantive", null, 1, "solution"),
-                new Outcome("clarification", List.of(), "run.completed", "COMPLETED", "clarification_only", null, 0,
-                        "rich_text"),
-                new Outcome("unsupported_only", List.of(), "run.completed", "COMPLETED", "unsupported_only", null, 0,
-                        "rich_text"),
-                new Outcome("mixed", List.of(), "run.completed", "COMPLETED", "substantive", null, 1, "solution"),
-                new Outcome("no_match_notice", List.of(), "run.completed", "COMPLETED", "substantive", null, 1,
-                        "rich_text"),
-                new Outcome("verification_failed", List.of(), "run.failed", "FAILED", null, "verification_failed", 0,
-                        null),
-                new Outcome("infrastructure_failure", List.of(), "run.failed", "FAILED", null, "provider_error", 0,
-                        null));
+                new Outcome("default", List.of("solve"), equation, "run.completed", "COMPLETED",
+                        "substantive", null, 1, "solution"),
+                new Outcome("default", List.of("check"), equation, "run.completed", "COMPLETED",
+                        "clarification_only", null, 0, "rich_text"),
+                // The pinned Brain testkit uses Core v2, which declines user-solution checks even with inline work.
+                new Outcome("default", List.of("check"), inlineSubmission, "run.completed", "COMPLETED",
+                        "clarification_only", null, 0, "rich_text"),
+                new Outcome("default", List.of("solve", "check"), inlineSubmission, "run.completed", "COMPLETED",
+                        "substantive", null, 1, "solution"),
+                new Outcome("inconclusive", List.of(), equation, "run.completed", "COMPLETED",
+                        "substantive", null, 1, "solution"),
+                new Outcome("clarification", List.of(), equation, "run.completed", "COMPLETED",
+                        "clarification_only", null, 0, "rich_text"),
+                new Outcome("unsupported_only", List.of(), equation, "run.completed", "COMPLETED",
+                        "unsupported_only", null, 0, "rich_text"),
+                new Outcome("mixed", List.of(), equation, "run.completed", "COMPLETED",
+                        "substantive", null, 1, "solution"),
+                new Outcome("no_match_notice", List.of(), equation, "run.completed", "COMPLETED",
+                        "substantive", null, 1, "rich_text"),
+                new Outcome("verification_failed", List.of(), equation, "run.failed", "FAILED",
+                        null, "verification_failed", 0, null),
+                new Outcome("infrastructure_failure", List.of(), equation, "run.failed", "FAILED",
+                        null, "provider_error", 0, null));
         for (Outcome expected : matrix) {
             User user = newUser();
             String requestId = requestId();
             brain.plan(requestId, expected.scenario, null);
 
-            Run run = post(user, body(requestId, null, "x^2 - 5x + 6 = 0", expected.tasks.toArray(String[]::new)));
+            Run run = post(user, body(requestId, null, expected.text, expected.tasks.toArray(String[]::new)));
 
-            String label = expected.scenario + expected.tasks;
+            String label = expected.scenario + expected.tasks
+                    + (expected.text.equals(inlineSubmission) ? " with inline submission" : "");
             assertThat(run.types()).as(label).endsWith(expected.terminal);
             awaitStatus(run.runId, expected.status);
             Map<String, Object> row = row(run.runId);
@@ -324,6 +336,9 @@ class ServerBrainIntegrationTest {
             assertThat(brain.executions(requestId)).as(label).hasSize(1);
             if (expected.firstBlock != null) {
                 assertThat(responsePages(row)).as(label).contains("\"" + expected.firstBlock + "\"");
+            }
+            if (expected.tasks.contains("check")) {
+                assertThat(responsePages(row)).as(label).contains("지원하지 않아");
             }
             if (expected.scenario.equals("inconclusive")) {
                 assertThat(count("SELECT count(*) FROM verified_solutions WHERE source_run_id = ?", run.runId))
