@@ -140,6 +140,17 @@ proovy:
       brain-capacity:
         instances: ${BRAIN_MAX_INSTANCES:3}
         per-instance: ${BRAIN_MAX_CONCURRENT_RUNS:4}
+  # Note Asset PDF 색인 전용 워커 (task 2.25). 풀이 슬롯(proovy.run.coordinator)과 완전히 분리된다.
+  index:
+    extraction-version: ${INDEX_EXTRACTION_VERSION:pdf-index-v1}
+    worker-enabled: ${INDEX_WORKER_ENABLED:false}
+    max-concurrent-jobs: ${INDEX_MAX_CONCURRENT_JOBS:2}
+    text-batch-size: ${INDEX_TEXT_BATCH_SIZE:20}
+    scan-batch-size: ${INDEX_SCAN_BATCH_SIZE:5}
+    lease-ttl: ${INDEX_LEASE_TTL:90s}
+    poll-interval: ${INDEX_POLL_INTERVAL:2s}
+    grant-ttl-minutes: ${INDEX_GRANT_TTL_MINUTES:5}
+    max-batch-retries: ${INDEX_MAX_BATCH_RETRIES:3}
 
 # ===============================
 # OpenRouter API (Gemini 2.5 Flash 경유)

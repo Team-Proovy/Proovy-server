@@ -256,7 +256,7 @@ public class RunSnapshotFactory {
                         row.fileName(),
                         row.sha256(),
                         row.pageCount(),
-                        mapIndexStatus(row.ocrStatus()),
+                        mapIndexStatus(row.indexJobStatus()),
                         null));
             } catch (InternalRunContractViolation e) {
                 log.warn("active note PDF {} omitted from run snapshot: not representable ({})",
@@ -266,9 +266,17 @@ public class RunSnapshotFactory {
         return pdfs;
     }
 
-    private static NoteAssetIndexStatus mapIndexStatus(String ocrStatus) {
-        // 2.25 문제 번호 색인 상태 소스가 연결되기 전까지 썸네일/OCR 상태를 READY로 승격하지 않는다.
-        return NoteAssetIndexStatus.NOT_INDEXED;
+    private static NoteAssetIndexStatus mapIndexStatus(String indexJobStatus) {
+        if (indexJobStatus == null || indexJobStatus.isBlank()) {
+            return NoteAssetIndexStatus.NOT_INDEXED;
+        }
+        return switch (indexJobStatus.trim()) {
+            case "PENDING", "RUNNING", "INDEXING" -> NoteAssetIndexStatus.INDEXING;
+            case "READY" -> NoteAssetIndexStatus.READY;
+            case "READY_WITH_LIMITATIONS" -> NoteAssetIndexStatus.READY_WITH_LIMITATIONS;
+            case "FAILED" -> NoteAssetIndexStatus.FAILED;
+            default -> NoteAssetIndexStatus.NOT_INDEXED;
+        };
     }
 
     private void requireCurrentAttachments(List<UUID> requested, List<CurrentAttachment> resolved) {

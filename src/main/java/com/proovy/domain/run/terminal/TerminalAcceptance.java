@@ -241,6 +241,9 @@ public final class TerminalAcceptance {
         if ((disposition == ResponseDisposition.CLARIFICATION_ONLY) != (payload.clarificationReason() != null)) {
             throw disposition("only clarification carries a clarification reason");
         }
+        if (payload.clarificationCandidates() != null && disposition != ResponseDisposition.CLARIFICATION_ONLY) {
+            throw disposition("only clarification carries clarification candidates");
+        }
         if (disposition == ResponseDisposition.SUBSTANTIVE) {
             return;
         }
@@ -516,7 +519,28 @@ public final class TerminalAcceptance {
                 tree(payload.summaries().stream().map(Summary::toMap).toList()), solutions, payload.model(),
                 payload.tier().name().toLowerCase(Locale.ROOT),
                 new TerminalRecheck(recheckAssets, referenced, List.copyOf(revisions.values())),
-                payload.extension());
+                payload.extension(),
+                browserClarificationCandidates(payload.clarificationCandidates()));
+    }
+
+    private static JsonNode browserClarificationCandidates(List<TerminalModel.ClarificationCandidate> candidates) {
+        if (candidates == null || candidates.isEmpty()) {
+            return null;
+        }
+        var array = com.fasterxml.jackson.databind.node.JsonNodeFactory.instance.arrayNode();
+        for (TerminalModel.ClarificationCandidate candidate : candidates) {
+            var item = array.addObject();
+            item.put("assetId", candidate.assetId());
+            item.put("fileName", candidate.fileName());
+            item.put("pageNumber", candidate.pageNumber());
+            if (candidate.unitTitle() == null) {
+                item.putNull("unitTitle");
+            } else {
+                item.put("unitTitle", candidate.unitTitle());
+            }
+            item.put("problemNumber", candidate.problemNumber());
+        }
+        return array;
     }
 
     /** Brain {@code derive_plain_text}: page title과 block body(render)만, 빈 부분은 건너뛰고 두 줄바꿈으로 잇는다. */

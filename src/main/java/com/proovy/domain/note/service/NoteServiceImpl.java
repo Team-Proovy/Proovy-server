@@ -4,6 +4,8 @@ import com.proovy.domain.asset.entity.Asset;
 import com.proovy.domain.asset.entity.AssetPurpose;
 import com.proovy.domain.asset.entity.AssetStatus;
 import com.proovy.domain.asset.entity.FileCategory;
+import com.proovy.domain.asset.index.AssetIndexCoordinationService;
+import com.proovy.domain.asset.index.AssetIndexStatusView;
 import com.proovy.domain.asset.repository.AssetRepository;
 import com.proovy.domain.asset.service.StorageCleanupOutboxService;
 import com.proovy.domain.conversation.entity.ChatMessage;
@@ -56,6 +58,7 @@ public class NoteServiceImpl implements NoteService {
     private final GcsService s3Service;
     private final GeminiClient geminiClient;
     private final StorageCleanupOutboxService storageCleanupOutboxService;
+    private final AssetIndexCoordinationService assetIndexCoordinationService;
 
     private static final ZoneId SERVICE_ZONE = ZoneId.of("Asia/Seoul");
 
@@ -377,6 +380,9 @@ public class NoteServiceImpl implements NoteService {
         List<StorageCleanupOutboxService.CleanupTarget> cleanupTargets =
                 storageCleanupOutboxService.collectTargets(assets);
 
+        // 3.5. Note 삭제 시 진행 중인 Note Asset PDF 색인 job 취소 + Brain revoke 영속 outbox 적재
+        assetIndexCoordinationService.cancelAndScheduleRevokeInCurrentTx(assets, "asset_deleted");
+
         // 4. Note 삭제: 메시지·run·event·asset·attachment·solution은 DB FK cascade로 함께 정리된다.
         // TODO(S13): Active Run 취소·DELETING 상태·Brain cleanup ack 경로로 교체
         noteRepository.delete(note);
@@ -439,18 +445,26 @@ public class NoteServiceImpl implements NoteService {
                 .toList();
 
         // 12. 자산 정보 DTO 생성
+        Map<Long, AssetIndexStatusView> indexStatuses = assetIndexCoordinationService.getStatusesForAssets(noteAssets);
         List<NoteDetailResponse.AssetInfo> assetInfos = noteAssets.stream()
                 .map(asset -> {
                     String thumbnailUrl = asset.getThumbnailObjectKey() != null
                             ? s3Service.getThumbnailUrl(asset.getThumbnailObjectKey())
                             : null;
                     FileCategory category = FileCategory.fromMimeType(asset.getMimeType());
+                    AssetIndexStatusView idx = indexStatuses.get(asset.getId());
+                    Integer totalPages = (idx != null && idx.totalPages() != null)
+                            ? idx.totalPages()
+                            : asset.getPageCount();
 
                     return NoteDetailResponse.AssetInfo.builder()
                             .assetId(asset.getId())
                             .fileName(asset.getFileName())
                             .fileType(category.getValue().toUpperCase())
                             .fileSize(asset.getFileSize())
+                            .indexStatus(idx != null ? idx.statusWireValue() : null)
+                            .indexedPages(idx != null ? idx.indexedPages() : null)
+                            .totalPages(totalPages)
                             .ocrStatus(asset.getOcrStatus() != null ? asset.getOcrStatus().name().toLowerCase() : "pending")
                             .thumbnailUrl(thumbnailUrl)
                             .createdAt(asset.getCreatedAt())
@@ -575,14 +589,22 @@ public class NoteServiceImpl implements NoteService {
         }
 
         // 3. 보관함(NOTE_ASSET) 자산 정보 DTO 생성 (실패 업로드 정리 추적 행 및 TURN_ATTACHMENT 제외)
-        List<AssetListResponse.AssetInfo> assetInfos = assets.stream()
+        List<Asset> visibleAssets = assets.stream()
                 .filter(asset -> asset.getStatus() != AssetStatus.FAILED)
                 .filter(asset -> asset.getPurpose() == AssetPurpose.NOTE_ASSET)
+                .toList();
+        Map<Long, AssetIndexStatusView> indexStatuses = assetIndexCoordinationService.getStatusesForAssets(visibleAssets);
+
+        List<AssetListResponse.AssetInfo> assetInfos = visibleAssets.stream()
                 .map(asset -> {
                     String thumbnailUrl = asset.getThumbnailObjectKey() != null
                             ? s3Service.getThumbnailUrl(asset.getThumbnailObjectKey())
                             : null;
                     FileCategory category = FileCategory.fromMimeType(asset.getMimeType());
+                    AssetIndexStatusView idx = indexStatuses.get(asset.getId());
+                    Integer totalPages = (idx != null && idx.totalPages() != null)
+                            ? idx.totalPages()
+                            : asset.getPageCount();
 
                     return AssetListResponse.AssetInfo.builder()
                             .assetId(asset.getId())
@@ -591,6 +613,9 @@ public class NoteServiceImpl implements NoteService {
                             .mimeType(asset.getMimeType())
                             .fileType(category.getValue().toUpperCase())
                             .source(asset.getSource().name().toUpperCase())
+                            .indexStatus(idx != null ? idx.statusWireValue() : null)
+                            .indexedPages(idx != null ? idx.indexedPages() : null)
+                            .totalPages(totalPages)
                             .ocrStatus(asset.getOcrStatus() != null ? asset.getOcrStatus().name().toLowerCase() : "pending")
                             .thumbnailUrl(thumbnailUrl)
                             .createdAt(asset.getCreatedAt())

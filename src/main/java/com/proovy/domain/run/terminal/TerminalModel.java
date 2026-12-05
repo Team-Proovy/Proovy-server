@@ -583,15 +583,80 @@ final class TerminalModel {
         }
     }
 
+    record ClarificationCandidate(String assetId, String fileName, int pageNumber, String unitTitle,
+            String problemNumber) {
+
+        private static final int MAX_CANDIDATES = 20;
+        private static final int MAX_PAGE = 1000;
+
+        static List<ClarificationCandidate> parseOptionalList(StrictJson parent) {
+            List<JsonNode> nodes = parent.nullableArray("clarification_candidates", MAX_CANDIDATES);
+            if (nodes == null) {
+                return null;
+            }
+            if (nodes.isEmpty()) {
+                throw StrictJson.malformed(parent.path("clarification_candidates"),
+                        "clarification_candidates must not be empty");
+            }
+            List<ClarificationCandidate> candidates = new ArrayList<>(nodes.size());
+            Set<String> seen = new java.util.LinkedHashSet<>();
+            for (int i = 0; i < nodes.size(); i++) {
+                String path = parent.path("clarification_candidates") + "[" + i + "]";
+                ClarificationCandidate candidate = parse(nodes.get(i), path);
+                String dedupKey = candidate.assetId() + "\u0000" + candidate.pageNumber() + "\u0000"
+                        + candidate.problemNumber();
+                if (!seen.add(dedupKey)) {
+                    throw StrictJson.malformed(path, "duplicate clarification candidate");
+                }
+                candidates.add(candidate);
+            }
+            return List.copyOf(candidates);
+        }
+
+        private static ClarificationCandidate parse(JsonNode node, String path) {
+            StrictJson json = StrictJson.object(node, path,
+                    Set.of("asset_id", "file_name", "page_number", "unit_title", "problem_number"));
+            String assetId = json.id("asset_id", StrictJson.OPAQUE_ID);
+            String fileName = json.string("file_name", 1, 255);
+            if (hasControlChars(fileName) || fileName.contains("[[") || fileName.contains("]]")) {
+                throw StrictJson.malformed(json.path("file_name"), "invalid file_name");
+            }
+            int pageNumber = json.strictInt("page_number", 1);
+            if (pageNumber > MAX_PAGE) {
+                throw StrictJson.malformed(json.path("page_number"), "exceeds maximum page");
+            }
+            String unitTitle = json.optionalString("unit_title", 1, 200);
+            if (unitTitle != null && (hasControlChars(unitTitle) || unitTitle.contains("[[") || unitTitle.contains("]]"))) {
+                throw StrictJson.malformed(json.path("unit_title"), "invalid unit_title");
+            }
+            String problemNumber = json.string("problem_number", 1, 32);
+            if (hasControlChars(problemNumber)) {
+                throw StrictJson.malformed(json.path("problem_number"), "invalid problem_number");
+            }
+            return new ClarificationCandidate(assetId, fileName, pageNumber, unitTitle, problemNumber);
+        }
+
+        private static boolean hasControlChars(String value) {
+            for (int i = 0; i < value.length(); i++) {
+                char c = value.charAt(i);
+                if (c <= 0x1F || (c >= 0x7F && c <= 0x9F)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+    }
+
     record Completed(ResponseDisposition disposition, ClarificationReason clarificationReason, Response response,
             List<Artifact> artifacts, List<Existing> existing, List<Selected> selected, String model, Tier tier,
-            List<Summary> summaries, List<Label> labels, CompletionExtension extension) {
+            List<Summary> summaries, List<Label> labels, CompletionExtension extension,
+            List<ClarificationCandidate> clarificationCandidates) {
 
         static Completed parse(JsonNode node) {
             StrictJson json = StrictJson.object(node, "payload", Set.of("response_disposition", "clarification_reason",
                     "assistant_response", "verified_solutions", "existing_solution_references",
                     "selected_page_provenance", "model", "tier", "verification_summary", "source_labels",
-                    "response_kind", "assurance_scope", "solution_checks"));
+                    "response_kind", "assurance_scope", "solution_checks", "clarification_candidates"));
             List<Existing> existing = null;
             List<JsonNode> existingNodes = json.nullableArray("existing_solution_references", MAX_ARTIFACTS);
             if (existingNodes != null) {
@@ -614,7 +679,8 @@ final class TerminalModel {
                     model, json.enumValue("tier", Tier.class),
                     items(json, "verification_summary", MAX_ARTIFACTS, Summary::parse),
                     items(json, "source_labels", MAX_SOURCE_REFERENCES, Label::parse),
-                    CompletionExtension.parse(node));
+                    CompletionExtension.parse(node),
+                    ClarificationCandidate.parseOptionalList(json));
         }
 
         List<Existing> existingOrEmpty() {

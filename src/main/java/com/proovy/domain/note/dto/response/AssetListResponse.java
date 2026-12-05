@@ -43,7 +43,16 @@ public class AssetListResponse {
         @Schema(description = "파일 출처 (UPLOAD: 사용자 업로드, GENERATED: AI 생성)", example = "UPLOAD")
         private String source;
 
-        @Schema(description = "OCR 처리 상태 (PENDING, PROCESSING, COMPLETED, FAILED)", example = "COMPLETED")
+        @Schema(description = "색인 상태 (NOTE_ASSET PDF 전용: NOT_INDEXED, INDEXING, READY, READY_WITH_LIMITATIONS, FAILED)", example = "READY")
+        private String indexStatus;
+
+        @Schema(description = "색인 완료된 유효 페이지 수 (NOTE_ASSET PDF 전용)", example = "100")
+        private Integer indexedPages;
+
+        @Schema(description = "총 페이지 수 (PDF인 경우)", example = "100")
+        private Integer totalPages;
+
+        @Schema(description = "OCR 처리 상태 (구형 호환 필드, indexStatus로 대체)", example = "COMPLETED")
         private String ocrStatus;
 
         @Schema(description = "썸네일 URL (없으면 null)", example = "https://s3.amazonaws.com/proovy/thumbnails/asset_1.png")

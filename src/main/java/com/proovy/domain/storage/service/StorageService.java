@@ -3,6 +3,8 @@ package com.proovy.domain.storage.service;
 import com.proovy.domain.asset.entity.Asset;
 import com.proovy.domain.asset.entity.AssetPurpose;
 import com.proovy.domain.asset.entity.AssetStatus;
+import com.proovy.domain.asset.index.AssetIndexCoordinationService;
+import com.proovy.domain.asset.index.AssetIndexStatusView;
 import com.proovy.domain.asset.repository.AssetRepository;
 import com.proovy.domain.asset.service.StorageCleanupOutboxService;
 import com.proovy.domain.note.entity.Note;
@@ -49,6 +51,7 @@ public class StorageService {
     private final GcsService s3Service;
     private final RunAssetDeletionGuard runAssetDeletionGuard;
     private final StorageCleanupOutboxService storageCleanupOutboxService;
+    private final AssetIndexCoordinationService assetIndexCoordinationService;
 
     @PersistenceContext
     private EntityManager entityManager;
@@ -94,6 +97,9 @@ public class StorageService {
         long totalFileSize = freshAssets.stream()
                 .mapToLong(Asset::getFileSize)
                 .sum();
+
+        // 진행 중인 Note Asset PDF 색인 job 취소 + Brain revoke 영속 outbox 적재
+        assetIndexCoordinationService.cancelAndScheduleRevokeInCurrentTx(freshAssets, "asset_deleted");
 
         // DB에서 자산 삭제
         assetRepository.deleteAllInBatch(freshAssets);
@@ -146,6 +152,8 @@ public class StorageService {
                 .filter(asset -> asset.getPurpose() == AssetPurpose.NOTE_ASSET)
                 .toList();
 
+        Map<Long, AssetIndexStatusView> indexStatuses = assetIndexCoordinationService.getStatusesForAssets(allAssets);
+
         // 노트별 자산 그룹화
         Map<Long, List<Asset>> assetsByNoteId = allAssets.stream()
                 .collect(Collectors.groupingBy(Asset::getNoteId));
@@ -173,7 +181,7 @@ public class StorageService {
                                     asset.getFileName().toLowerCase().contains(lowerKeyword))
                             .map(asset -> {
                                 String thumbnailUrl = s3Service.getThumbnailUrl(asset.getThumbnailObjectKey());
-                                return AssetSummaryDto.of(asset, thumbnailUrl);
+                                return AssetSummaryDto.of(asset, thumbnailUrl, indexStatuses.get(asset.getId()));
                             })
                             .toList();
 

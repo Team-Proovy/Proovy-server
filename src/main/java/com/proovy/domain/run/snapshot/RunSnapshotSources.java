@@ -65,6 +65,16 @@ public interface RunSnapshotSources {
     record CorpusAsset(long assetId, int contentVersion) {
     }
 
-    record ActiveNotePdfRow(long assetId, String fileName, String sha256, Integer pageCount, String ocrStatus) {
+    record ActiveNotePdfRow(
+            long assetId,
+            String fileName,
+            String sha256,
+            Integer pageCount,
+            String ocrStatus,
+            String indexJobStatus) {
+
+        public ActiveNotePdfRow(long assetId, String fileName, String sha256, Integer pageCount, String ocrStatus) {
+            this(assetId, fileName, sha256, pageCount, ocrStatus, null);
+        }
     }
 }

@@ -4,6 +4,7 @@ import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.NullNode;
+import com.proovy.domain.asset.index.AssetIndexProperties;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.Collection;
@@ -11,6 +12,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
 import org.springframework.stereotype.Repository;
 
@@ -25,9 +27,18 @@ public class JdbcRunSnapshotSources implements RunSnapshotSources {
     private static final ObjectMapper JSON = new ObjectMapper();
 
     private final NamedParameterJdbcTemplate jdbc;
+    private final String extractionVersion;
 
     public JdbcRunSnapshotSources(NamedParameterJdbcTemplate jdbc) {
+        this(jdbc, AssetIndexProperties.defaults());
+    }
+
+    @Autowired
+    public JdbcRunSnapshotSources(NamedParameterJdbcTemplate jdbc, AssetIndexProperties indexProperties) {
         this.jdbc = jdbc;
+        this.extractionVersion = indexProperties != null
+                ? indexProperties.extractionVersion()
+                : AssetIndexProperties.defaults().extractionVersion();
     }
 
     @Override
@@ -119,20 +130,32 @@ public class JdbcRunSnapshotSources implements RunSnapshotSources {
             return List.of();
         }
         return jdbc.query("""
-                SELECT id, file_name, sha256, page_count, ocr_status
-                FROM assets
-                WHERE note_id = :noteId
-                  AND status = 'ACTIVE'
-                  AND purpose = 'NOTE_ASSET'
-                  AND mime_type = 'application/pdf'
-                ORDER BY id
+                SELECT a.id, a.file_name, a.sha256, a.page_count, a.ocr_status,
+                       idx.status AS index_job_status
+                FROM assets a
+                LEFT JOIN LATERAL (
+                    SELECT j.status
+                    FROM asset_index_jobs j
+                    WHERE j.asset_id = a.id
+                      AND j.sha256 = a.sha256
+                      AND j.extraction_version = :extractionVersion
+                    ORDER BY j.created_at DESC, j.job_id DESC
+                    LIMIT 1
+                ) idx ON true
+                WHERE a.note_id = :noteId
+                  AND a.status = 'ACTIVE'
+                  AND a.purpose = 'NOTE_ASSET'
+                  AND a.mime_type = 'application/pdf'
+                ORDER BY a.id
                 LIMIT :limit
-                """, Map.of("noteId", noteId, "limit", limit), (rs, i) -> new ActiveNotePdfRow(
-                rs.getLong("id"),
-                rs.getString("file_name"),
-                rs.getString("sha256"),
-                (Integer) rs.getObject("page_count"),
-                rs.getString("ocr_status")));
+                """, Map.of("noteId", noteId, "limit", limit, "extractionVersion", extractionVersion),
+                (rs, i) -> new ActiveNotePdfRow(
+                        rs.getLong("id"),
+                        rs.getString("file_name"),
+                        rs.getString("sha256"),
+                        (Integer) rs.getObject("page_count"),
+                        rs.getString("ocr_status"),
+                        rs.getString("index_job_status")));
     }
 
     /** claims JSONB. 읽을 수 없으면 빈 값으로 두고 원인(solution ID만)을 남긴다 — 그 solution은 참조에서 빠진다. */

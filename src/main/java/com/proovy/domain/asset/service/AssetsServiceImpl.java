@@ -8,6 +8,8 @@ import com.proovy.domain.asset.dto.response.UploadUrlResponse;
 import com.proovy.domain.asset.entity.Asset;
 import com.proovy.domain.asset.entity.AssetPurpose;
 import com.proovy.domain.asset.entity.AssetStatus;
+import com.proovy.domain.asset.index.AssetIndexCoordinationService;
+import com.proovy.domain.asset.index.AssetIndexStatusView;
 import com.proovy.domain.asset.repository.AssetRepository;
 import com.proovy.domain.note.entity.Note;
 import com.proovy.domain.note.repository.NoteRepository;
@@ -73,6 +75,14 @@ public class AssetsServiceImpl implements AssetsService {
      */
     private AssetsService getSelf() {
         return applicationContext.getBean(AssetsService.class);
+    }
+
+    private AssetIndexCoordinationService getAssetIndexCoordinationService() {
+        if (applicationContext == null) {
+            return null;
+        }
+        var provider = applicationContext.getBeanProvider(AssetIndexCoordinationService.class);
+        return provider != null ? provider.getIfAvailable() : null;
     }
 
     @Override
@@ -507,6 +517,14 @@ public class AssetsServiceImpl implements AssetsService {
                     savedAssetId, thumbnailS3Key);
         }
 
+        // NOTE_ASSET PDF 확정 업로드에는 동일 트랜잭션 안에서 영속 색인 job을 등록한다.
+        // TURN_ATTACHMENT와 이미지에는 색인 job을 만들지 않는다.
+        AssetIndexStatusView indexStatusView = null;
+        AssetIndexCoordinationService indexCoordination = getAssetIndexCoordinationService();
+        if (indexCoordination != null) {
+            indexStatusView = indexCoordination.enqueueOnConfirmInCurrentTx(asset);
+        }
+
         // TURN_ATTACHMENT 확정 업로드에는 불투명 UUID attachmentId를 발급한다.
         String attachmentId = null;
         if (asset.getPurpose() == AssetPurpose.TURN_ATTACHMENT) {
@@ -537,15 +555,16 @@ public class AssetsServiceImpl implements AssetsService {
             attemptActiveStagingCleanup(savedAssetId, stagingS3Key, stagingGeneration);
         }
 
-        log.info("[Asset] 업로드 확인 완료 - assetId: {}, userId: {}, ocrStatus: {}",
-                assetId, userId, asset.getOcrStatus());
+        log.info("[Asset] 업로드 확인 완료 - assetId: {}, userId: {}, ocrStatus: {}, indexStatus: {}",
+                assetId, userId, asset.getOcrStatus(),
+                indexStatusView != null ? indexStatusView.statusWireValue() : "none");
 
         // 썸네일 URL 생성 (있는 경우)
         String thumbnailUrl = asset.getThumbnailObjectKey() != null
                 ? s3Service.getThumbnailUrl(asset.getThumbnailObjectKey())
                 : null;
 
-        return AssetDetailResponse.from(asset, thumbnailUrl, attachmentId);
+        return AssetDetailResponse.from(asset, thumbnailUrl, attachmentId, indexStatusView);
     }
 
     @Override
@@ -576,7 +595,12 @@ public class AssetsServiceImpl implements AssetsService {
             }
         }
 
-        return AssetDetailResponse.from(asset, thumbnailUrl, attachmentId);
+        AssetIndexCoordinationService indexCoordination = getAssetIndexCoordinationService();
+        AssetIndexStatusView indexStatusView = indexCoordination != null
+                ? indexCoordination.getStatusForAsset(asset)
+                : null;
+
+        return AssetDetailResponse.from(asset, thumbnailUrl, attachmentId, indexStatusView);
     }
 
     @Override
@@ -603,6 +627,12 @@ public class AssetsServiceImpl implements AssetsService {
 
         List<StorageCleanupOutboxService.CleanupTarget> cleanupTargets =
                 storageCleanupOutboxService.collectTargets(List.of(freshAsset));
+
+        // 2.5. Note Asset PDF 삭제 시 진행 중인 색인 job 즉시 취소 + Brain revoke 영속 outbox 적재
+        AssetIndexCoordinationService indexCoordination = getAssetIndexCoordinationService();
+        if (indexCoordination != null) {
+            indexCoordination.cancelAndScheduleRevokeInCurrentTx(List.of(freshAsset), "asset_deleted");
+        }
 
         // 3. DB Asset 레코드 삭제 (먼저 수행)
         assetRepository.delete(freshAsset);
