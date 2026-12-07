@@ -141,6 +141,9 @@ public record InternalRunFingerprint(String canonical, String sha256) {
                         pdfDoc.put("sha256", pdf.sha256());
                         pdfDoc.put("page_count", pdf.pageCount());
                         pdfDoc.put("index_status", pdf.indexStatus().wireValue());
+                        if (pdf.indexJobId() != null) {
+                            pdfDoc.put("index_job_id", pdf.indexJobId());
+                        }
                         return pdfDoc;
                     })
                     .toList());

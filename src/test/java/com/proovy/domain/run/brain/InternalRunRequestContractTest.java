@@ -256,6 +256,58 @@ class InternalRunRequestContractTest {
         });
     }
 
+    @Test
+    void activeNotePdfIndexJobIdFingerprintMatchesBrainCanonicalHashes() {
+        // Cross-language canonical SHA-256 parity with proovy_brain.contracts.internal_run_fingerprint
+        // (computed directly from Brain wave5-26 over pinned fingerprint/base.json).
+        ObjectNode baseNode = (ObjectNode) load("fingerprint/base.json").get("request").deepCopy();
+
+        InternalRunRequest legacy = InternalRunWire.read(baseNode.deepCopy(), InternalRunRequest.class);
+        assertThat(legacy.fingerprint().sha256())
+                .isEqualTo("ffdab4450529177f156f533aec051dbaad13f164e2f65ee9648ce75ef3d68749");
+
+        ObjectNode absentPinNode = withActivePdf(baseNode, null, "https://storage.googleapis.com/proovy/a.pdf?sig=1");
+        InternalRunRequest absentPin = InternalRunWire.read(absentPinNode, InternalRunRequest.class);
+        assertThat(absentPin.fingerprint().sha256())
+                .isEqualTo("6212d5e959d6eb2e080ff048761eff394ea9f704ca8894c49fff68a5d3c10611");
+
+        ObjectNode pinANode = withActivePdf(
+                baseNode, "11111111-1111-4111-8111-111111111111", "https://storage.googleapis.com/proovy/a.pdf?sig=1");
+        InternalRunRequest pinA = InternalRunWire.read(pinANode, InternalRunRequest.class);
+        assertThat(pinA.fingerprint().sha256())
+                .isEqualTo("8a25211fec033b410d9b13f0093662b5721a86441c94773e9e0113bc9191afb3");
+
+        ObjectNode pinARotatedNode = withActivePdf(
+                baseNode, "11111111-1111-4111-8111-111111111111", "https://storage.googleapis.com/proovy/a.pdf?sig=2");
+        InternalRunRequest pinARotated = InternalRunWire.read(pinARotatedNode, InternalRunRequest.class);
+        assertThat(pinARotated.fingerprint().sha256()).isEqualTo(pinA.fingerprint().sha256());
+
+        ObjectNode pinBNode = withActivePdf(
+                baseNode, "22222222-2222-4222-8222-222222222222", "https://storage.googleapis.com/proovy/a.pdf?sig=1");
+        InternalRunRequest pinB = InternalRunWire.read(pinBNode, InternalRunRequest.class);
+        assertThat(pinB.fingerprint().sha256())
+                .isEqualTo("6ee79217b0119705898c0c7385bad0c6fece0f5659e4b63ef91ebcbab67c26a6");
+
+        assertThat(pinA.fingerprint().sha256())
+                .isNotEqualTo(absentPin.fingerprint().sha256())
+                .isNotEqualTo(pinB.fingerprint().sha256());
+    }
+
+    private static ObjectNode withActivePdf(ObjectNode base, String indexJobId, String readUrl) {
+        ObjectNode copy = base.deepCopy();
+        ObjectNode pdf = copy.putArray("active_note_pdfs").addObject()
+                .put("asset_id", "3001")
+                .put("file_name", "calculus.pdf")
+                .put("sha256", "a".repeat(64))
+                .put("page_count", 12)
+                .put("index_status", "READY")
+                .put("read_url", readUrl);
+        if (indexJobId != null) {
+            pdf.put("index_job_id", indexJobId);
+        }
+        return copy;
+    }
+
     private static void assertRejected(java.util.function.Consumer<ObjectNode> mutation) {
         ObjectNode request = (ObjectNode) load("requests/full.json").deepCopy();
         mutation.accept(request);
