@@ -590,14 +590,10 @@ final class TerminalModel {
         private static final int MAX_PAGE = 1000;
 
         static List<ClarificationCandidate> parseOptionalList(StrictJson parent) {
-            List<JsonNode> nodes = parent.nullableArray("clarification_candidates", MAX_CANDIDATES);
-            if (nodes == null) {
+            if (parent.raw("clarification_candidates") == null) {
                 return null;
             }
-            if (nodes.isEmpty()) {
-                throw StrictJson.malformed(parent.path("clarification_candidates"),
-                        "clarification_candidates must not be empty");
-            }
+            List<JsonNode> nodes = parent.requiredArray("clarification_candidates", 1, MAX_CANDIDATES);
             List<ClarificationCandidate> candidates = new ArrayList<>(nodes.size());
             Set<String> seen = new java.util.LinkedHashSet<>();
             for (int i = 0; i < nodes.size(); i++) {

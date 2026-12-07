@@ -37,21 +37,25 @@ class BrowserRunResponseContractTest {
     @Test
     @DisplayName("정상 성공 응답은 DTO로 읽고 ApiResponse로 다시 쓰면 같은 JSON이며 schema를 통과한다")
     void successResponsesRoundTrip() throws Exception {
+        var validResponses = entries("responses/valid");
         int checked = 0;
-        for (Map.Entry<String, JsonNode> entry : entries("responses/valid")) {
+        int expectedSuccessResponses = 0;
+        for (Map.Entry<String, JsonNode> entry : validResponses) {
             JsonNode fixture = entry.getValue();
-            Class<?> type = RESULT_TYPES.get(fixture.get("schema").asText());
+            String schemaName = fixture.get("schema").asText();
+            Class<?> type = RESULT_TYPES.get(schemaName);
             if (type == null) {
+                assertThat(schemaName).as(entry.getKey()).isEqualTo("ErrorResponse");
                 continue;
             }
+            expectedSuccessResponses++;
             Object result = MAPPER.treeToValue(fixture.at("/body/result"), type);
             JsonNode written = toTree(ApiResponse.success(result));
             assertThat(written).as(entry.getKey()).isEqualTo(fixture.get("body"));
-            assertThat(schemaErrors(fixture.get("schema").asText(), written)).as(entry.getKey()).isEmpty();
+            assertThat(schemaErrors(schemaName, written)).as(entry.getKey()).isEmpty();
             checked++;
         }
-        // v1.1(2.07)에서 conversation-verified-then-re-explanation이 더해졌다
-        assertThat(checked).isEqualTo(16);
+        assertThat(checked).isPositive().isEqualTo(expectedSuccessResponses);
     }
 
     @Test

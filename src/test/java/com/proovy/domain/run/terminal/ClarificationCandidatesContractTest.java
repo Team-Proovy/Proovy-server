@@ -261,4 +261,47 @@ class ClarificationCandidatesContractTest {
                 bracketedProblemNumber, TerminalAcceptanceScope.textOnly("run-7", 1, "fence-9f8c", 1L, 10L)))
                 .isInstanceOf(TerminalRejection.class);
     }
+
+    @Test
+    void rejectsExplicitNullClarificationCandidatesWhileAcceptingAbsent() {
+        SourceEvent explicitNull = InternalRunWire.read("""
+                {
+                  "contract_version": "brain-source-v1",
+                  "run_id": "run-7",
+                  "attempt": 1,
+                  "fence_token": "fence-9f8c",
+                  "source_event_id": "run-7:terminal:r0:b4c05df04575822cec85",
+                  "occurred_at": "2026-10-01T09:00:00Z",
+                  "type": "run.completed",
+                  "payload": {
+                    "response_disposition": "clarification_only",
+                    "clarification_reason": "ambiguous_target",
+                    "clarification_candidates": null,
+                    "assistant_response": {
+                      "schema_version": "assistant-response-v1",
+                      "response_pages": [
+                        {
+                          "response_page_id": "page-1",
+                          "presentation": "main",
+                          "result_blocks": [
+                            {"block_id": "block-1", "kind": "rich_text", "body": "어느 문제인가요?"}
+                          ]
+                        }
+                      ],
+                      "source_references": []
+                    },
+                    "verified_solutions": [],
+                    "selected_page_provenance": [],
+                    "model": "fake/main-model",
+                    "tier": "main",
+                    "verification_summary": [],
+                    "source_labels": []
+                  }
+                }
+                """, SourceEvent.class);
+
+        assertThatThrownBy(() -> TerminalAcceptance.accept(
+                explicitNull, TerminalAcceptanceScope.textOnly("run-7", 1, "fence-9f8c", 1L, 10L)))
+                .isInstanceOf(TerminalRejection.class);
+    }
 }
