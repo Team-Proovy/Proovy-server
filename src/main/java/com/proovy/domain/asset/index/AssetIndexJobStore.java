@@ -175,6 +175,7 @@ public class AssetIndexJobStore {
               AND status = 'RUNNING'
               AND fence_token = ?
               AND lease_owner = ?
+              AND lease_expires_at > now()
             """;
 
     private static final RowMapper<AssetIndexJob> ROW_MAPPER = AssetIndexJobStore::mapRow;

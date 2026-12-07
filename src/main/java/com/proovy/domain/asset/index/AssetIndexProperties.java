@@ -8,6 +8,10 @@ import org.springframework.boot.context.properties.bind.DefaultValue;
 /**
  * {@code proovy.index.*} — Note Asset PDF 색인 job 및 전용 워커 설정.
  * 풀이 실행 슬롯({@code proovy.run.coordinator.*})과 완전히 분리된다.
+ * <p>
+ * 운영 타임아웃 순서 제약: {@code batch-timeout}(기본 180s)은 Brain 스캔 배치 마감(기본 120s)보다
+ * 충분히 커야 Brain이 마감 직전에 반환하는 부분 완료 응답을 클라이언트가 조기 끊김 없이 수신할 수 있다.
+ * 첫 미확인 배치는 {@code scan-batch-size}(기본 5쪽) 이하로 시작하고 텍스트 확인 후에만 {@code text-batch-size}로 가속한다.
  */
 @ConfigurationProperties(prefix = "proovy.index")
 public record AssetIndexProperties(
@@ -25,8 +29,11 @@ public record AssetIndexProperties(
         @DefaultValue("10") int revokeMaxAttempts,
         @DefaultValue("5s") Duration revokeRetryBackoff,
         @DefaultValue("5m") Duration revokeMaxBackoff,
-        @DefaultValue("30s") Duration revokeLeaseTtl,
+        @DefaultValue("45s") Duration revokeLeaseTtl,
         @DefaultValue("5s") Duration revokePollInterval) {
+
+    /** 운영 기본 Server 배치 HTTP 타임아웃(Brain 120s 스캔 마감 대비 60s 여유). */
+    public static final Duration DEFAULT_BATCH_TIMEOUT = Duration.ofSeconds(180);
 
     public AssetIndexProperties {
         if (extractionVersion == null || !extractionVersion.matches("^[A-Za-z0-9._-]{1,64}$")) {
@@ -70,7 +77,7 @@ public record AssetIndexProperties(
                 20,
                 5,
                 Duration.ofSeconds(90),
-                Duration.ofSeconds(180),
+                DEFAULT_BATCH_TIMEOUT,
                 Duration.ofSeconds(2),
                 5,
                 3,
@@ -78,7 +85,7 @@ public record AssetIndexProperties(
                 10,
                 Duration.ofSeconds(5),
                 Duration.ofMinutes(5),
-                Duration.ofSeconds(30),
+                Duration.ofSeconds(45),
                 Duration.ofSeconds(5));
     }
 

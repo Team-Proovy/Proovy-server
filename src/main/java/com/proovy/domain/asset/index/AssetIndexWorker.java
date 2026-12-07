@@ -238,10 +238,14 @@ public class AssetIndexWorker implements SmartLifecycle {
         return true;
     }
 
-    /** claim된 job을 끝까지(완료·재시도 예약·취소·펜스 상실) 배치 단위로 실행한다. */
+    /**
+     * claim된 job을 끝까지(완료·재시도 예약·취소·펜스 상실) 배치 단위로 실행한다.
+     * 첫 미확인 배치는 2.24 배치 예산 계약에 따라 scan slice(기본 5쪽) 이하로 시작하고,
+     * 텍스트 레이어임이 확인된 이후에만 textBatchSize(기본 20쪽)로 가속한다.
+     */
     public void processClaimedJob(AssetIndexJob claimed) {
         AssetIndexJob current = claimed;
-        int batchSize = properties.textBatchSize();
+        int batchSize = Math.min(properties.scanBatchSize(), properties.textBatchSize());
         while (current != null && current.nextPage() <= current.totalPages()) {
             BatchStepResult step = executeSingleBatch(current, batchSize);
             if (step.nextJob() == null) {
@@ -267,11 +271,13 @@ public class AssetIndexWorker implements SmartLifecycle {
         }
         int effectiveBatchSize = Math.max(1, Math.min(BrainIndexWire.MAX_BATCH_PAGES, requestedBatchSize));
 
-        // 1. 자산 ACTIVE + job RUNNING/fence 유효성 확인 후 job 전용 단기 서명 URL 발급.
-        //    발급 예외(GCS 서명/스토리지 장애)는 fenced retry로 흡수해 무한 RUNNING 고착을 막는다.
-        Optional<AssetIndexGrantProvider.JobAssetGrant> grantOpt;
+        // 1. 자산 ACTIVE + job RUNNING/유효 lease 확인 후 job 전용 단기 서명 URL 발급.
+        //    - LeaseLost(만료/재선점): DB를 건드리지 않고 fenced-out 종료(takeover 보존).
+        //    - AssetUnavailable(유효 lease 아래 자산/노트 삭제): job 취소.
+        //    - 발급 예외(GCS 서명/스토리지 장애): fenced retry로 흡수해 무한 RUNNING 고착 차단.
+        AssetIndexGrantProvider.GrantOutcome grantOutcome;
         try {
-            grantOpt = grantProvider.issueGrantFor(current);
+            grantOutcome = grantProvider.resolveGrantFor(current);
         } catch (RuntimeException e) {
             Duration backoff = AssetIndexCoordinationService.computeBackoff(
                     properties.retryBackoff(), current.batchRetryCount());
@@ -281,15 +287,20 @@ public class AssetIndexWorker implements SmartLifecycle {
                     current.jobId(), current.assetId(), current.batchRetryCount() + 1);
             return new BatchStepResult(null, effectiveBatchSize, false);
         }
-        if (grantOpt.isEmpty()) {
-            jobStore.markCanceledIfOwned(
-                    current.jobId(), current.fenceToken(), current.leaseOwner(), "asset_unavailable");
-            log.info("[AssetIndexWorker] 자산 비활성 또는 소유권 상실로 색인 중단 - jobId: {}, assetId: {}",
+        if (grantOutcome instanceof AssetIndexGrantProvider.GrantOutcome.LeaseLost) {
+            log.info("[AssetIndexWorker] lease 만료 또는 펜스 상실로 배치 실행 중단(takeover 보존) - jobId: {}, assetId: {}",
                     current.jobId(), current.assetId());
             return new BatchStepResult(null, effectiveBatchSize, true);
         }
-
-        AssetIndexGrantProvider.JobAssetGrant grant = grantOpt.get();
+        if (grantOutcome instanceof AssetIndexGrantProvider.GrantOutcome.AssetUnavailable) {
+            jobStore.markCanceledIfOwned(
+                    current.jobId(), current.fenceToken(), current.leaseOwner(), "asset_unavailable");
+            log.info("[AssetIndexWorker] 자산 비활성으로 색인 취소 - jobId: {}, assetId: {}",
+                    current.jobId(), current.assetId());
+            return new BatchStepResult(null, effectiveBatchSize, true);
+        }
+        AssetIndexGrantProvider.JobAssetGrant grant =
+                ((AssetIndexGrantProvider.GrantOutcome.Issued) grantOutcome).grant();
         int startPage = current.nextPage();
         int endPage = Math.min(current.totalPages(), startPage + effectiveBatchSize - 1);
 
@@ -357,15 +368,22 @@ public class AssetIndexWorker implements SmartLifecycle {
             }
         }
 
-        // 3. 다음 배치 크기 결정(스캔 페이지가 감지되면 scanBatchSize로 축소)
-        int nextBatchSize = isScanHeavy(response) ? properties.scanBatchSize() : effectiveBatchSize;
+        // 3. 다음 배치 크기 결정:
+        //    스캔 페이지가 감지되면 scanBatchSize(5쪽) 유지/축소, 텍스트 전용이 확인된 경우에만 textBatchSize(20쪽)로 가속.
+        int nextBatchSize = isScanHeavy(response) ? properties.scanBatchSize() : properties.textBatchSize();
         int nextPage = endPage + 1;
         int processedPages = nonNullInt(response.processedPages());
         int indexedPages = nonNullInt(response.indexedPages());
         int succeededPages = nonNullInt(response.succeededPages());
         int limitedPages = nonNullInt(response.limitedPages());
         int failedPages = nonNullInt(response.failedPages());
-        AssetIndexJobStatus nextStatus = resolveNextStatus(current.totalPages(), endPage, response);
+        AssetIndexJobStatus nextStatus;
+        try {
+            nextStatus = resolveNextStatus(current.totalPages(), endPage, response);
+        } catch (BrainIndexCallException e) {
+            handleCallException(current, e);
+            return new BatchStepResult(null, effectiveBatchSize, false);
+        }
 
         // 4. 펜싱된 DB 진행 반영 (삭제·취소·takeover로 펜스를 잃었으면 0 rows -> 즉시 중단)
         boolean updated = jobStore.recordBatchProgress(
@@ -472,8 +490,12 @@ public class AssetIndexWorker implements SmartLifecycle {
     static AssetIndexJobStatus resolveNextStatus(
             int totalPages, int endPage, BrainIndexWire.BatchResponse response) {
         int processed = nonNullInt(response.processedPages());
-        boolean finished = endPage >= totalPages || processed >= totalPages;
-        if (!finished) {
+        if (endPage >= totalPages) {
+            // 마지막 페이지 구간에서 누락된 페이지가 있거나 INDEXING 응답이면 절대 READY로 승격하지 않는다.
+            if (processed < totalPages || "INDEXING".equals(response.indexStatus())) {
+                throw BrainIndexCallException.of(BrainIndexCallException.Kind.MALFORMED_RESPONSE, 200, null);
+            }
+        } else if (processed < totalPages) {
             return AssetIndexJobStatus.RUNNING;
         }
         if (response.indexStatus() != null) {
@@ -488,20 +510,10 @@ public class AssetIndexWorker implements SmartLifecycle {
                     return AssetIndexJobStatus.FAILED;
                 }
                 default -> {
-                    // fall through to count-based computation
+                    throw BrainIndexCallException.of(BrainIndexCallException.Kind.MALFORMED_RESPONSE, 200, null);
                 }
             }
         }
-        int succeeded = nonNullInt(response.succeededPages());
-        int limited = nonNullInt(response.limitedPages());
-        int failed = nonNullInt(response.failedPages());
-        int usable = succeeded + limited;
-        if (usable <= 0) {
-            return AssetIndexJobStatus.FAILED;
-        }
-        if (failed > 0 || limited > 0) {
-            return AssetIndexJobStatus.READY_WITH_LIMITATIONS;
-        }
-        return AssetIndexJobStatus.READY;
+        throw BrainIndexCallException.of(BrainIndexCallException.Kind.MALFORMED_RESPONSE, 200, null);
     }
 }

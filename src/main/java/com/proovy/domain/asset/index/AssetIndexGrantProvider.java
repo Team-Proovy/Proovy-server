@@ -4,7 +4,9 @@ import java.util.Optional;
 
 /**
  * 색인 job 전용 단기 서명 URL 발급 경계.
- * 사용자 run grant({@code RunAssetAccessProvider})와 완전히 분리된다.
+ * 사용자 run grant({@code RunAssetAccessProvider})와 완전히 분리되며,
+ * lease 만료·펜스 상실({@link GrantOutcome.LeaseLost})과 자산/노트 삭제·비활성({@link GrantOutcome.AssetUnavailable})을
+ * 명확히 구별한다.
  */
 public interface AssetIndexGrantProvider {
 
@@ -16,9 +18,27 @@ public interface AssetIndexGrantProvider {
         }
     }
 
+    sealed interface GrantOutcome permits GrantOutcome.Issued, GrantOutcome.LeaseLost, GrantOutcome.AssetUnavailable {
+        record Issued(JobAssetGrant grant) implements GrantOutcome {
+        }
+
+        record LeaseLost() implements GrantOutcome {
+        }
+
+        record AssetUnavailable() implements GrantOutcome {
+        }
+    }
+
     /**
-     * 현재 펜싱된 실행 중 job과 대상 Note Asset PDF가 모두 ACTIVE이고 무결성(sha256·pageCount)이 일치할 때만
-     * job 전용 단기 GET 서명 URL을 발급한다. 삭제·취소·lease 만료 시 {@link Optional#empty()}.
+     * 현재 펜싱된 실행 중 job의 lease 유효성과 대상 Note Asset PDF의 ACTIVE·무결성 상태를 판별해
+     * {@link GrantOutcome}을 반환한다.
      */
-    Optional<JobAssetGrant> issueGrantFor(AssetIndexJob job);
+    GrantOutcome resolveGrantFor(AssetIndexJob job);
+
+    /** 편의 메서드: 발급 성공 시에만 {@link JobAssetGrant}를 반환한다. */
+    default Optional<JobAssetGrant> issueGrantFor(AssetIndexJob job) {
+        return resolveGrantFor(job) instanceof GrantOutcome.Issued issued
+                ? Optional.of(issued.grant())
+                : Optional.empty();
+    }
 }

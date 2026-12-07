@@ -14,7 +14,14 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.DisposableBean;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.support.TransactionSynchronization;
@@ -22,16 +29,26 @@ import org.springframework.transaction.support.TransactionSynchronizationManager
 
 /**
  * Note Asset PDF 색인 job 등록·조회·취소 및 Brain 멱등 revoke 전달 조정 서비스.
+ * <p>
+ * <ul>
+ *   <li>모든 revoke outbox 선점(claim)은 호출마다 고유 UUID 토큰({@code revoke-<uuid>})을 발급해
+ *       동일 인스턴스 내 재선점에서도 만료된 지연 결과가 활성 선점을 덮어쓰지 못하게 펜싱한다.</li>
+ *   <li>삭제 요청의 post-commit 즉시 전달은 호출 스레드/트랜잭션 경계 밖의 격리된 유한 스레드 풀로 위임해
+ *       DELETE 응답 지연 및 커넥션 점유를 방지한다. 큐가 가득 차면 영속 outbox 스케줄러가 회수한다.</li>
+ * </ul>
  */
 @Slf4j
 @Service
-public class AssetIndexCoordinationService {
+public class AssetIndexCoordinationService implements DisposableBean {
+
+    /** 단일 lease(기본 45s) 안에서 직렬 전달 가능한 최대 건수(3 × 10s requestTimeout < 45s). */
+    static final int MAX_CLAIM_BATCH_SIZE = 3;
 
     private final AssetIndexJobStore jobStore;
     private final AssetIndexRevokeOutboxStore revokeOutboxStore;
     private final AssetIndexProperties properties;
     private final ObjectProvider<BrainIndexClient> brainIndexClientProvider;
-    private final String revokeOwner = "revoke-" + UUID.randomUUID().toString().substring(0, 8);
+    private final ExecutorService revokeDispatchExecutor;
 
     public AssetIndexCoordinationService(
             AssetIndexJobStore jobStore,
@@ -42,6 +59,24 @@ public class AssetIndexCoordinationService {
         this.revokeOutboxStore = Objects.requireNonNull(revokeOutboxStore, "revokeOutboxStore");
         this.properties = Objects.requireNonNull(properties, "properties");
         this.brainIndexClientProvider = Objects.requireNonNull(brainIndexClientProvider, "brainIndexClientProvider");
+        AtomicInteger seq = new AtomicInteger(1);
+        this.revokeDispatchExecutor = new ThreadPoolExecutor(
+                1,
+                2,
+                30L,
+                TimeUnit.SECONDS,
+                new ArrayBlockingQueue<>(64),
+                r -> {
+                    Thread t = new Thread(r, "asset-index-revoke-dispatch-" + seq.getAndIncrement());
+                    t.setDaemon(true);
+                    return t;
+                },
+                new ThreadPoolExecutor.AbortPolicy());
+    }
+
+    @Override
+    public void destroy() {
+        revokeDispatchExecutor.shutdownNow();
     }
 
     public String extractionVersion() {
@@ -99,8 +134,7 @@ public class AssetIndexCoordinationService {
 
     /**
      * 자산/노트 삭제 트랜잭션 안에서 진행 중인 색인 job을 즉시 취소하고 영속 revoke outbox를 적재한다.
-     * 트랜잭션 커밋 후 즉시 Brain {@code POST /internal/v1/index/revoke} 호출을 시도하며,
-     * 실패 시 outbox 재시도 경로가 멱등 전달을 보장한다.
+     * 커밋 직후에는 삭제 요청 스레드/트랜잭션 자원을 잡지 않고 격리된 유한 비동기 풀에서 1차 전달을 예약한다.
      */
     public void cancelAndScheduleRevokeInCurrentTx(Collection<Asset> assets, String reason) {
         if (assets == null || assets.isEmpty()) {
@@ -128,41 +162,72 @@ public class AssetIndexCoordinationService {
         if (outboxIds.isEmpty()) {
             return;
         }
+        List<Long> immutableIds = List.copyOf(outboxIds);
         if (TransactionSynchronizationManager.isSynchronizationActive()) {
             TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
                 @Override
                 public void afterCommit() {
-                    dispatchClaimedRevokeIds(outboxIds);
+                    scheduleAsyncRevokeDispatch(immutableIds);
                 }
             });
         } else {
-            dispatchClaimedRevokeIds(outboxIds);
+            scheduleAsyncRevokeDispatch(immutableIds);
         }
     }
 
-    /** 만기된 PENDING revoke outbox 항목을 SKIP LOCKED 선점 후 재전송한다. */
-    public int drainDueRevokes(int batchLimit) {
+    private void scheduleAsyncRevokeDispatch(List<Long> outboxIds) {
         if (brainIndexClientProvider.getIfAvailable() == null) {
+            return;
+        }
+        try {
+            revokeDispatchExecutor.execute(() -> dispatchClaimedRevokeIdsSafely(outboxIds));
+        } catch (RejectedExecutionException e) {
+            // 유한 큐가 가득 찬 경우 영속 PENDING 행은 revoke 복구 스케줄러가 안전하게 회수한다.
+            log.debug("[AssetIndex] revoke 즉시 전달 큐 포화; 복구 스케줄러로 이월 - count: {}", outboxIds.size());
+        }
+    }
+
+    private void dispatchClaimedRevokeIdsSafely(List<Long> outboxIds) {
+        try {
+            for (int offset = 0; offset < outboxIds.size(); offset += MAX_CLAIM_BATCH_SIZE) {
+                List<Long> slice = outboxIds.subList(offset, Math.min(outboxIds.size(), offset + MAX_CLAIM_BATCH_SIZE));
+                String claimToken = newClaimToken();
+                List<AssetIndexRevokeOutboxStore.RevokeOutboxEntry> claimed =
+                        revokeOutboxStore.claimPendingByIds(slice, claimToken, properties.revokeLeaseTtl());
+                dispatchRevokeEntries(claimed);
+            }
+        } catch (RuntimeException e) {
+            log.warn("[AssetIndex] 비동기 revoke 즉시 전달 중 오류(복구 스케줄러가 재시도): {}", e.getMessage());
+        }
+    }
+
+    /** 만기된 PENDING revoke outbox 항목을 유한 청크 + 호출별 고유 토큰으로 선점 후 재전송한다. */
+    public int drainDueRevokes(int batchLimit) {
+        if (brainIndexClientProvider.getIfAvailable() == null || batchLimit <= 0) {
             return 0;
         }
-        List<AssetIndexRevokeOutboxStore.RevokeOutboxEntry> claimed =
-                revokeOutboxStore.claimDuePending(revokeOwner, properties.revokeLeaseTtl(), batchLimit);
-        return dispatchRevokeEntries(claimed);
+        int totalCompleted = 0;
+        int remaining = batchLimit;
+        while (remaining > 0) {
+            int chunk = Math.min(remaining, MAX_CLAIM_BATCH_SIZE);
+            String claimToken = newClaimToken();
+            List<AssetIndexRevokeOutboxStore.RevokeOutboxEntry> claimed =
+                    revokeOutboxStore.claimDuePending(claimToken, properties.revokeLeaseTtl(), chunk);
+            if (claimed.isEmpty()) {
+                break;
+            }
+            totalCompleted += dispatchRevokeEntries(claimed);
+            remaining -= claimed.size();
+            if (claimed.size() < chunk) {
+                break;
+            }
+        }
+        return totalCompleted;
     }
 
     /** 운영 복구: 영구 오류로 FAILED에 머문 revoke outbox 항목을 다시 PENDING으로 되돌린다. */
     public int requeueFailedRevokes() {
         return revokeOutboxStore.requeueAllFailed();
-    }
-
-    private void dispatchClaimedRevokeIds(List<Long> outboxIds) {
-        if (brainIndexClientProvider.getIfAvailable() == null) {
-            log.debug("[AssetIndex] BrainIndexClient 미설정으로 revoke outbox 전달 보류 - count: {}", outboxIds.size());
-            return;
-        }
-        List<AssetIndexRevokeOutboxStore.RevokeOutboxEntry> claimed =
-                revokeOutboxStore.claimPendingByIds(outboxIds, revokeOwner, properties.revokeLeaseTtl());
-        dispatchRevokeEntries(claimed);
     }
 
     int dispatchRevokeEntries(List<AssetIndexRevokeOutboxStore.RevokeOutboxEntry> entries) {
@@ -175,7 +240,10 @@ public class AssetIndexCoordinationService {
         }
         int completed = 0;
         for (AssetIndexRevokeOutboxStore.RevokeOutboxEntry entry : entries) {
-            String owner = entry.leaseOwner() != null ? entry.leaseOwner() : revokeOwner;
+            String claimToken = entry.leaseOwner();
+            if (claimToken == null || claimToken.isBlank()) {
+                continue;
+            }
             BrainIndexWire.RevokeRequest request = new BrainIndexWire.RevokeRequest(
                     BrainIndexWire.CONTRACT_VERSION,
                     String.valueOf(entry.noteId()),
@@ -184,34 +252,51 @@ public class AssetIndexCoordinationService {
                     entry.reason());
             try {
                 BrainIndexWire.RevokeResponse response = client.revoke(request);
-                revokeOutboxStore.markCompleted(entry.id(), owner);
-                completed++;
-                log.info("[AssetIndex] Brain revoke 완료 - outboxId: {}, noteId: {}, assetId: {}, alreadyRevoked: {}, purgedPages: {}",
-                        entry.id(), entry.noteId(), entry.assetId(),
-                        response.alreadyRevoked(), response.purgedPages());
+                boolean marked = revokeOutboxStore.markCompleted(entry.id(), claimToken);
+                if (marked) {
+                    completed++;
+                    log.info("[AssetIndex] Brain revoke 완료 - outboxId: {}, noteId: {}, assetId: {}, alreadyRevoked: {}, purgedPages: {}",
+                            entry.id(), entry.noteId(), entry.assetId(),
+                            response.alreadyRevoked(), response.purgedPages());
+                } else {
+                    log.info("[AssetIndex] Brain revoke 완료 반영 생략(선점 토큰 만료/재선점됨) - outboxId: {}, assetId: {}",
+                            entry.id(), entry.assetId());
+                }
             } catch (BrainIndexCallException e) {
                 Duration backoff = computeBackoff(
                         properties.revokeRetryBackoff(), entry.attemptCount(), properties.revokeMaxBackoff());
                 if (e.isRetryable()) {
-                    // 일시적 장애는 FAILED로 고착시키지 않고 상한 백오프로 영구 재시도 가능(PENDING) 유지
-                    revokeOutboxStore.recordTransientFailure(entry.id(), owner, e.safeErrorCode(), backoff);
-                    log.warn("[AssetIndex] Brain revoke 일시 실패 (PENDING 재시도 유지) - outboxId: {}, assetId: {}, attempt: {}, error: {}",
-                            entry.id(), entry.assetId(), entry.attemptCount() + 1, e.safeErrorCode());
+                    boolean recorded = revokeOutboxStore.recordTransientFailure(
+                            entry.id(), claimToken, e.safeErrorCode(), backoff);
+                    if (recorded) {
+                        log.warn("[AssetIndex] Brain revoke 일시 실패 (PENDING 재시도 유지) - outboxId: {}, assetId: {}, attempt: {}, error: {}",
+                                entry.id(), entry.assetId(), entry.attemptCount() + 1, e.safeErrorCode());
+                    } else {
+                        log.info("[AssetIndex] Brain revoke 일시 실패 반영 생략(선점 토큰 만료/재선점됨) - outboxId: {}", entry.id());
+                    }
                 } else {
-                    revokeOutboxStore.recordPermanentFailure(
-                            entry.id(), owner, e.safeErrorCode(), backoff, properties.revokeMaxAttempts());
-                    log.warn("[AssetIndex] Brain revoke 비재시도 오류 - outboxId: {}, assetId: {}, attempt: {}, error: {}",
-                            entry.id(), entry.assetId(), entry.attemptCount() + 1, e.safeErrorCode());
+                    boolean recorded = revokeOutboxStore.recordPermanentFailure(
+                            entry.id(), claimToken, e.safeErrorCode(), backoff, properties.revokeMaxAttempts());
+                    if (recorded) {
+                        log.warn("[AssetIndex] Brain revoke 비재시도 오류 - outboxId: {}, assetId: {}, attempt: {}, error: {}",
+                                entry.id(), entry.assetId(), entry.attemptCount() + 1, e.safeErrorCode());
+                    } else {
+                        log.info("[AssetIndex] Brain revoke 비재시도 오류 반영 생략(선점 토큰 만료/재선점됨) - outboxId: {}", entry.id());
+                    }
                 }
             } catch (RuntimeException e) {
                 Duration backoff = computeBackoff(
                         properties.revokeRetryBackoff(), entry.attemptCount(), properties.revokeMaxBackoff());
-                revokeOutboxStore.recordTransientFailure(entry.id(), owner, "UNEXPECTED_ERROR", backoff);
+                revokeOutboxStore.recordTransientFailure(entry.id(), claimToken, "UNEXPECTED_ERROR", backoff);
                 log.warn("[AssetIndex] Brain revoke 예기치 못한 오류 (PENDING 재시도 유지) - outboxId: {}, assetId: {}",
                         entry.id(), entry.assetId());
             }
         }
         return completed;
+    }
+
+    static String newClaimToken() {
+        return "revoke-" + UUID.randomUUID();
     }
 
     static Duration computeBackoff(Duration base, int attemptCount) {

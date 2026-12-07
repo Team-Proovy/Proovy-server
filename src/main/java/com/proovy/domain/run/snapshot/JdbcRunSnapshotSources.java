@@ -131,10 +131,11 @@ public class JdbcRunSnapshotSources implements RunSnapshotSources {
         }
         return jdbc.query("""
                 SELECT a.id, a.file_name, a.sha256, a.page_count, a.ocr_status,
-                       idx.status AS index_job_status
+                       idx.status AS index_job_status,
+                       idx.job_id AS index_job_id
                 FROM assets a
                 LEFT JOIN LATERAL (
-                    SELECT j.status
+                    SELECT j.status, j.job_id
                     FROM asset_index_jobs j
                     WHERE j.asset_id = a.id
                       AND j.sha256 = a.sha256
@@ -155,7 +156,8 @@ public class JdbcRunSnapshotSources implements RunSnapshotSources {
                         rs.getString("sha256"),
                         (Integer) rs.getObject("page_count"),
                         rs.getString("ocr_status"),
-                        rs.getString("index_job_status")));
+                        rs.getString("index_job_status"),
+                        rs.getObject("index_job_id", UUID.class)));
     }
 
     /** claims JSONB. 읽을 수 없으면 빈 값으로 두고 원인(solution ID만)을 남긴다 — 그 solution은 참조에서 빠진다. */

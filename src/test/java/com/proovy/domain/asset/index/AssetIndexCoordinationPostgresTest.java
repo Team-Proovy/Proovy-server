@@ -206,16 +206,21 @@ class AssetIndexCoordinationPostgresTest {
         assertPublicIndexStatus(pdfA.getAssetId(), "READY", 25, 25);
         assertSnapshotIndexStatus(pdfA.getAssetId(), "READY");
 
-        // Case B: 10-page PDF -> 일부 스캔 실패 -> READY_WITH_LIMITATIONS (8/10)
+        // Case B: 10-page scan PDF -> 5쪽씩 2배치(1..5, 6..10, 스캔이라 가속 안 함) -> 일부 실패 -> READY_WITH_LIMITATIONS (8/10)
         AssetDetailResponse pdfB = confirmAsset(ALICE, ALICE_NOTE, "limited.pdf", "application/pdf",
                 AssetPurpose.NOTE_ASSET, createPdf(10));
         doAnswer(inv -> {
             BrainIndexWire.BatchRequest req = inv.getArgument(0);
+            boolean done = req.endPage() >= req.totalPages();
+            int processed = req.endPage();
+            int failed = done ? 2 : 0;
+            int limited = done ? 1 : 0;
+            int succeeded = processed - failed - limited;
             return new BrainIndexWire.BatchResponse(
                     BrainIndexWire.CONTRACT_VERSION, req.jobId(), req.noteId(), req.assetId(), req.sha256(),
                     req.extractionVersion(), req.startPage(), req.endPage(), req.totalPages(),
-                    "PARTIAL", "READY_WITH_LIMITATIONS",
-                    10, 8, 7, 1, 2, 3, List.of());
+                    done ? "PARTIAL" : "SUCCEEDED", done ? "READY_WITH_LIMITATIONS" : "INDEXING",
+                    processed, succeeded + limited, succeeded, limited, failed, 3, List.of());
         }).when(brainIndexClient).indexBatch(any());
         assertThat(worker.processNextAvailableJob()).isTrue();
         assertPublicIndexStatus(pdfB.getAssetId(), "READY_WITH_LIMITATIONS", 8, 10);
@@ -321,7 +326,10 @@ class AssetIndexCoordinationPostgresTest {
         assertThat(result.fencedOut()).isTrue();
         assertThat(result.nextJob()).isNull();
 
-        // 삭제 시 Brain revoke가 호출됐고 outbox가 COMPLETED로 정리됨
+        // 비동기 post-commit revoke가 COMPLETED로 완료될 때까지 짧게 대기
+        String outboxStatus = awaitRevokeOutboxStatus(pdf.getAssetId(), "COMPLETED");
+        assertThat(outboxStatus).isEqualTo("COMPLETED");
+
         ArgumentCaptor<BrainIndexWire.RevokeRequest> revokeCaptor =
                 ArgumentCaptor.forClass(BrainIndexWire.RevokeRequest.class);
         verify(brainIndexClient, times(1)).revoke(revokeCaptor.capture());
@@ -329,10 +337,6 @@ class AssetIndexCoordinationPostgresTest {
         assertThat(revokeCaptor.getValue().noteId()).isEqualTo(String.valueOf(ALICE_NOTE));
         assertThat(revokeCaptor.getValue().jobId()).isNull();
         assertThat(revokeCaptor.getValue().reason()).isEqualTo("asset_deleted");
-
-        String outboxStatus = jdbc.queryForObject(
-                "SELECT status FROM asset_index_revoke_outbox WHERE asset_id = ?", String.class, pdf.getAssetId());
-        assertThat(outboxStatus).isEqualTo("COMPLETED");
 
         // 삭제된 자산에는 추가 grant가 발급되지 않는다
         assertThat(grantProvider.issueGrantFor(claimed)).isEmpty();
@@ -354,6 +358,7 @@ class AssetIndexCoordinationPostgresTest {
                 });
 
         storageService.bulkDeleteAssets(ALICE, new BulkDeleteRequest(List.of(pdf.getAssetId())));
+        awaitRevokeAttemptCount(pdf.getAssetId(), 1);
 
         String statusAfterFailure = jdbc.queryForObject(
                 "SELECT status FROM asset_index_revoke_outbox WHERE asset_id = ?", String.class, pdf.getAssetId());
@@ -407,6 +412,7 @@ class AssetIndexCoordinationPostgresTest {
                             "asset", "REVOKED", false, 0);
                 });
         assetsService.deleteAsset(ALICE, pdfDel.getAssetId());
+        awaitRevokeAttemptCount(pdfDel.getAssetId(), 1);
         jdbc.update("UPDATE asset_index_revoke_outbox SET next_attempt_at = now() - interval '1 second'");
 
         AssetIndexProperties disabledBatchProps = new AssetIndexProperties(
@@ -414,7 +420,7 @@ class AssetIndexCoordinationPostgresTest {
                 java.time.Duration.ofSeconds(30), java.time.Duration.ofSeconds(60),
                 java.time.Duration.ofMillis(100), 5, 3, java.time.Duration.ofSeconds(1),
                 10, java.time.Duration.ofSeconds(1), java.time.Duration.ofSeconds(10),
-                java.time.Duration.ofSeconds(30), java.time.Duration.ofMillis(100));
+                java.time.Duration.ofSeconds(45), java.time.Duration.ofMillis(100));
         AssetIndexWorker worker = new AssetIndexWorker(
                 jobStore, grantProvider, coordinationService, brainIndexClientProvider, disabledBatchProps, "worker-revoke-only");
         worker.start();
@@ -449,6 +455,7 @@ class AssetIndexCoordinationPostgresTest {
         when(brainIndexClient.revoke(any()))
                 .thenThrow(BrainIndexCallException.of(BrainIndexCallException.Kind.UNAVAILABLE, 503, null));
         assetsService.deleteAsset(ALICE, pdf.getAssetId());
+        awaitRevokeAttemptCount(pdf.getAssetId(), 1);
 
         // 12회 연속 일시 장애(> revokeMaxAttempts=10)에도 FAILED로 고착되지 않고 PENDING 유지
         for (int i = 0; i < 11; i++) {
@@ -592,6 +599,202 @@ class AssetIndexCoordinationPostgresTest {
         assertThat(current.status()).isEqualTo(AssetIndexJobStatus.RUNNING);
         assertThat(current.attempt()).isEqualTo(2);
         assertThat(current.leaseOwner()).isEqualTo("worker-new");
+    }
+
+    @Test
+    void sameProcessReclaimUsesUniqueOutboxFenceAndBlocksStalePermanentError() {
+        long outboxId = revokeOutboxStore.enqueueInCurrentTx(ALICE_NOTE, 77777L, null, "asset_deleted");
+
+        // 1차 선점 후 lease 만료 -> 같은 프로세스가 새 고유 토큰으로 2차 선점
+        String token1 = AssetIndexCoordinationService.newClaimToken();
+        var claim1 = revokeOutboxStore.claimDuePending(token1, java.time.Duration.ofSeconds(30), 3);
+        assertThat(claim1).hasSize(1);
+
+        jdbc.update("UPDATE asset_index_revoke_outbox SET lease_expires_at = now() - interval '1 second' WHERE id = ?", outboxId);
+        String token2 = AssetIndexCoordinationService.newClaimToken();
+        assertThat(token2).isNotEqualTo(token1);
+        var claim2 = revokeOutboxStore.claimDuePending(token2, java.time.Duration.ofSeconds(30), 3);
+        assertThat(claim2).hasSize(1);
+
+        // 만료된 1차 시도의 영구 오류 반영은 0 rows(차단)되어야 하며, 2차 시도의 정상 완료가 성공해야 한다
+        boolean staleErrorApplied = revokeOutboxStore.recordPermanentFailure(
+                outboxId, token1, "INVALID_REQUEST", java.time.Duration.ofSeconds(5), 1);
+        assertThat(staleErrorApplied).isFalse();
+        assertThat(jdbc.queryForObject("SELECT status FROM asset_index_revoke_outbox WHERE id = ?", String.class, outboxId))
+                .isEqualTo("PENDING");
+
+        assertThat(revokeOutboxStore.markCompleted(outboxId, token2)).isTrue();
+        assertThat(jdbc.queryForObject("SELECT status FROM asset_index_revoke_outbox WHERE id = ?", String.class, outboxId))
+                .isEqualTo("COMPLETED");
+    }
+
+    @Test
+    void deleteAssetReturnsWithoutBlockingOnSlowBrainRevoke() throws Exception {
+        AssetDetailResponse pdf = confirmAsset(ALICE, ALICE_NOTE, "async-delete.pdf", "application/pdf",
+                AssetPurpose.NOTE_ASSET, createPdf(5));
+        java.util.concurrent.CountDownLatch revokeEntered = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.CountDownLatch releaseRevoke = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.atomic.AtomicReference<String> revokeThreadName = new java.util.concurrent.atomic.AtomicReference<>();
+
+        doAnswer(inv -> {
+            BrainIndexWire.RevokeRequest req = inv.getArgument(0);
+            revokeThreadName.set(Thread.currentThread().getName());
+            revokeEntered.countDown();
+            releaseRevoke.await(5, java.util.concurrent.TimeUnit.SECONDS);
+            return new BrainIndexWire.RevokeResponse(
+                    BrainIndexWire.CONTRACT_VERSION, req.noteId(), req.assetId(), req.jobId(),
+                    "asset", "REVOKED", false, 0);
+        }).when(brainIndexClient).revoke(any());
+
+        // DELETE 호출은 Brain revoke 완료를 기다리지 않고 즉시 반환되어야 한다
+        assetsService.deleteAsset(ALICE, pdf.getAssetId());
+        assertThat(revokeEntered.await(3, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+        assertThat(revokeThreadName.get()).startsWith("asset-index-revoke-dispatch-");
+
+        releaseRevoke.countDown();
+        assertThat(awaitRevokeOutboxStatus(pdf.getAssetId(), "COMPLETED")).isEqualTo("COMPLETED");
+    }
+
+    @Test
+    void expiredLeaseGrantDoesNotCancelRecoverableJobAndAllowsTakeover() throws Exception {
+        AssetDetailResponse pdf = confirmAsset(ALICE, ALICE_NOTE, "expired-grant.pdf", "application/pdf",
+                AssetPurpose.NOTE_ASSET, createPdf(5));
+        AssetIndexWorker worker1 = new AssetIndexWorker(
+                jobStore, grantProvider, coordinationService, brainIndexClientProvider, indexProperties, "worker-exp-1");
+        AssetIndexWorker worker2 = new AssetIndexWorker(
+                jobStore, grantProvider, coordinationService, brainIndexClientProvider, indexProperties, "worker-exp-2");
+
+        AssetIndexJob claim1 = worker1.claimNext().orElseThrow();
+        // grant 조회 직전 lease가 만료됨(자산은 여전히 ACTIVE)
+        jdbc.update("UPDATE asset_index_jobs SET lease_expires_at = now() - interval '2 seconds' WHERE job_id = ?",
+                claim1.jobId());
+
+        AssetIndexWorker.BatchStepResult staleResult = worker1.executeSingleBatch(claim1, 5);
+        assertThat(staleResult.fencedOut()).isTrue();
+        assertThat(staleResult.nextJob()).isNull();
+        verifyNoInteractions(brainIndexClient);
+
+        // CANCELED로 사라지지 않고 RUNNING(만료 상태)으로 남아 새 워커가 정상 인수·완료한다
+        assertThat(jobStore.findById(claim1.jobId()).orElseThrow().status()).isEqualTo(AssetIndexJobStatus.RUNNING);
+
+        doAnswer(inv -> {
+            BrainIndexWire.BatchRequest req = inv.getArgument(0);
+            return new BrainIndexWire.BatchResponse(
+                    BrainIndexWire.CONTRACT_VERSION, req.jobId(), req.noteId(), req.assetId(), req.sha256(),
+                    req.extractionVersion(), req.startPage(), req.endPage(), req.totalPages(),
+                    "SUCCEEDED", "READY", 5, 5, 5, 0, 0, 0, List.of());
+        }).when(brainIndexClient).indexBatch(any());
+
+        assertThat(worker2.processNextAvailableJob()).isTrue();
+        assertPublicIndexStatus(pdf.getAssetId(), "READY", 5, 5);
+    }
+
+    @Test
+    void incompleteFinalRangeAckIsRejectedAndFirstBatchStartsAtFivePagesBeforeTextAcceleration() throws Exception {
+        // 운영 기본값: Server batch-timeout(180s) > Brain scan deadline(120s), 첫 배치 <= 5쪽
+        assertThat(indexProperties.batchTimeout()).isGreaterThan(java.time.Duration.ofSeconds(120));
+        assertThat(indexProperties.batchTimeout()).isEqualTo(java.time.Duration.ofSeconds(180));
+        assertThat(indexProperties.scanBatchSize()).isLessThanOrEqualTo(5);
+
+        // 1. 2.24 배치 예산: 30쪽 텍스트 PDF는 첫 배치 1..5(5쪽) -> 텍스트 확인 후 6..25(20쪽) -> 26..30(5쪽)
+        AssetDetailResponse textPdf = confirmAsset(ALICE, ALICE_NOTE, "budget-text.pdf", "application/pdf",
+                AssetPurpose.NOTE_ASSET, createPdf(30));
+        java.util.List<String> ranges = new java.util.ArrayList<>();
+        doAnswer(inv -> {
+            BrainIndexWire.BatchRequest req = inv.getArgument(0);
+            ranges.add(req.startPage() + ".." + req.endPage());
+            boolean done = req.endPage() >= req.totalPages();
+            return new BrainIndexWire.BatchResponse(
+                    BrainIndexWire.CONTRACT_VERSION, req.jobId(), req.noteId(), req.assetId(), req.sha256(),
+                    req.extractionVersion(), req.startPage(), req.endPage(), req.totalPages(),
+                    "SUCCEEDED", done ? "READY" : "INDEXING",
+                    req.endPage(), req.endPage(), req.endPage(), 0, 0, 0, List.of());
+        }).when(brainIndexClient).indexBatch(any());
+
+        AssetIndexWorker worker = new AssetIndexWorker(
+                jobStore, grantProvider, coordinationService, brainIndexClientProvider, indexProperties, "worker-budget");
+        assertThat(worker.processNextAvailableJob()).isTrue();
+        assertThat(ranges).containsExactly("1..5", "6..25", "26..30");
+        assertPublicIndexStatus(textPdf.getAssetId(), "READY", 30, 30);
+
+        // 2. 마지막 구간에서 processed_pages < total_pages + INDEXING 응답은 절대 READY로 승격되지 않는다
+        AssetDetailResponse incompletePdf = confirmAsset(ALICE, ALICE_NOTE, "incomplete-final.pdf", "application/pdf",
+                AssetPurpose.NOTE_ASSET, createPdf(5));
+        doAnswer(inv -> {
+            BrainIndexWire.BatchRequest req = inv.getArgument(0);
+            return new BrainIndexWire.BatchResponse(
+                    BrainIndexWire.CONTRACT_VERSION, req.jobId(), req.noteId(), req.assetId(), req.sha256(),
+                    req.extractionVersion(), req.startPage(), req.endPage(), req.totalPages(),
+                    "SUCCEEDED", "INDEXING", 2, 2, 2, 0, 0, 0, List.of());
+        }).when(brainIndexClient).indexBatch(any());
+
+        assertThat(worker.processNextAvailableJob()).isTrue();
+        assertPublicIndexStatus(incompletePdf.getAssetId(), "FAILED", 0, 5);
+    }
+
+    @Test
+    void multipleJobProjectionSelectsAuthoritativeIndexJobIdWithoutExposingOnPublicDtos() throws Exception {
+        AssetDetailResponse pdf = confirmAsset(ALICE, ALICE_NOTE, "multi-gen.pdf", "application/pdf",
+                AssetPurpose.NOTE_ASSET, createPdf(5));
+        UUID olderJobId = jdbc.queryForObject(
+                "SELECT job_id FROM asset_index_jobs WHERE asset_id = ?", UUID.class, pdf.getAssetId());
+        String sha = jdbc.queryForObject(
+                "SELECT sha256 FROM assets WHERE id = ?", String.class, pdf.getAssetId());
+
+        // 1차 job을 과거 시각의 FAILED로 마감하고, 2차 job을 최신 READY로 삽입
+        jdbc.update("""
+                UPDATE asset_index_jobs
+                SET status = 'FAILED', created_at = now() - interval '10 minutes', completed_at = now() - interval '9 minutes'
+                WHERE job_id = ?
+                """, olderJobId);
+        UUID newerJobId = UUID.randomUUID();
+        jdbc.update("""
+                INSERT INTO asset_index_jobs (
+                    job_id, note_id, asset_id, user_id, sha256, extraction_version, total_pages,
+                    status, next_page, processed_pages, indexed_pages, succeeded_pages, limited_pages, failed_pages,
+                    created_at, updated_at, completed_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, 5, 'READY', 6, 5, 5, 5, 0, 0, now(), now(), now())
+                """, newerJobId, ALICE_NOTE, pdf.getAssetId(), ALICE, sha, indexProperties.extractionVersion());
+
+        List<RunSnapshotSources.ActiveNotePdfRow> rows = snapshotSources.activeNotePdfs(ALICE_NOTE, 20);
+        RunSnapshotSources.ActiveNotePdfRow projected = rows.stream()
+                .filter(r -> r.assetId() == pdf.getAssetId()).findFirst().orElseThrow();
+        assertThat(projected.indexJobStatus()).isEqualTo("READY");
+        assertThat(projected.indexJobId()).isEqualTo(newerJobId);
+
+        // 공개 DTO JSON에는 indexJobId / index_job_id가 절대 노출되지 않는다
+        AssetDetailResponse detail = assetsService.getAssetDetail(ALICE, pdf.getAssetId());
+        assertThat(detail.getIndexStatus()).isEqualTo("READY");
+        String publicJson = new com.fasterxml.jackson.databind.ObjectMapper()
+                .findAndRegisterModules()
+                .writeValueAsString(detail);
+        assertThat(publicJson).doesNotContain("indexJobId").doesNotContain("index_job_id")
+                .doesNotContain(newerJobId.toString());
+    }
+
+    private String awaitRevokeOutboxStatus(Long assetId, String expectedStatus) throws InterruptedException {
+        String status = null;
+        for (int i = 0; i < 40; i++) {
+            status = jdbc.queryForObject(
+                    "SELECT status FROM asset_index_revoke_outbox WHERE asset_id = ?", String.class, assetId);
+            if (expectedStatus.equals(status)) {
+                return status;
+            }
+            Thread.sleep(50);
+        }
+        return status;
+    }
+
+    private void awaitRevokeAttemptCount(Long assetId, int minAttempts) throws InterruptedException {
+        for (int i = 0; i < 40; i++) {
+            Integer attempts = jdbc.queryForObject(
+                    "SELECT attempt_count FROM asset_index_revoke_outbox WHERE asset_id = ?", Integer.class, assetId);
+            if (attempts != null && attempts >= minAttempts) {
+                return;
+            }
+            Thread.sleep(50);
+        }
     }
 
     private void assertPublicIndexStatus(Long assetId, String expectedStatus, int expectedIndexed, int expectedTotal) {

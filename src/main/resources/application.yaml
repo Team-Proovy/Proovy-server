@@ -148,6 +148,7 @@ proovy:
     text-batch-size: ${INDEX_TEXT_BATCH_SIZE:20}
     scan-batch-size: ${INDEX_SCAN_BATCH_SIZE:5}
     lease-ttl: ${INDEX_LEASE_TTL:90s}
+    # Brain 스캔 배치 마감(기본 120s)보다 충분히 커야 마감 직전 부분 완료 응답을 안전하게 수신한다 (최소 순서: Server batch-timeout > Brain scan deadline).
     batch-timeout: ${INDEX_BATCH_TIMEOUT:180s}
     poll-interval: ${INDEX_POLL_INTERVAL:2s}
     grant-ttl-minutes: ${INDEX_GRANT_TTL_MINUTES:5}

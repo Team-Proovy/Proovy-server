@@ -3,36 +3,40 @@ package com.proovy.domain.asset.index;
 import com.proovy.global.infra.gcs.GcsService;
 import java.util.List;
 import java.util.Objects;
-import java.util.Optional;
 import org.springframework.jdbc.core.JdbcTemplate;
 
 /**
  * DB 승인 상태(job RUNNING·유효 lease/fence + asset ACTIVE NOTE_ASSET PDF + note ACTIVE + sha256/page_count 일치)를
  * 확인한 뒤에만 job 전용 단기 GET 서명 URL을 발급하는 {@link AssetIndexGrantProvider}.
  * <p>
+ * lease 만료/펜스 상실은 {@link GrantOutcome.LeaseLost}로, 유효한 lease 아래 자산·노트가 삭제/비활성인 경우만
+ * {@link GrantOutcome.AssetUnavailable}로 분리 반환해 만료된 복구 가능 job이 오취소되지 않게 한다.
  * URL은 DB나 로그에 절대 남기지 않는다.
  */
 public class StorageBackedAssetIndexGrantProvider implements AssetIndexGrantProvider {
 
-    private static final String VERIFY_JOB_ASSET_SQL = """
-            SELECT a.object_key, a.file_size
+    private static final String INSPECT_JOB_ASSET_SQL = """
+            SELECT (j.status = 'RUNNING'
+                    AND j.fence_token = ?
+                    AND j.lease_owner = ?
+                    AND j.lease_expires_at > now()) AS lease_valid,
+                   (a.id IS NOT NULL
+                    AND a.status = 'ACTIVE'
+                    AND a.purpose = 'NOTE_ASSET'
+                    AND a.mime_type = 'application/pdf'
+                    AND a.sha256 = j.sha256
+                    AND a.page_count = j.total_pages
+                    AND n.note_id IS NOT NULL
+                    AND n.status = 'ACTIVE') AS asset_valid,
+                   a.object_key,
+                   a.file_size
             FROM asset_index_jobs j
-            JOIN assets a ON a.id = j.asset_id AND a.note_id = j.note_id AND a.user_id = j.user_id
-            JOIN notes n ON n.note_id = j.note_id AND n.user_id = j.user_id
+            LEFT JOIN assets a ON a.id = j.asset_id AND a.note_id = j.note_id AND a.user_id = j.user_id
+            LEFT JOIN notes n ON n.note_id = j.note_id AND n.user_id = j.user_id
             WHERE j.job_id = ?
-              AND j.status = 'RUNNING'
-              AND j.fence_token = ?
-              AND j.lease_owner = ?
-              AND j.lease_expires_at > now()
-              AND a.status = 'ACTIVE'
-              AND a.purpose = 'NOTE_ASSET'
-              AND a.mime_type = 'application/pdf'
-              AND a.sha256 = j.sha256
-              AND a.page_count = j.total_pages
-              AND n.status = 'ACTIVE'
             """;
 
-    private record ApprovedAssetObject(String objectKey, Long fileSize) {
+    private record InspectionRow(boolean leaseValid, boolean assetValid, String objectKey, Long fileSize) {
     }
 
     private final JdbcTemplate jdbc;
@@ -49,30 +53,37 @@ public class StorageBackedAssetIndexGrantProvider implements AssetIndexGrantProv
     }
 
     @Override
-    public Optional<JobAssetGrant> issueGrantFor(AssetIndexJob job) {
+    public GrantOutcome resolveGrantFor(AssetIndexJob job) {
         if (job == null || job.fenceToken() == null || job.leaseOwner() == null) {
-            return Optional.empty();
+            return new GrantOutcome.LeaseLost();
         }
-        List<ApprovedAssetObject> rows = jdbc.query(
-                VERIFY_JOB_ASSET_SQL,
+        List<InspectionRow> rows = jdbc.query(
+                INSPECT_JOB_ASSET_SQL,
                 (rs, rowNum) -> {
                     long size = rs.getLong("file_size");
-                    return new ApprovedAssetObject(rs.getString("object_key"), rs.wasNull() ? null : size);
+                    return new InspectionRow(
+                            rs.getBoolean("lease_valid"),
+                            rs.getBoolean("asset_valid"),
+                            rs.getString("object_key"),
+                            rs.wasNull() ? null : size);
                 },
-                job.jobId(),
                 job.fenceToken(),
-                job.leaseOwner());
+                job.leaseOwner(),
+                job.jobId());
         if (rows.isEmpty()) {
-            return Optional.empty();
+            return new GrantOutcome.LeaseLost();
         }
-        ApprovedAssetObject approved = rows.getFirst();
-        if (approved.objectKey() == null || approved.objectKey().isBlank()) {
-            return Optional.empty();
+        InspectionRow row = rows.getFirst();
+        if (!row.leaseValid()) {
+            return new GrantOutcome.LeaseLost();
         }
-        String readUrl = gcsService.generatePresignedReadUrl(approved.objectKey(), grantTtlMinutes);
+        if (!row.assetValid() || row.objectKey() == null || row.objectKey().isBlank()) {
+            return new GrantOutcome.AssetUnavailable();
+        }
+        String readUrl = gcsService.generatePresignedReadUrl(row.objectKey(), grantTtlMinutes);
         if (readUrl == null || readUrl.isBlank()) {
-            return Optional.empty();
+            throw new IllegalStateException("GCS signed read URL returned blank");
         }
-        return Optional.of(new JobAssetGrant(readUrl, approved.fileSize()));
+        return new GrantOutcome.Issued(new JobAssetGrant(readUrl, row.fileSize()));
     }
 }

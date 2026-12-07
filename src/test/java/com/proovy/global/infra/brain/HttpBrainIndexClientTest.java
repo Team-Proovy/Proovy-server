@@ -202,6 +202,19 @@ class HttpBrainIndexClientTest {
         assertThatThrownBy(() -> HttpBrainIndexClient.validateBatchResponse(req, prematureReady))
                 .isInstanceOf(BrainIndexCallException.class);
 
+        // Incomplete final-range ack (pages 21..25 of 25 returning INDEXING with only 5 processed pages)
+        BrainIndexWire.BatchRequest finalRangeReq = new BrainIndexWire.BatchRequest(
+                BrainIndexWire.CONTRACT_VERSION, "job-1", 1, "fence-1", "10", "20",
+                BrainIndexWire.ASSET_KIND_NOTE_ASSET, BrainIndexWire.MIME_PDF,
+                sha, 1024L, 25, 21, 25, "pdf-index-v1", "https://storage.googleapis.com/b/o?sig=1");
+        BrainIndexWire.BatchResponse incompleteFinalAck = new BrainIndexWire.BatchResponse(
+                BrainIndexWire.CONTRACT_VERSION, "job-1", "10", "20", sha, "pdf-index-v1",
+                21, 25, 25, "SUCCEEDED", "INDEXING", 5, 5, 5, 0, 0, 0, java.util.List.of());
+        assertThatThrownBy(() -> HttpBrainIndexClient.validateBatchResponse(finalRangeReq, incompleteFinalAck))
+                .isInstanceOf(BrainIndexCallException.class)
+                .extracting(e -> ((BrainIndexCallException) e).kind())
+                .isEqualTo(BrainIndexCallException.Kind.MALFORMED_RESPONSE);
+
         // Job-scoped revoke ack must NOT complete an asset-wide revoke request
         BrainIndexWire.RevokeRequest assetWideReq = new BrainIndexWire.RevokeRequest(
                 BrainIndexWire.CONTRACT_VERSION, "10", "20", null, "asset_deleted");

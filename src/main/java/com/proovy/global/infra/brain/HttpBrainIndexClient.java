@@ -36,6 +36,7 @@ public class HttpBrainIndexClient implements BrainIndexClient {
 
     private static final String BATCHES_PATH = "/internal/v1/index/batches";
     private static final String REVOKE_PATH = "/internal/v1/index/revoke";
+    /** Brain 스캔 배치 마감(120s)보다 여유 있게 커야 마감 직전 부분 완료 응답을 유실하지 않는다. */
     private static final Duration DEFAULT_BATCH_TIMEOUT = Duration.ofSeconds(180);
     private static final Set<String> VALID_BATCH_STATUSES = Set.of("SUCCEEDED", "PARTIAL", "FAILED");
     private static final Set<String> VALID_INDEX_STATUSES = Set.of(
@@ -141,6 +142,10 @@ public class HttpBrainIndexClient implements BrainIndexClient {
                 || indexed != succeeded + limited
                 || processed > total
                 || processed < batchPageCount) {
+            throw BrainIndexCallException.of(BrainIndexCallException.Kind.MALFORMED_RESPONSE, 200, null);
+        }
+        // 마지막 페이지 구간 응답은 반드시 전체 페이지가 완료된 terminal 집계여야 한다(누락 페이지 READY 승격 차단).
+        if (req.endPage() == total && (processed < total || "INDEXING".equals(resp.indexStatus()))) {
             throw BrainIndexCallException.of(BrainIndexCallException.Kind.MALFORMED_RESPONSE, 200, null);
         }
         boolean statusConsistent = switch (resp.indexStatus()) {

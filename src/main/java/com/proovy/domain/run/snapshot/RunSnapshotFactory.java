@@ -251,12 +251,17 @@ public class RunSnapshotFactory {
         List<ActiveNotePdf> pdfs = new ArrayList<>(rows.size());
         for (ActiveNotePdfRow row : rows) {
             try {
+                NoteAssetIndexStatus status = mapIndexStatus(row.indexJobStatus());
+                String indexJobId = (status != NoteAssetIndexStatus.NOT_INDEXED && row.indexJobId() != null)
+                        ? row.indexJobId().toString()
+                        : null;
                 pdfs.add(new ActiveNotePdf(
                         String.valueOf(row.assetId()),
                         row.fileName(),
                         row.sha256(),
                         row.pageCount(),
-                        mapIndexStatus(row.indexJobStatus()),
+                        status,
+                        indexJobId,
                         null));
             } catch (InternalRunContractViolation e) {
                 log.warn("active note PDF {} omitted from run snapshot: not representable ({})",

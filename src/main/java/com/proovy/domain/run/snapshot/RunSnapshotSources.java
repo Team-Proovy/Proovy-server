@@ -71,10 +71,16 @@ public interface RunSnapshotSources {
             String sha256,
             Integer pageCount,
             String ocrStatus,
-            String indexJobStatus) {
+            String indexJobStatus,
+            UUID indexJobId) {
 
         public ActiveNotePdfRow(long assetId, String fileName, String sha256, Integer pageCount, String ocrStatus) {
-            this(assetId, fileName, sha256, pageCount, ocrStatus, null);
+            this(assetId, fileName, sha256, pageCount, ocrStatus, null, null);
+        }
+
+        public ActiveNotePdfRow(
+                long assetId, String fileName, String sha256, Integer pageCount, String ocrStatus, String indexJobStatus) {
+            this(assetId, fileName, sha256, pageCount, ocrStatus, indexJobStatus, null);
         }
     }
 }
