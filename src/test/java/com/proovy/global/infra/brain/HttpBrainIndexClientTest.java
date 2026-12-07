@@ -98,15 +98,20 @@ class HttpBrainIndexClientTest {
         HttpBrainIndexClient client = newClient(server.getAddress().getPort());
         String secretSignedUrl = "https://storage.googleapis.com/bucket/a.pdf?X-Goog-Signature=supersecret";
         BrainIndexWire.BatchRequest req = new BrainIndexWire.BatchRequest(
-                BrainIndexWire.CONTRACT_VERSION, "job-1", "10", "20",
+                BrainIndexWire.CONTRACT_VERSION, "job-1", 1, "fence-secret-1", "10", "20",
                 BrainIndexWire.ASSET_KIND_NOTE_ASSET, BrainIndexWire.MIME_PDF,
                 "a".repeat(64), 1024L, 40, 1, 20, "pdf-index-v1", secretSignedUrl);
 
-        assertThat(req.toString()).doesNotContain("supersecret").contains("<redacted>");
+        assertThat(req.toString())
+                .doesNotContain("supersecret")
+                .doesNotContain("fence-secret-1")
+                .contains("<redacted>");
 
         BrainIndexWire.BatchResponse batchResp = client.indexBatch(req);
         assertThat(batchAuth.get()).isEqualTo("Bearer test-shared-token");
         assertThat(batchBody.get()).contains("\"contract_version\":\"internal-index-v1\"");
+        assertThat(batchBody.get()).contains("\"attempt\":1");
+        assertThat(batchBody.get()).contains("\"fence_token\":\"fence-secret-1\"");
         assertThat(batchBody.get()).contains("\"asset_kind\":\"note_asset\"");
         assertThat(batchResp.indexStatus()).isEqualTo("INDEXING");
         assertThat(batchResp.indexedPages()).isEqualTo(20);
@@ -134,7 +139,7 @@ class HttpBrainIndexClientTest {
         HttpBrainIndexClient client = newClient(server.getAddress().getPort());
         String secretSignedUrl = "https://storage.googleapis.com/bucket/a.pdf?X-Goog-Signature=topsecret";
         BrainIndexWire.BatchRequest req = new BrainIndexWire.BatchRequest(
-                BrainIndexWire.CONTRACT_VERSION, "job-1", "10", "20",
+                BrainIndexWire.CONTRACT_VERSION, "job-1", 1, "fence-1", "10", "20",
                 BrainIndexWire.ASSET_KIND_NOTE_ASSET, BrainIndexWire.MIME_PDF,
                 "a".repeat(64), 1024L, 40, 1, 20, "pdf-index-v1", secretSignedUrl);
 
@@ -157,6 +162,55 @@ class HttpBrainIndexClientTest {
                 .isRetryable()).isTrue();
         assertThat(BrainIndexCallException.of(BrainIndexCallException.Kind.UNAVAILABLE, 503, null)
                 .isRetryable()).isTrue();
+
+        // 409 stale_lease / stale_attempt / fence_mismatch -> STALE_LEASE (non-retryable, fenced-out)
+        com.fasterxml.jackson.databind.ObjectMapper mapper = new com.fasterxml.jackson.databind.ObjectMapper();
+        assertThat(HttpBrainIndexClient.classifyError(409, mapper.readTree("{\"error\":\"conflict\",\"reason\":\"stale_attempt\"}")).kind())
+                .isEqualTo(BrainIndexCallException.Kind.STALE_LEASE);
+        assertThat(HttpBrainIndexClient.classifyError(409, mapper.readTree("{\"error\":\"conflict\",\"reason\":\"fence_mismatch\"}")).kind())
+                .isEqualTo(BrainIndexCallException.Kind.STALE_LEASE);
+    }
+
+    @Test
+    void rejectsMalformedBatchAndMismatchedScopeRevokeAcks() throws IOException {
+        String sha = "a".repeat(64);
+        BrainIndexWire.BatchRequest req = new BrainIndexWire.BatchRequest(
+                BrainIndexWire.CONTRACT_VERSION, "job-1", 1, "fence-1", "10", "20",
+                BrainIndexWire.ASSET_KIND_NOTE_ASSET, BrainIndexWire.MIME_PDF,
+                sha, 1024L, 40, 1, 20, "pdf-index-v1", "https://storage.googleapis.com/b/o?sig=1");
+
+        // Mismatched page range
+        BrainIndexWire.BatchResponse badRange = new BrainIndexWire.BatchResponse(
+                BrainIndexWire.CONTRACT_VERSION, "job-1", "10", "20", sha, "pdf-index-v1",
+                1, 10, 40, "SUCCEEDED", "INDEXING", 10, 10, 10, 0, 0, 0, java.util.List.of());
+        assertThatThrownBy(() -> HttpBrainIndexClient.validateBatchResponse(req, badRange))
+                .isInstanceOf(BrainIndexCallException.class)
+                .extracting(e -> ((BrainIndexCallException) e).kind())
+                .isEqualTo(BrainIndexCallException.Kind.MALFORMED_RESPONSE);
+
+        // Missing count (null) instead of defaulting to 0
+        BrainIndexWire.BatchResponse missingCount = new BrainIndexWire.BatchResponse(
+                BrainIndexWire.CONTRACT_VERSION, "job-1", "10", "20", sha, "pdf-index-v1",
+                1, 20, 40, "SUCCEEDED", "INDEXING", null, 20, 20, 0, 0, 0, java.util.List.of());
+        assertThatThrownBy(() -> HttpBrainIndexClient.validateBatchResponse(req, missingCount))
+                .isInstanceOf(BrainIndexCallException.class);
+
+        // Inconsistent READY status when processed < total
+        BrainIndexWire.BatchResponse prematureReady = new BrainIndexWire.BatchResponse(
+                BrainIndexWire.CONTRACT_VERSION, "job-1", "10", "20", sha, "pdf-index-v1",
+                1, 20, 40, "SUCCEEDED", "READY", 20, 20, 20, 0, 0, 0, java.util.List.of());
+        assertThatThrownBy(() -> HttpBrainIndexClient.validateBatchResponse(req, prematureReady))
+                .isInstanceOf(BrainIndexCallException.class);
+
+        // Job-scoped revoke ack must NOT complete an asset-wide revoke request
+        BrainIndexWire.RevokeRequest assetWideReq = new BrainIndexWire.RevokeRequest(
+                BrainIndexWire.CONTRACT_VERSION, "10", "20", null, "asset_deleted");
+        BrainIndexWire.RevokeResponse jobScopedAck = new BrainIndexWire.RevokeResponse(
+                BrainIndexWire.CONTRACT_VERSION, "10", "20", "job-1", "job", "REVOKED", false, 5);
+        assertThatThrownBy(() -> HttpBrainIndexClient.validateRevokeResponse(assetWideReq, jobScopedAck))
+                .isInstanceOf(BrainIndexCallException.class)
+                .extracting(e -> ((BrainIndexCallException) e).kind())
+                .isEqualTo(BrainIndexCallException.Kind.MALFORMED_RESPONSE);
     }
 
     private static HttpBrainIndexClient newClient(int port) {

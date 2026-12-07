@@ -11,7 +11,6 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.TimeoutException;
 import org.springframework.core.io.buffer.DataBufferLimitException;
-import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
 import org.springframework.http.client.reactive.ReactorClientHttpConnector;
 import org.springframework.web.reactive.function.client.ClientResponse;
@@ -30,16 +29,24 @@ import reactor.netty.http.client.PrematureCloseException;
  *   <li>{@code POST /internal/v1/index/batches}</li>
  *   <li>{@code POST /internal/v1/index/revoke}</li>
  * </ul>
- * 서비스 인증 header만 보내며, redirect를 거부하고 오류에 URL·토큰·원시 응답 본문을 남기지 않는다.
+ * 서비스 인증 header만 보내며, redirect를 거부하고, 응답의 모든 범위·카운트·불변식을 검증하며,
+ * 오류에 URL·토큰·원시 응답 본문을 남기지 않는다.
  */
 public class HttpBrainIndexClient implements BrainIndexClient {
 
     private static final String BATCHES_PATH = "/internal/v1/index/batches";
     private static final String REVOKE_PATH = "/internal/v1/index/revoke";
-    private static final Duration DEFAULT_BATCH_TIMEOUT = Duration.ofSeconds(90);
+    private static final Duration DEFAULT_BATCH_TIMEOUT = Duration.ofSeconds(180);
+    private static final Set<String> VALID_BATCH_STATUSES = Set.of("SUCCEEDED", "PARTIAL", "FAILED");
+    private static final Set<String> VALID_INDEX_STATUSES = Set.of(
+            "INDEXING", "READY", "READY_WITH_LIMITATIONS", "FAILED");
     private static final Set<String> SAFE_REASONS = Set.of(
             "asset_revoked",
             "job_revoked",
+            "stale_lease",
+            "stale_attempt",
+            "stale_fence",
+            "fence_mismatch",
             "job_scope_mismatch",
             "url_rejected",
             "sha256_mismatch",
@@ -88,12 +95,7 @@ public class HttpBrainIndexClient implements BrainIndexClient {
         Objects.requireNonNull(request, "request");
         BrainIndexWire.BatchResponse response = postJson(
                 BATCHES_PATH, request, BrainIndexWire.BatchResponse.class, batchTimeout);
-        if (response == null
-                || !request.jobId().equals(response.jobId())
-                || !request.assetId().equals(response.assetId())
-                || !request.noteId().equals(response.noteId())) {
-            throw BrainIndexCallException.of(BrainIndexCallException.Kind.MALFORMED_RESPONSE, 200, null);
-        }
+        validateBatchResponse(request, response);
         return response;
     }
 
@@ -102,13 +104,78 @@ public class HttpBrainIndexClient implements BrainIndexClient {
         Objects.requireNonNull(request, "request");
         BrainIndexWire.RevokeResponse response = postJson(
                 REVOKE_PATH, request, BrainIndexWire.RevokeResponse.class, requestTimeout);
-        if (response == null
-                || !request.assetId().equals(response.assetId())
-                || !request.noteId().equals(response.noteId())
-                || !"REVOKED".equals(response.status())) {
+        validateRevokeResponse(request, response);
+        return response;
+    }
+
+    static void validateBatchResponse(BrainIndexWire.BatchRequest req, BrainIndexWire.BatchResponse resp) {
+        if (resp == null
+                || !BrainIndexWire.CONTRACT_VERSION.equals(resp.contractVersion())
+                || !req.jobId().equals(resp.jobId())
+                || !req.noteId().equals(resp.noteId())
+                || !req.assetId().equals(resp.assetId())
+                || !req.sha256().equals(resp.sha256())
+                || !req.extractionVersion().equals(resp.extractionVersion())
+                || resp.startPage() == null || resp.startPage() != req.startPage()
+                || resp.endPage() == null || resp.endPage() != req.endPage()
+                || resp.totalPages() == null || resp.totalPages() != req.totalPages()
+                || resp.batchStatus() == null || !VALID_BATCH_STATUSES.contains(resp.batchStatus())
+                || resp.indexStatus() == null || !VALID_INDEX_STATUSES.contains(resp.indexStatus())
+                || resp.processedPages() == null || resp.processedPages() < 0
+                || resp.indexedPages() == null || resp.indexedPages() < 0
+                || resp.succeededPages() == null || resp.succeededPages() < 0
+                || resp.limitedPages() == null || resp.limitedPages() < 0
+                || resp.failedPages() == null || resp.failedPages() < 0
+                || resp.vlmCalls() == null || resp.vlmCalls() < 0) {
             throw BrainIndexCallException.of(BrainIndexCallException.Kind.MALFORMED_RESPONSE, 200, null);
         }
-        return response;
+        int processed = resp.processedPages();
+        int indexed = resp.indexedPages();
+        int succeeded = resp.succeededPages();
+        int limited = resp.limitedPages();
+        int failed = resp.failedPages();
+        int total = resp.totalPages();
+        int batchPageCount = req.endPage() - req.startPage() + 1;
+
+        if (processed != succeeded + limited + failed
+                || indexed != succeeded + limited
+                || processed > total
+                || processed < batchPageCount) {
+            throw BrainIndexCallException.of(BrainIndexCallException.Kind.MALFORMED_RESPONSE, 200, null);
+        }
+        boolean statusConsistent = switch (resp.indexStatus()) {
+            case "INDEXING" -> processed < total;
+            case "READY" -> processed == total && failed == 0 && limited == 0;
+            case "READY_WITH_LIMITATIONS" -> processed == total && indexed > 0 && (failed > 0 || limited > 0);
+            case "FAILED" -> processed == total && indexed == 0;
+            default -> false;
+        };
+        if (!statusConsistent) {
+            throw BrainIndexCallException.of(BrainIndexCallException.Kind.MALFORMED_RESPONSE, 200, null);
+        }
+    }
+
+    static void validateRevokeResponse(BrainIndexWire.RevokeRequest req, BrainIndexWire.RevokeResponse resp) {
+        if (resp == null
+                || !BrainIndexWire.CONTRACT_VERSION.equals(resp.contractVersion())
+                || !req.noteId().equals(resp.noteId())
+                || !req.assetId().equals(resp.assetId())
+                || !"REVOKED".equals(resp.status())
+                || resp.alreadyRevoked() == null
+                || resp.purgedPages() == null
+                || resp.purgedPages() < 0) {
+            throw BrainIndexCallException.of(BrainIndexCallException.Kind.MALFORMED_RESPONSE, 200, null);
+        }
+        if (req.jobId() == null) {
+            // 자산 단위 revoke는 반드시 asset scope + null job_id 응답이어야 완료로 인정한다.
+            if (!"asset".equals(resp.scope()) || resp.jobId() != null) {
+                throw BrainIndexCallException.of(BrainIndexCallException.Kind.MALFORMED_RESPONSE, 200, null);
+            }
+        } else {
+            if (!"job".equals(resp.scope()) || !req.jobId().equals(resp.jobId())) {
+                throw BrainIndexCallException.of(BrainIndexCallException.Kind.MALFORMED_RESPONSE, 200, null);
+            }
+        }
     }
 
     private <T> T postJson(String path, Object payload, Class<T> responseType, Duration timeout) {
@@ -181,6 +248,16 @@ public class HttpBrainIndexClient implements BrainIndexClient {
             case 409 -> {
                 if ("revoked".equals(error)) {
                     yield BrainIndexCallException.of(BrainIndexCallException.Kind.REVOKED, status, safeReason);
+                }
+                if ("stale_lease".equals(error)
+                        || "stale_attempt".equals(error)
+                        || "stale_fence".equals(error)
+                        || "fence_mismatch".equals(error)
+                        || "stale_lease".equals(rawReason)
+                        || "stale_attempt".equals(rawReason)
+                        || "stale_fence".equals(rawReason)
+                        || "fence_mismatch".equals(rawReason)) {
+                    yield BrainIndexCallException.of(BrainIndexCallException.Kind.STALE_LEASE, status, safeReason);
                 }
                 yield BrainIndexCallException.of(BrainIndexCallException.Kind.JOB_SCOPE_MISMATCH, status, safeReason);
             }

@@ -10,6 +10,7 @@ import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -19,10 +20,16 @@ import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.context.SmartLifecycle;
 
 /**
- * Note Asset PDF 전용 색인 워커.
+ * Note Asset PDF 전용 색인 워커 및 revoke outbox 복구 루프.
  * <p>
  * 풀이 실행 슬롯({@code RunCoordinator})과 완전히 분리된 스레드 풀·세마포어·lease·fence 소유권으로
  * {@code asset_index_jobs}를 페이지 조각(bounded batch) 단위로 처리한다.
+ * <ul>
+ *   <li>{@code BrainIndexClient}가 구성돼 있으면 {@code workerEnabled=false}여도 revoke outbox 복구 루프는
+ *       항상 기동해 삭제된 자산의 Brain tombstone 전달을 보장한다.</li>
+ *   <li>배치 호출 중에는 {@code leaseTtl / 3} 주기로 lease를 갱신해 장시간 스캔 배치 중 조기 takeover를 막는다.</li>
+ *   <li>grant 발급 예외는 fenced retry 경로({@code GRANT_ISSUANCE_FAILED})로 흡수해 무한 재시도·고착을 막는다.</li>
+ * </ul>
  */
 @Slf4j
 public class AssetIndexWorker implements SmartLifecycle {
@@ -35,8 +42,12 @@ public class AssetIndexWorker implements SmartLifecycle {
     private final String workerOwner;
 
     private final AtomicBoolean running = new AtomicBoolean(false);
+    private final AtomicBoolean batchPollingActive = new AtomicBoolean(false);
+    private final AtomicBoolean revokeRecoveryActive = new AtomicBoolean(false);
     private final Semaphore slots;
-    private volatile ScheduledExecutorService scheduler;
+    private volatile ScheduledExecutorService batchScheduler;
+    private volatile ScheduledExecutorService revokeScheduler;
+    private volatile ScheduledExecutorService heartbeatScheduler;
     private volatile ExecutorService executor;
 
     public AssetIndexWorker(
@@ -69,36 +80,63 @@ public class AssetIndexWorker implements SmartLifecycle {
         return workerOwner;
     }
 
+    public boolean isBatchPollingActive() {
+        return batchPollingActive.get();
+    }
+
+    public boolean isRevokeRecoveryActive() {
+        return revokeRecoveryActive.get();
+    }
+
     @Override
     public void start() {
-        if (!properties.workerEnabled()) {
-            log.info("[AssetIndexWorker] proovy.index.worker-enabled=false; 백그라운드 워커를 시작하지 않습니다.");
-            return;
-        }
         if (brainIndexClientProvider.getIfAvailable() == null) {
-            log.warn("[AssetIndexWorker] BrainIndexClient 빈이 없어 색인 워커를 시작하지 않습니다.");
+            log.info("[AssetIndexWorker] BrainIndexClient 미구성; 색인 워커 및 revoke 복구 루프를 시작하지 않습니다.");
             return;
         }
         if (!running.compareAndSet(false, true)) {
             return;
         }
+
+        // 1. Revoke outbox 복구 루프는 Brain client가 있으면 workerEnabled=false여도 항상 시작한다.
+        long revokeMs = properties.revokePollInterval().toMillis();
+        this.revokeScheduler = Executors.newSingleThreadScheduledExecutor(r -> {
+            Thread t = new Thread(r, "asset-index-revoke-scheduler");
+            t.setDaemon(true);
+            return t;
+        });
+        revokeScheduler.scheduleWithFixedDelay(this::drainRevokesSafely, 0L, revokeMs, TimeUnit.MILLISECONDS);
+        revokeRecoveryActive.set(true);
+
+        // 2. 배치 색인 워커는 workerEnabled=true일 때만 시작한다.
+        if (!properties.workerEnabled()) {
+            log.info("[AssetIndexWorker] proovy.index.worker-enabled=false; revoke 복구 루프만 활성화했습니다. owner={}",
+                    workerOwner);
+            return;
+        }
+
         AtomicInteger workerSeq = new AtomicInteger(1);
         this.executor = Executors.newFixedThreadPool(properties.maxConcurrentJobs(), r -> {
             Thread t = new Thread(r, "asset-index-worker-" + workerSeq.getAndIncrement());
             t.setDaemon(true);
             return t;
         });
-        this.scheduler = Executors.newSingleThreadScheduledExecutor(r -> {
+        this.heartbeatScheduler = Executors.newSingleThreadScheduledExecutor(r -> {
+            Thread t = new Thread(r, "asset-index-heartbeat");
+            t.setDaemon(true);
+            return t;
+        });
+        this.batchScheduler = Executors.newSingleThreadScheduledExecutor(r -> {
             Thread t = new Thread(r, "asset-index-scheduler");
             t.setDaemon(true);
             return t;
         });
         long pollMs = properties.pollInterval().toMillis();
-        long revokeMs = properties.revokePollInterval().toMillis();
-        scheduler.scheduleWithFixedDelay(this::pollAndDispatch, 0L, pollMs, TimeUnit.MILLISECONDS);
-        scheduler.scheduleWithFixedDelay(this::drainRevokesSafely, revokeMs, revokeMs, TimeUnit.MILLISECONDS);
-        log.info("[AssetIndexWorker] 시작됨 - owner: {}, maxConcurrentJobs: {}, textBatch: {}, scanBatch: {}",
-                workerOwner, properties.maxConcurrentJobs(), properties.textBatchSize(), properties.scanBatchSize());
+        batchScheduler.scheduleWithFixedDelay(this::pollAndDispatch, 0L, pollMs, TimeUnit.MILLISECONDS);
+        batchPollingActive.set(true);
+        log.info("[AssetIndexWorker] 시작됨 - owner: {}, maxConcurrentJobs: {}, textBatch: {}, scanBatch: {}, leaseTtl: {}, batchTimeout: {}",
+                workerOwner, properties.maxConcurrentJobs(), properties.textBatchSize(), properties.scanBatchSize(),
+                properties.leaseTtl(), properties.batchTimeout());
     }
 
     @Override
@@ -106,10 +144,11 @@ public class AssetIndexWorker implements SmartLifecycle {
         if (!running.compareAndSet(true, false)) {
             return;
         }
-        ScheduledExecutorService sched = this.scheduler;
-        if (sched != null) {
-            sched.shutdownNow();
-        }
+        batchPollingActive.set(false);
+        revokeRecoveryActive.set(false);
+        shutdownNowSafely(batchScheduler);
+        shutdownNowSafely(revokeScheduler);
+        shutdownNowSafely(heartbeatScheduler);
         ExecutorService exec = this.executor;
         if (exec != null) {
             exec.shutdown();
@@ -125,6 +164,12 @@ public class AssetIndexWorker implements SmartLifecycle {
         log.info("[AssetIndexWorker] 중지됨 - owner: {}", workerOwner);
     }
 
+    private static void shutdownNowSafely(ScheduledExecutorService service) {
+        if (service != null) {
+            service.shutdownNow();
+        }
+    }
+
     @Override
     public boolean isRunning() {
         return running.get();
@@ -136,10 +181,10 @@ public class AssetIndexWorker implements SmartLifecycle {
     }
 
     private void pollAndDispatch() {
-        if (!running.get()) {
+        if (!running.get() || !batchPollingActive.get()) {
             return;
         }
-        while (running.get() && slots.tryAcquire()) {
+        while (running.get() && batchPollingActive.get() && slots.tryAcquire()) {
             boolean dispatched = false;
             try {
                 Optional<AssetIndexJob> claimed = claimNext();
@@ -212,7 +257,7 @@ public class AssetIndexWorker implements SmartLifecycle {
 
     /**
      * claim된 job의 현재 cursor({@code nextPage})에서 정확히 한 배치만 실행하고 DB 상태를 갱신한다.
-     * 재시작/삭제 경합 통합 테스트에서 중간 단계를 결정적으로 검증할 때도 사용한다.
+     * 배치 실행 중에는 lease heartbeat를 주기적으로 갱신해 장시간 스캔 배치의 조기 takeover를 막는다.
      */
     public BatchStepResult executeSingleBatch(AssetIndexJob current, int requestedBatchSize) {
         BrainIndexClient client = brainIndexClientProvider.getIfAvailable();
@@ -222,8 +267,20 @@ public class AssetIndexWorker implements SmartLifecycle {
         }
         int effectiveBatchSize = Math.max(1, Math.min(BrainIndexWire.MAX_BATCH_PAGES, requestedBatchSize));
 
-        // 1. 자산 ACTIVE + job RUNNING/fence 유효성 확인 후 job 전용 단기 서명 URL 발급
-        Optional<AssetIndexGrantProvider.JobAssetGrant> grantOpt = grantProvider.issueGrantFor(current);
+        // 1. 자산 ACTIVE + job RUNNING/fence 유효성 확인 후 job 전용 단기 서명 URL 발급.
+        //    발급 예외(GCS 서명/스토리지 장애)는 fenced retry로 흡수해 무한 RUNNING 고착을 막는다.
+        Optional<AssetIndexGrantProvider.JobAssetGrant> grantOpt;
+        try {
+            grantOpt = grantProvider.issueGrantFor(current);
+        } catch (RuntimeException e) {
+            Duration backoff = AssetIndexCoordinationService.computeBackoff(
+                    properties.retryBackoff(), current.batchRetryCount());
+            jobStore.recordRetryableFailure(
+                    current.jobId(), current.fenceToken(), current.leaseOwner(), "GRANT_ISSUANCE_FAILED", backoff);
+            log.warn("[AssetIndexWorker] job grant 발급 실패로 백오프 재시도 예약 - jobId: {}, assetId: {}, retry: {}",
+                    current.jobId(), current.assetId(), current.batchRetryCount() + 1);
+            return new BatchStepResult(null, effectiveBatchSize, false);
+        }
         if (grantOpt.isEmpty()) {
             jobStore.markCanceledIfOwned(
                     current.jobId(), current.fenceToken(), current.leaseOwner(), "asset_unavailable");
@@ -239,6 +296,8 @@ public class AssetIndexWorker implements SmartLifecycle {
         BrainIndexWire.BatchRequest request = new BrainIndexWire.BatchRequest(
                 BrainIndexWire.CONTRACT_VERSION,
                 current.jobId().toString(),
+                current.attempt(),
+                current.fenceToken(),
                 String.valueOf(current.noteId()),
                 String.valueOf(current.assetId()),
                 BrainIndexWire.ASSET_KIND_NOTE_ASSET,
@@ -251,11 +310,34 @@ public class AssetIndexWorker implements SmartLifecycle {
                 current.extractionVersion(),
                 grant.readUrl());
 
-        // 2. DB 트랜잭션 밖에서 Brain 동기 batch API 호출
+        // 2. DB 트랜잭션 밖에서 Brain 동기 batch API 호출 (호출 중 lease heartbeat 갱신)
         BrainIndexWire.BatchResponse response;
+        ScheduledExecutorService tempHeartbeat = null;
+        ScheduledFuture<?> heartbeatFuture = null;
         try {
+            ScheduledExecutorService hbExec = this.heartbeatScheduler;
+            if (hbExec == null) {
+                tempHeartbeat = Executors.newSingleThreadScheduledExecutor(r -> {
+                    Thread t = new Thread(r, "asset-index-heartbeat-once");
+                    t.setDaemon(true);
+                    return t;
+                });
+                hbExec = tempHeartbeat;
+            }
+            long renewIntervalMs = Math.max(500L, properties.leaseTtl().toMillis() / 3L);
+            heartbeatFuture = hbExec.scheduleWithFixedDelay(
+                    () -> renewLeaseSafely(current),
+                    renewIntervalMs,
+                    renewIntervalMs,
+                    TimeUnit.MILLISECONDS);
             response = client.indexBatch(request);
         } catch (BrainIndexCallException e) {
+            if (e.kind() == BrainIndexCallException.Kind.STALE_LEASE) {
+                // 다른 워커가 더 높은 attempt/fence로 takeover한 상태이므로 DB 행을 건드리지 않고 즉시 중단한다.
+                log.info("[AssetIndexWorker] Brain stale lease/fence(409) 수신으로 즉시 중단(fenced-out) - jobId: {}, attempt: {}",
+                        current.jobId(), current.attempt());
+                return new BatchStepResult(null, effectiveBatchSize, true);
+            }
             handleCallException(current, e);
             return new BatchStepResult(null, effectiveBatchSize, false);
         } catch (RuntimeException e) {
@@ -266,11 +348,23 @@ public class AssetIndexWorker implements SmartLifecycle {
             log.warn("[AssetIndexWorker] 배치 호출 예기치 못한 오류 - jobId: {}, pages: {}..{}",
                     current.jobId(), startPage, endPage);
             return new BatchStepResult(null, effectiveBatchSize, false);
+        } finally {
+            if (heartbeatFuture != null) {
+                heartbeatFuture.cancel(false);
+            }
+            if (tempHeartbeat != null) {
+                tempHeartbeat.shutdownNow();
+            }
         }
 
         // 3. 다음 배치 크기 결정(스캔 페이지가 감지되면 scanBatchSize로 축소)
         int nextBatchSize = isScanHeavy(response) ? properties.scanBatchSize() : effectiveBatchSize;
         int nextPage = endPage + 1;
+        int processedPages = nonNullInt(response.processedPages());
+        int indexedPages = nonNullInt(response.indexedPages());
+        int succeededPages = nonNullInt(response.succeededPages());
+        int limitedPages = nonNullInt(response.limitedPages());
+        int failedPages = nonNullInt(response.failedPages());
         AssetIndexJobStatus nextStatus = resolveNextStatus(current.totalPages(), endPage, response);
 
         // 4. 펜싱된 DB 진행 반영 (삭제·취소·takeover로 펜스를 잃었으면 0 rows -> 즉시 중단)
@@ -279,11 +373,11 @@ public class AssetIndexWorker implements SmartLifecycle {
                 current.fenceToken(),
                 current.leaseOwner(),
                 nextPage,
-                response.processedPages(),
-                response.indexedPages(),
-                response.succeededPages(),
-                response.limitedPages(),
-                response.failedPages(),
+                processedPages,
+                indexedPages,
+                succeededPages,
+                limitedPages,
+                failedPages,
                 nextStatus,
                 properties.leaseTtl());
         if (!updated) {
@@ -294,7 +388,7 @@ public class AssetIndexWorker implements SmartLifecycle {
 
         if (nextStatus.isTerminal()) {
             log.info("[AssetIndexWorker] 색인 완료 - jobId: {}, assetId: {}, status: {}, indexed: {}/{}",
-                    current.jobId(), current.assetId(), nextStatus, response.indexedPages(), current.totalPages());
+                    current.jobId(), current.assetId(), nextStatus, indexedPages, current.totalPages());
             return new BatchStepResult(null, nextBatchSize, false);
         }
 
@@ -308,11 +402,11 @@ public class AssetIndexWorker implements SmartLifecycle {
                 current.totalPages(),
                 AssetIndexJobStatus.RUNNING,
                 nextPage,
-                response.processedPages(),
-                response.indexedPages(),
-                response.succeededPages(),
-                response.limitedPages(),
-                response.failedPages(),
+                processedPages,
+                indexedPages,
+                succeededPages,
+                limitedPages,
+                failedPages,
                 current.attempt(),
                 0,
                 current.maxBatchRetries(),
@@ -323,6 +417,18 @@ public class AssetIndexWorker implements SmartLifecycle {
                 current.createdAt(),
                 current.updatedAt());
         return new BatchStepResult(advanced, nextBatchSize, false);
+    }
+
+    private void renewLeaseSafely(AssetIndexJob job) {
+        try {
+            boolean renewed = jobStore.renewLease(
+                    job.jobId(), job.fenceToken(), job.leaseOwner(), properties.leaseTtl());
+            if (!renewed) {
+                log.debug("[AssetIndexWorker] lease 갱신 실패(취소 또는 takeover) - jobId: {}", job.jobId());
+            }
+        } catch (RuntimeException e) {
+            log.warn("[AssetIndexWorker] lease 갱신 중 일시 오류 - jobId: {}", job.jobId());
+        }
     }
 
     private void handleCallException(AssetIndexJob current, BrainIndexCallException e) {
@@ -349,7 +455,7 @@ public class AssetIndexWorker implements SmartLifecycle {
     }
 
     private static boolean isScanHeavy(BrainIndexWire.BatchResponse response) {
-        if (response.vlmCalls() > 0) {
+        if (response.vlmCalls() != null && response.vlmCalls() > 0) {
             return true;
         }
         if (response.pages() == null) {
@@ -359,9 +465,14 @@ public class AssetIndexWorker implements SmartLifecycle {
                 .anyMatch(p -> "scan_vlm".equals(p.extractionMethod()));
     }
 
+    private static int nonNullInt(Integer value) {
+        return value != null ? value : 0;
+    }
+
     static AssetIndexJobStatus resolveNextStatus(
             int totalPages, int endPage, BrainIndexWire.BatchResponse response) {
-        boolean finished = endPage >= totalPages || response.processedPages() >= totalPages;
+        int processed = nonNullInt(response.processedPages());
+        boolean finished = endPage >= totalPages || processed >= totalPages;
         if (!finished) {
             return AssetIndexJobStatus.RUNNING;
         }
@@ -381,11 +492,14 @@ public class AssetIndexWorker implements SmartLifecycle {
                 }
             }
         }
-        int usable = response.succeededPages() + response.limitedPages();
+        int succeeded = nonNullInt(response.succeededPages());
+        int limited = nonNullInt(response.limitedPages());
+        int failed = nonNullInt(response.failedPages());
+        int usable = succeeded + limited;
         if (usable <= 0) {
             return AssetIndexJobStatus.FAILED;
         }
-        if (response.failedPages() > 0 || response.limitedPages() > 0) {
+        if (failed > 0 || limited > 0) {
             return AssetIndexJobStatus.READY_WITH_LIMITATIONS;
         }
         return AssetIndexJobStatus.READY;

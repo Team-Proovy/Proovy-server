@@ -17,12 +17,15 @@ public record AssetIndexProperties(
         @DefaultValue("20") int textBatchSize,
         @DefaultValue("5") int scanBatchSize,
         @DefaultValue("90s") Duration leaseTtl,
+        @DefaultValue("180s") Duration batchTimeout,
         @DefaultValue("2s") Duration pollInterval,
         @DefaultValue("5") int grantTtlMinutes,
         @DefaultValue("3") int maxBatchRetries,
         @DefaultValue("5s") Duration retryBackoff,
         @DefaultValue("10") int revokeMaxAttempts,
         @DefaultValue("5s") Duration revokeRetryBackoff,
+        @DefaultValue("5m") Duration revokeMaxBackoff,
+        @DefaultValue("30s") Duration revokeLeaseTtl,
         @DefaultValue("5s") Duration revokePollInterval) {
 
     public AssetIndexProperties {
@@ -41,6 +44,7 @@ public record AssetIndexProperties(
                     + BrainIndexWire.MAX_BATCH_PAGES);
         }
         requirePositive(leaseTtl, "lease-ttl");
+        requirePositive(batchTimeout, "batch-timeout");
         requirePositive(pollInterval, "poll-interval");
         if (grantTtlMinutes < 1) {
             throw new IllegalArgumentException("proovy.index.grant-ttl-minutes must be >= 1");
@@ -53,6 +57,8 @@ public record AssetIndexProperties(
             throw new IllegalArgumentException("proovy.index.revoke-max-attempts must be >= 1");
         }
         requirePositive(revokeRetryBackoff, "revoke-retry-backoff");
+        requirePositive(revokeMaxBackoff, "revoke-max-backoff");
+        requirePositive(revokeLeaseTtl, "revoke-lease-ttl");
         requirePositive(revokePollInterval, "revoke-poll-interval");
     }
 
@@ -64,12 +70,15 @@ public record AssetIndexProperties(
                 20,
                 5,
                 Duration.ofSeconds(90),
+                Duration.ofSeconds(180),
                 Duration.ofSeconds(2),
                 5,
                 3,
                 Duration.ofSeconds(5),
                 10,
                 Duration.ofSeconds(5),
+                Duration.ofMinutes(5),
+                Duration.ofSeconds(30),
                 Duration.ofSeconds(5));
     }
 

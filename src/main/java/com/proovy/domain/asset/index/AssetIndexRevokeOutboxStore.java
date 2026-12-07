@@ -3,6 +3,8 @@ package com.proovy.domain.asset.index;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Objects;
 import java.util.UUID;
@@ -12,6 +14,11 @@ import org.springframework.stereotype.Repository;
 
 /**
  * 삭제된 Note Asset PDF에 대한 Brain {@code POST /internal/v1/index/revoke} 멱등 전달용 영속 outbox.
+ * <p>
+ * 모든 전달 시도는 {@code FOR UPDATE SKIP LOCKED}와 {@code lease_owner}/{@code lease_expires_at}로
+ * 선점(claim)·펜싱되어, post-commit 경로와 다중 스케줄러가 동일 항목을 중복 소비하지 않는다.
+ * 일시적 장애({@link #recordTransientFailure})는 상한 백오프로 영구 재시도 가능 상태({@code PENDING})를 유지하고,
+ * 영구 오류({@link #recordPermanentFailure})만 {@code FAILED}로 기록하며 {@link #requeueFailed(long)}로 재처리할 수 있다.
  */
 @Repository
 public class AssetIndexRevokeOutboxStore {
@@ -23,8 +30,29 @@ public class AssetIndexRevokeOutboxStore {
             UUID jobId,
             String reason,
             String status,
-            int attemptCount) {
+            int attemptCount,
+            String leaseOwner) {
     }
+
+    private static final String CLAIM_DUE_SQL = """
+            WITH picked AS (
+                SELECT id
+                FROM asset_index_revoke_outbox
+                WHERE status = 'PENDING'
+                  AND next_attempt_at <= now()
+                  AND (lease_expires_at IS NULL OR lease_expires_at <= now())
+                ORDER BY next_attempt_at, id
+                LIMIT ?
+                FOR UPDATE SKIP LOCKED
+            )
+            UPDATE asset_index_revoke_outbox o
+            SET lease_owner = ?,
+                lease_expires_at = now() + make_interval(secs => ?),
+                updated_at = now()
+            FROM picked
+            WHERE o.id = picked.id
+            RETURNING o.id, o.note_id, o.asset_id, o.job_id, o.reason, o.status, o.attempt_count, o.lease_owner
+            """;
 
     private static final RowMapper<RevokeOutboxEntry> ROW_MAPPER = AssetIndexRevokeOutboxStore::mapRow;
 
@@ -44,61 +72,136 @@ public class AssetIndexRevokeOutboxStore {
         return id != null ? id : 0L;
     }
 
-    public List<RevokeOutboxEntry> findDuePending(int limit) {
+    /** 만기된 PENDING 항목 중 미선점/lease 만료 항목만 SKIP LOCKED로 선점한다. */
+    public List<RevokeOutboxEntry> claimDuePending(String owner, Duration leaseTtl, int limit) {
         if (limit <= 0) {
             return List.of();
         }
-        return jdbc.query("""
-                SELECT id, note_id, asset_id, job_id, reason, status, attempt_count
-                FROM asset_index_revoke_outbox
-                WHERE status = 'PENDING'
-                  AND next_attempt_at <= now()
-                ORDER BY next_attempt_at, id
-                LIMIT ?
-                """, ROW_MAPPER, limit);
+        Objects.requireNonNull(owner, "owner");
+        return jdbc.query(CLAIM_DUE_SQL, ROW_MAPPER, limit, owner, seconds(leaseTtl));
     }
 
-    public List<RevokeOutboxEntry> findPendingByIds(List<Long> ids) {
+    /** 커밋 직후 즉시 전달 대상 ID 중 아직 미선점인 PENDING 항목만 선점한다. */
+    public List<RevokeOutboxEntry> claimPendingByIds(List<Long> ids, String owner, Duration leaseTtl) {
         if (ids == null || ids.isEmpty()) {
             return List.of();
         }
-        String placeholders = String.join(", ", java.util.Collections.nCopies(ids.size(), "?"));
-        return jdbc.query("""
-                SELECT id, note_id, asset_id, job_id, reason, status, attempt_count
-                FROM asset_index_revoke_outbox
-                WHERE id IN (%s)
-                  AND status = 'PENDING'
-                ORDER BY id
-                """.formatted(placeholders), ROW_MAPPER, ids.toArray());
+        Objects.requireNonNull(owner, "owner");
+        String placeholders = String.join(", ", Collections.nCopies(ids.size(), "?"));
+        String sql = """
+                WITH picked AS (
+                    SELECT id
+                    FROM asset_index_revoke_outbox
+                    WHERE id IN (%s)
+                      AND status = 'PENDING'
+                      AND (lease_expires_at IS NULL OR lease_expires_at <= now())
+                    ORDER BY id
+                    FOR UPDATE SKIP LOCKED
+                )
+                UPDATE asset_index_revoke_outbox o
+                SET lease_owner = ?,
+                    lease_expires_at = now() + make_interval(secs => ?),
+                    updated_at = now()
+                FROM picked
+                WHERE o.id = picked.id
+                RETURNING o.id, o.note_id, o.asset_id, o.job_id, o.reason, o.status, o.attempt_count, o.lease_owner
+                """.formatted(placeholders);
+        List<Object> params = new ArrayList<>(ids.size() + 2);
+        params.addAll(ids);
+        params.add(owner);
+        params.add(seconds(leaseTtl));
+        return jdbc.query(sql, ROW_MAPPER, params.toArray());
     }
 
-    public void markCompleted(long id) {
-        jdbc.update("""
+    public boolean markCompleted(long id, String owner) {
+        return jdbc.update("""
                 UPDATE asset_index_revoke_outbox
                 SET status = 'COMPLETED',
                     completed_at = now(),
+                    lease_owner = NULL,
+                    lease_expires_at = NULL,
                     last_error = NULL,
                     updated_at = now()
                 WHERE id = ?
                   AND status = 'PENDING'
-                """, id);
+                  AND lease_owner = ?
+                """, id, owner) == 1;
     }
 
-    public void recordFailure(long id, String errorCode, Duration backoff, int maxAttempts) {
-        jdbc.update("""
+    /**
+     * 일시적 장애(Brain 5xx/timeout/네트워크/인증 일시 불가 등):
+     * {@code FAILED}로 고착시키지 않고 상한 백오프 뒤 계속 재시도 가능({@code PENDING})하게 유지한다.
+     */
+    public boolean recordTransientFailure(long id, String owner, String errorCode, Duration backoff) {
+        return jdbc.update("""
                 UPDATE asset_index_revoke_outbox
-                SET status = CASE WHEN attempt_count + 1 >= ? THEN 'FAILED' ELSE 'PENDING' END,
-                    attempt_count = attempt_count + 1,
+                SET attempt_count = attempt_count + 1,
                     next_attempt_at = now() + make_interval(secs => ?),
+                    lease_owner = NULL,
+                    lease_expires_at = NULL,
                     last_error = ?,
                     updated_at = now()
                 WHERE id = ?
                   AND status = 'PENDING'
+                  AND lease_owner = ?
+                """,
+                seconds(backoff),
+                truncateError(errorCode),
+                id,
+                owner) == 1;
+    }
+
+    /**
+     * 비재시도 영구 오류(400/401/403/계약 위반 등):
+     * 제한 횟수 소진 시 {@code FAILED}로 전이해 관측 가능하게 남기며, {@link #requeueFailed(long)}로 재실행할 수 있다.
+     */
+    public boolean recordPermanentFailure(long id, String owner, String errorCode, Duration backoff, int maxAttempts) {
+        return jdbc.update("""
+                UPDATE asset_index_revoke_outbox
+                SET status = CASE WHEN attempt_count + 1 >= ? THEN 'FAILED' ELSE 'PENDING' END,
+                    attempt_count = attempt_count + 1,
+                    next_attempt_at = now() + make_interval(secs => ?),
+                    lease_owner = NULL,
+                    lease_expires_at = NULL,
+                    last_error = ?,
+                    updated_at = now()
+                WHERE id = ?
+                  AND status = 'PENDING'
+                  AND lease_owner = ?
                 """,
                 Math.max(1, maxAttempts),
-                Math.max(0.001d, backoff.toMillis() / 1000.0d),
+                seconds(backoff),
                 truncateError(errorCode),
-                id);
+                id,
+                owner) == 1;
+    }
+
+    /** 운영 복구용: FAILED로 남긴 revoke 항목을 즉시 재시도 가능(PENDING) 상태로 되돌린다. */
+    public boolean requeueFailed(long id) {
+        return jdbc.update("""
+                UPDATE asset_index_revoke_outbox
+                SET status = 'PENDING',
+                    attempt_count = 0,
+                    next_attempt_at = now(),
+                    lease_owner = NULL,
+                    lease_expires_at = NULL,
+                    updated_at = now()
+                WHERE id = ?
+                  AND status = 'FAILED'
+                """, id) == 1;
+    }
+
+    public int requeueAllFailed() {
+        return jdbc.update("""
+                UPDATE asset_index_revoke_outbox
+                SET status = 'PENDING',
+                    attempt_count = 0,
+                    next_attempt_at = now(),
+                    lease_owner = NULL,
+                    lease_expires_at = NULL,
+                    updated_at = now()
+                WHERE status = 'FAILED'
+                """);
     }
 
     private static RevokeOutboxEntry mapRow(ResultSet rs, int rowNum) throws SQLException {
@@ -109,7 +212,12 @@ public class AssetIndexRevokeOutboxStore {
                 rs.getObject("job_id", UUID.class),
                 rs.getString("reason"),
                 rs.getString("status"),
-                rs.getInt("attempt_count"));
+                rs.getInt("attempt_count"),
+                rs.getString("lease_owner"));
+    }
+
+    private static double seconds(Duration duration) {
+        return Math.max(0.001d, duration.toMillis() / 1000.0d);
     }
 
     private static String truncateError(String error) {

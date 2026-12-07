@@ -1,8 +1,8 @@
 {
   "repository": "Team-Proovy/proovy-brain",
-  "commit": "7af862460e59fbe325918ea4188f315223253ed6",
+  "commit": "3cbdc68c34d1ef5b3ac55ea531dd6475712c23e8",
   "source_path": "tests/fixtures/contracts",
-  "consumer_version": "browser-run-fixtures-v1.2",
+  "consumer_version": "browser-run-fixtures-v1.3",
   "manifest": "browser-run-v1/manifest.json",
-  "manifest_sha256": "ccaf7de5d0b718b80635715b445a2fae6ba52c7d7bfa0db0378fe66f65819c3e"
+  "manifest_sha256": "421f21762cac2510c40f3a5e28b854a7544f0f9df0a90bd85da0fa461a2b1351"
 }

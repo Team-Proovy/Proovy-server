@@ -630,7 +630,7 @@ final class TerminalModel {
                 throw StrictJson.malformed(json.path("unit_title"), "invalid unit_title");
             }
             String problemNumber = json.string("problem_number", 1, 32);
-            if (hasControlChars(problemNumber)) {
+            if (hasControlChars(problemNumber) || problemNumber.contains("[[") || problemNumber.contains("]]")) {
                 throw StrictJson.malformed(json.path("problem_number"), "invalid problem_number");
             }
             return new ClarificationCandidate(assetId, fileName, pageNumber, unitTitle, problemNumber);

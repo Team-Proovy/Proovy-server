@@ -1,0 +1,100 @@
+{
+  "rationale": "[v1.3] 번호 찾기 중복 후보 clarification_only — run.completed에 clarificationCandidates[](assetId/fileName/pageNumber/unitTitle/problemNumber) 포함(정답표 제외, source 없음).",
+  "finalStatus": "COMPLETED",
+  "runId": "5eaf2d8b-b80d-5793-90d3-2edc751ba478",
+  "frames": [
+    {
+      "contractVersion": "brain-source-v1",
+      "runId": "5eaf2d8b-b80d-5793-90d3-2edc751ba478",
+      "seq": 1,
+      "occurredAt": "2026-10-17T09:00:00Z",
+      "type": "run.created",
+      "payload": {
+        "requestId": "a359683d-6d48-5588-871c-2cadcb1d5d63",
+        "noteId": "123",
+        "userMessageId": "7ecf4b94-aad1-5f2c-a70f-6dbba4aa7a7f",
+        "assistantMessageId": "d823930c-8342-582f-abf0-df9a0e3179dc",
+        "status": "PENDING",
+        "requestedTasks": [],
+        "requestedOutputs": [
+          "text"
+        ]
+      }
+    },
+    {
+      "contractVersion": "brain-source-v1",
+      "runId": "5eaf2d8b-b80d-5793-90d3-2edc751ba478",
+      "seq": 2,
+      "occurredAt": "2026-10-17T09:00:01Z",
+      "type": "response.page.started",
+      "payload": {
+        "assistantMessageId": "d823930c-8342-582f-abf0-df9a0e3179dc",
+        "responsePageId": "page-1",
+        "presentation": "main",
+        "pageIndex": 0
+      }
+    },
+    {
+      "contractVersion": "brain-source-v1",
+      "runId": "5eaf2d8b-b80d-5793-90d3-2edc751ba478",
+      "seq": 3,
+      "occurredAt": "2026-10-17T09:00:02Z",
+      "type": "response.page.completed",
+      "payload": {
+        "assistantMessageId": "d823930c-8342-582f-abf0-df9a0e3179dc",
+        "responsePageId": "page-1",
+        "pageIndex": 0
+      }
+    },
+    {
+      "contractVersion": "brain-source-v1",
+      "runId": "5eaf2d8b-b80d-5793-90d3-2edc751ba478",
+      "seq": 4,
+      "occurredAt": "2026-10-17T09:00:03Z",
+      "type": "run.completed",
+      "payload": {
+        "responseDisposition": "clarification_only",
+        "clarificationReason": "ambiguous_target",
+        "assistantResponse": {
+          "responsePages": [
+            {
+              "responsePageId": "page-1",
+              "presentation": "main",
+              "resultBlocks": [
+                {
+                  "blockId": "block-1",
+                  "body": "어떤 문제의 풀이를 원하는지 알려 주세요.",
+                  "kind": "rich_text"
+                }
+              ]
+            }
+          ],
+          "sourceReferences": [],
+          "plainText": "어떤 문제의 풀이를 원하는지 알려 주세요."
+        },
+        "model": "fake/main-model",
+        "tier": "main",
+        "verificationSummary": [],
+        "clarificationCandidates": [
+          {
+            "assetId": "asset-note-pdf-1",
+            "fileName": "미적분_기출문제집.pdf",
+            "pageNumber": 18,
+            "unitTitle": "1단원 수열의 극한",
+            "problemNumber": "34"
+          },
+          {
+            "assetId": "asset-note-pdf-1",
+            "fileName": "미적분_기출문제집.pdf",
+            "pageNumber": 64,
+            "unitTitle": null,
+            "problemNumber": "34"
+          }
+        ],
+        "assistantMessageId": "d823930c-8342-582f-abf0-df9a0e3179dc"
+      }
+    }
+  ],
+  "sse": "event: run.created\nid: 5eaf2d8b-b80d-5793-90d3-2edc751ba478:1\ndata: {\"contractVersion\":\"brain-source-v1\",\"runId\":\"5eaf2d8b-b80d-5793-90d3-2edc751ba478\",\"seq\":1,\"occurredAt\":\"2026-10-17T09:00:00Z\",\"type\":\"run.created\",\"payload\":{\"requestId\":\"a359683d-6d48-5588-871c-2cadcb1d5d63\",\"noteId\":\"123\",\"userMessageId\":\"7ecf4b94-aad1-5f2c-a70f-6dbba4aa7a7f\",\"assistantMessageId\":\"d823930c-8342-582f-abf0-df9a0e3179dc\",\"status\":\"PENDING\",\"requestedTasks\":[],\"requestedOutputs\":[\"text\"]}}\n\nevent: response.page.started\nid: 5eaf2d8b-b80d-5793-90d3-2edc751ba478:2\ndata: {\"contractVersion\":\"brain-source-v1\",\"runId\":\"5eaf2d8b-b80d-5793-90d3-2edc751ba478\",\"seq\":2,\"occurredAt\":\"2026-10-17T09:00:01Z\",\"type\":\"response.page.started\",\"payload\":{\"assistantMessageId\":\"d823930c-8342-582f-abf0-df9a0e3179dc\",\"responsePageId\":\"page-1\",\"presentation\":\"main\",\"pageIndex\":0}}\n\nevent: response.page.completed\nid: 5eaf2d8b-b80d-5793-90d3-2edc751ba478:3\ndata: {\"contractVersion\":\"brain-source-v1\",\"runId\":\"5eaf2d8b-b80d-5793-90d3-2edc751ba478\",\"seq\":3,\"occurredAt\":\"2026-10-17T09:00:02Z\",\"type\":\"response.page.completed\",\"payload\":{\"assistantMessageId\":\"d823930c-8342-582f-abf0-df9a0e3179dc\",\"responsePageId\":\"page-1\",\"pageIndex\":0}}\n\nevent: run.completed\nid: 5eaf2d8b-b80d-5793-90d3-2edc751ba478:4\ndata: {\"contractVersion\":\"brain-source-v1\",\"runId\":\"5eaf2d8b-b80d-5793-90d3-2edc751ba478\",\"seq\":4,\"occurredAt\":\"2026-10-17T09:00:03Z\",\"type\":\"run.completed\",\"payload\":{\"responseDisposition\":\"clarification_only\",\"clarificationReason\":\"ambiguous_target\",\"assistantResponse\":{\"responsePages\":[{\"responsePageId\":\"page-1\",\"presentation\":\"main\",\"resultBlocks\":[{\"blockId\":\"block-1\",\"body\":\"어떤 문제의 풀이를 원하는지 알려 주세요.\",\"kind\":\"rich_text\"}]}],\"sourceReferences\":[],\"plainText\":\"어떤 문제의 풀이를 원하는지 알려 주세요.\"},\"model\":\"fake/main-model\",\"tier\":\"main\",\"verificationSummary\":[],\"clarificationCandidates\":[{\"assetId\":\"asset-note-pdf-1\",\"fileName\":\"미적분_기출문제집.pdf\",\"pageNumber\":18,\"unitTitle\":\"1단원 수열의 극한\",\"problemNumber\":\"34\"},{\"assetId\":\"asset-note-pdf-1\",\"fileName\":\"미적분_기출문제집.pdf\",\"pageNumber\":64,\"unitTitle\":null,\"problemNumber\":\"34\"}],\"assistantMessageId\":\"d823930c-8342-582f-abf0-df9a0e3179dc\"}}\n\n",
+  "sseNote": "event/id 줄은 byte 비교, data 줄은 JSON 의미 비교(키 순서·공백은 구현 자유)."
+}

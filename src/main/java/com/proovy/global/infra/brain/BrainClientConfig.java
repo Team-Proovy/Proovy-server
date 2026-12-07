@@ -36,7 +36,13 @@ public class BrainClientConfig {
     }
 
     @Bean
-    public BrainIndexClient brainIndexClient(BrainClientProperties properties, BrainServiceCredentials credentials) {
-        return new HttpBrainIndexClient(properties, credentials);
+    public BrainIndexClient brainIndexClient(
+            BrainClientProperties properties,
+            BrainServiceCredentials credentials,
+            org.springframework.beans.factory.ObjectProvider<com.proovy.domain.asset.index.AssetIndexProperties> indexPropertiesProvider) {
+        var indexProps = indexPropertiesProvider.getIfAvailable();
+        return indexProps != null
+                ? new HttpBrainIndexClient(properties, credentials, indexProps.batchTimeout())
+                : new HttpBrainIndexClient(properties, credentials);
     }
 }

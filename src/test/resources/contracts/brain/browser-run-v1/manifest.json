@@ -1,12 +1,12 @@
 {
-  "consumer_version": "browser-run-fixtures-v1.2",
+  "consumer_version": "browser-run-fixtures-v1.3",
   "contract_version": "browser-run-v1",
   "original_path": "tests/fixtures/contracts/browser-run-v1",
   "meaning_owner": "Proovy-server (task 1.75, Team-Proovy/Proovy-server#214)",
   "frame_contract_version": "brain-source-v1",
   "fingerprint_algorithm": "browser-request-sha256-canonical-json-v1",
   "references": {
-    "terminal": "terminal-fixtures-v2.2",
+    "terminal": "terminal-fixtures-v2.3",
     "activity": "activity-fixtures-v1.1",
     "response": "assistant-response-v1",
     "internal_run": "internal-run-fixtures-v2",
@@ -49,12 +49,17 @@
       "date": "2026-11-15",
       "consumer_version": "browser-run-fixtures-v1.2",
       "reason": "Task 2.14 additive (contract_version stays browser-run-v1, references terminal-fixtures-v2.2): add re_explanation.delta stream frame support (deltaIndex/delta via terminal-v2 browser schema), streaming and canceled re-explanation stream fixtures, S8 deltaIndex contiguity rule, and negative delta cases."
+    },
+    {
+      "date": "2026-12-06",
+      "consumer_version": "browser-run-fixtures-v1.3",
+      "reason": "Task 2.26 additive (contract_version stays browser-run-v1, references terminal-fixtures-v2.3): run.completed payload and conversation AssistantMessageContent gain optional clarificationCandidates[] (assetId, fileName, pageNumber, unitTitle, problemNumber) for ambiguous problem-number lookup clarifications (permitted only when responseDisposition is clarification_only; empty array rejected). Existing fixtures remain byte-identical."
     }
   ],
   "files": {
-    "browser-run-v1/CATALOG.md": "14b446d21aefb31663011f9ab1d60c68dabfb7d959388798634652b98bebcfab",
+    "browser-run-v1/CATALOG.md": "b9db268f358165ca978df0c3804235bb89fb9af02a6a62f8652cba460bea5d47",
     "browser-run-v1/admission/decisions.json": "e1a2e635bd5ef5b5679c91fbf07c9986d4524b895e943aafbe54cba523ee3f17",
-    "browser-run-v1/build_fixtures.py": "154c6af7bf224924641af6f218de6bcf7eddea31fdde0837d7af6ea5122b58fe",
+    "browser-run-v1/build_fixtures.py": "84e8f2fd18c0691160e673b20d76b50d14cfc15aeb7878c014409a35fb4e3c25",
     "browser-run-v1/cancel/cases.json": "5922e570198fbc1fe5590a232f005eb53a97e12c267942a8ade4ca0a3f30f5d1",
     "browser-run-v1/cursors/cases.json": "84ca79c922bf40b82ab354ae65db8f030001e6704ac84096034d9920f5ab5232",
     "browser-run-v1/fingerprint/different-attachment.json": "d62b651eb90be126c8edefa8b57fb743407713527f10a85e3bf3bae2b378076d",
@@ -175,7 +180,7 @@
     "browser-run-v1/responses/valid/status-failed.json": "2ca351b211c4169b983680d79e5f5cd7758ac001bcd4faf8662a776a6eb03111",
     "browser-run-v1/responses/valid/status-pending.json": "31800c303144fdc60b687cff9a3255eb5c50eb3159630d141e439517453f9540",
     "browser-run-v1/responses/valid/status-running.json": "27ea69d644229aace5a10dfc213abdaadeb644664906b301be9a6cb15f951244",
-    "browser-run-v1/schemas/browser-run.schema.json": "45773f1164aaa9233347f5288c42af08884220ba2cd774c7901e42b28b234d6c",
+    "browser-run-v1/schemas/browser-run.schema.json": "39faa63c21adc56172a00490742604c9ffb3fed7d83c5cb384657ce34cdc88ea",
     "browser-run-v1/streams/invalid/activity-without-start.json": "c7d7ccc5e3adeed4abbaafcc0424761ac5c0e437aa76952216d02ed19f347d6d",
     "browser-run-v1/streams/invalid/argue-step-with-statement.json": "89d09228df20ac61ff795c9918b255fc1d9a0bbc9cc19d093edcb461a07a66d4",
     "browser-run-v1/streams/invalid/assistant-message-id-mismatch.json": "ef17a27a6d3fb52ea03d8cd58e715897472fcb7c398afec58bdfee30e87b98e0",
@@ -183,6 +188,8 @@
     "browser-run-v1/streams/invalid/cancel-message-mismatch.json": "8810faabeb01e3ad82d2df56f693831d493027da94eba23ae85e7b641cecf254",
     "browser-run-v1/streams/invalid/cancel-unknown-cause.json": "b41e8cee73c34f7d8dc629b787159c1926dc643eb2b75607e409fce0125f6f55",
     "browser-run-v1/streams/invalid/check-reason-exposed.json": "592a99683a4905117a46364402aead536f0842e84580f1e91491a25d1f355e6c",
+    "browser-run-v1/streams/invalid/clarification-candidates-empty.json": "ff213782b40ff42a7a0f6d21eacafbc4a5316668c850cb4f4fc3ad0853d2c464",
+    "browser-run-v1/streams/invalid/clarification-candidates-on-substantive.json": "86a45fc7c70d50986944d7b342a7738989afa27f615a1eaab043952cfe47d5b5",
     "browser-run-v1/streams/invalid/event-after-terminal.json": "7136c96c648eace52eefec6323ec2927edbe4622284793179625aa407351ec2f",
     "browser-run-v1/streams/invalid/extension-without-response-kind.json": "a7edba3047318c97d664e3f6331c2ae750167095db08cccf1fd2662775ab5ef9",
     "browser-run-v1/streams/invalid/failure-class-in-run-failed.json": "0f482044fda0371a22f6c41cddae0ecffb2bbb48ab427f3cc9a8fe5249ec779d",
@@ -224,6 +231,7 @@
     "browser-run-v1/streams/valid/canceled-during-re-explanation.json": "144fdde1a83f0d442fb1d1e6d98114fa42c29cbe5356f3abc127bbd90139c69d",
     "browser-run-v1/streams/valid/canceled-pending.json": "104f74aaf4f743e6b0c79eacb178ae0d95070550f923907bf83f110ea8758275",
     "browser-run-v1/streams/valid/canceled-running.json": "44d14b95f66a4b27b6884025bcad1bf63ecfad6d176feecbb24cb9a5a04a3ff7",
+    "browser-run-v1/streams/valid/clarification-candidates-completed.json": "0291d8b46610d421fa32677e170bfe17562fcc37328e78657f750dfdc7183117",
     "browser-run-v1/streams/valid/clarification-completed.json": "dd460403e8f533949b674c8b748b4b5962cb9c5db8683b8f9079a0d2c7aa67ab",
     "browser-run-v1/streams/valid/failed-invalid-attachment.json": "bb57570cdf9362cec603f511a71698a5ff74c643e5d08d22ef76d30024a19846",
     "browser-run-v1/streams/valid/failed-verification.json": "b2dd18f9cd53e47646cb7bdb140e1b509f6f8b47f026e4d6ca5aacd0c33dda96",
@@ -241,6 +249,6 @@
     "browser-run-v1/streams/valid/verified-multiple-choice-with-read-back.json": "1d86322b59d3bcbb9b45ab6ef566adf8e64a2cd3e3d23bc0b917b014d510bc08"
   },
   "dependencies": {
-    "terminal-v2/browser.schema.json": "8126cbcd1f3a4d92d797c0347b6a0d31a5f4d03b642054fb5aa86a447400d2cd"
+    "terminal-v2/browser.schema.json": "6e45754e2b33a37eaad976097e71621eb40f93af8bb3dc51ad9592e8e889e959"
   }
 }

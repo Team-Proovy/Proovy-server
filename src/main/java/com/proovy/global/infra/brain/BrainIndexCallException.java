@@ -8,6 +8,7 @@ public class BrainIndexCallException extends RuntimeException {
 
     public enum Kind {
         REVOKED(false),
+        STALE_LEASE(false),
         JOB_SCOPE_MISMATCH(false),
         INVALID_REQUEST(false),
         AUTH_REJECTED(false),

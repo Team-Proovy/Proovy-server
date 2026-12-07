@@ -869,6 +869,58 @@
       "title": "ClaimVerificationSummary",
       "type": "object"
     },
+    "ClarificationCandidate": {
+      "additionalProperties": true,
+      "description": "One structured candidate page for an ambiguous problem-number lookup (task 2.26).\n\nAdditive wire shape (snake_case source ↔ camelCase browser-run-v1):\n``asset_id``/``assetId``, ``file_name``/``fileName``,\n``page_number``/``pageNumber``, ``unit_title``/``unitTitle``,\n``problem_number``/``problemNumber``.",
+      "properties": {
+        "assetId": {
+          "maxLength": 128,
+          "minLength": 1,
+          "title": "Asset Id",
+          "type": "string"
+        },
+        "fileName": {
+          "maxLength": 255,
+          "minLength": 1,
+          "title": "File Name",
+          "type": "string"
+        },
+        "pageNumber": {
+          "maximum": 1000,
+          "minimum": 1,
+          "title": "Page Number",
+          "type": "integer"
+        },
+        "unitTitle": {
+          "anyOf": [
+            {
+              "maxLength": 200,
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Unit Title"
+        },
+        "problemNumber": {
+          "maxLength": 32,
+          "minLength": 1,
+          "title": "Problem Number",
+          "type": "string"
+        }
+      },
+      "required": [
+        "assetId",
+        "fileName",
+        "pageNumber",
+        "problemNumber"
+      ],
+      "title": "ClarificationCandidate",
+      "type": "object"
+    },
     "ClarificationReason": {
       "description": "The allowlisted reasons a clarification-only response may carry.",
       "enum": [
@@ -2393,6 +2445,23 @@
           ],
           "default": null,
           "title": "Solution Checks"
+        },
+        "clarificationCandidates": {
+          "anyOf": [
+            {
+              "items": {
+                "$ref": "#/$defs/ClarificationCandidate"
+              },
+              "maxItems": 20,
+              "minItems": 1,
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Clarification Candidates"
         },
         "assistantMessageId": {
           "type": "string",

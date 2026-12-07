@@ -366,6 +366,32 @@ def review_golden_pairs() -> dict[str, dict]:
         "browser": to_browser_event_payload(answer_event, **answer_ref["server"]),
         "server": answer_ref["server"],
     }
+    candidates_base = deepcopy(completed_pair("clarification"))
+    candidates_source = deepcopy(candidates_base["source"])
+    candidates_source["payload"]["clarification_candidates"] = [
+        {
+            "asset_id": "asset-note-pdf-1",
+            "file_name": "미적분_기출문제집.pdf",
+            "page_number": 18,
+            "unit_title": "1단원 수열의 극한",
+            "problem_number": "34",
+        },
+        {
+            "asset_id": "asset-note-pdf-1",
+            "file_name": "미적분_기출문제집.pdf",
+            "page_number": 64,
+            "problem_number": "34",
+        },
+    ]
+    candidates_event = parse_source_event(candidates_source)
+    result["clarification-candidates"] = {
+        "publication_request": candidates_base["publication_request"],
+        "source": to_source_event_payload(candidates_event),
+        "browser": to_browser_event_payload(
+            candidates_event, **candidates_base["server"]
+        ),
+        "server": candidates_base["server"],
+    }
     return result
 
 
@@ -772,6 +798,45 @@ def build() -> None:
                 "schema_outcome": "accept",
             },
         )
+    candidates_pair = review_pairs["clarification-candidates"]
+    for name in (
+        "clarification-candidates-on-substantive",
+        "clarification-candidates-empty",
+        "clarification-candidates-duplicate",
+    ):
+        if name == "clarification-candidates-on-substantive":
+            source, browser = deepcopy(direct["source"]), deepcopy(direct["browser"])
+            source["payload"]["clarification_candidates"] = deepcopy(
+                candidates_pair["source"]["payload"]["clarification_candidates"]
+            )
+            browser["payload"]["clarificationCandidates"] = deepcopy(
+                candidates_pair["browser"]["payload"]["clarificationCandidates"]
+            )
+            schema_outcome = "accept"
+        elif name == "clarification-candidates-empty":
+            source = deepcopy(candidates_pair["source"])
+            browser = deepcopy(candidates_pair["browser"])
+            source["payload"]["clarification_candidates"] = []
+            browser["payload"]["clarificationCandidates"] = []
+            schema_outcome = "reject"
+        else:
+            source = deepcopy(candidates_pair["source"])
+            browser = deepcopy(candidates_pair["browser"])
+            first_src = deepcopy(source["payload"]["clarification_candidates"][0])
+            first_br = deepcopy(browser["payload"]["clarificationCandidates"][0])
+            source["payload"]["clarification_candidates"] = [first_src, first_src]
+            browser["payload"]["clarificationCandidates"] = [first_br, first_br]
+            schema_outcome = "accept"
+        save(
+            ROOT / "invalid" / f"{name}.json",
+            {
+                "source": source,
+                "browser": browser,
+                "source_outcome": "reject",
+                "browser_outcome": "reject",
+                "schema_outcome": schema_outcome,
+            },
+        )
     for name in ("missing-activity-kind", "missing-block-kind"):
         if name == "missing-activity-kind":
             source = json.loads(
@@ -805,13 +870,13 @@ def build() -> None:
     save(
         ROOT / "manifest.json",
         {
-            "consumer_version": "terminal-fixtures-v2.2",
+            "consumer_version": "terminal-fixtures-v2.3",
             "source_contract_version": "brain-source-v1",
             "assistant_response_version": "assistant-response-v1",
             "artifact_version": "verified-solution-v1",
             "original_path": "tests/fixtures/contracts/terminal-v2",
-            "change_reason": "Task 2.13/2.14 terminal-fixtures-v2.2: re_explanation.delta streaming is added; VerifiedSolution gains optional paired answer_claim_id and answer_text so prior final answers flow from producer through Server storage to internal-run references without browser leakage.",
-            "consumption_policy": "Pin terminal-fixtures-v2.2 at original_path; changes require a new fixture version and reason.",
+            "change_reason": "Task 2.26 terminal-fixtures-v2.3 (additive, directory stays terminal-v2): run.completed gains optional clarification_candidates (browser: clarificationCandidates) for ambiguous problem-number lookup clarifications (asset_id/file_name/page_number/unit_title/problem_number), allowed only on clarification_only responses. Existing pairs stay byte-identical.",
+            "consumption_policy": "Pin terminal-fixtures-v2.3 at original_path; changes require a new fixture version and reason.",
             "ownership": {
                 "brain": [
                     "snake_case source",
@@ -866,6 +931,10 @@ def build() -> None:
                 {
                     "date": "2026-11-15",
                     "reason": "Task 2.13/2.14 terminal-fixtures-v2.2 (additive, directory stays terminal-v2): re_explanation.delta streaming is added; VerifiedSolution gains optional paired answer_claim_id and answer_text (verifying answer_claim_id belongs to claims and answer_text is verbatim in solution_text). New pair verified-answer-ref and negative cases unpaired-answer-ref / phantom-answer-claim / missing-answer-text; existing pairs stay byte-identical and browser events never carry verified_solutions.",
+                },
+                {
+                    "date": "2026-12-06",
+                    "reason": "Task 2.26 terminal-fixtures-v2.3 (additive, directory stays terminal-v2): run.completed gains optional clarification_candidates (browser: clarificationCandidates) carrying structured candidate items (assetId, fileName, pageNumber, unitTitle, problemNumber), permitted only when responseDisposition is clarification_only. New pair clarification-candidates and negative cases clarification-candidates-*; existing pairs stay byte-identical.",
                 },
             ],
             "existing_reference_policy": "Caller supplies checked ID/version/claim coverage only, never the existing full answer. Public summaries select referenced claims inside assemble_response and retain disclosure checks. Storage/authentication/semantic claim matching are caller responsibilities, not implemented here.",

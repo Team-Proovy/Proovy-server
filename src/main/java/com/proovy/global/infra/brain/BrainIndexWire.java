@@ -7,6 +7,7 @@ import java.util.List;
  * Brain {@code internal-index-v1} wire DTO 모음 ({@code contract-24.md}).
  * <p>
  * {@code readUrl}은 {@link BatchRequest#toString()}과 로그·DB에 절대 남기지 않는다.
+ * 응답 카운트·범위 필드는 누락 시 0으로 묵시 역직렬화되지 않도록 boxed 타입을 사용한다.
  */
 public final class BrainIndexWire {
 
@@ -21,6 +22,8 @@ public final class BrainIndexWire {
     public record BatchRequest(
             @JsonProperty("contract_version") String contractVersion,
             @JsonProperty("job_id") String jobId,
+            @JsonProperty("attempt") int attempt,
+            @JsonProperty("fence_token") String fenceToken,
             @JsonProperty("note_id") String noteId,
             @JsonProperty("asset_id") String assetId,
             @JsonProperty("asset_kind") String assetKind,
@@ -36,6 +39,8 @@ public final class BrainIndexWire {
         @Override
         public String toString() {
             return "BatchRequest[jobId=" + jobId
+                    + ", attempt=" + attempt
+                    + ", fenceToken=" + (fenceToken == null ? "absent" : "<redacted>")
                     + ", noteId=" + noteId
                     + ", assetId=" + assetId
                     + ", pages=" + startPage + ".." + endPage + "/" + totalPages
@@ -51,17 +56,17 @@ public final class BrainIndexWire {
             @JsonProperty("asset_id") String assetId,
             @JsonProperty("sha256") String sha256,
             @JsonProperty("extraction_version") String extractionVersion,
-            @JsonProperty("start_page") int startPage,
-            @JsonProperty("end_page") int endPage,
-            @JsonProperty("total_pages") int totalPages,
+            @JsonProperty("start_page") Integer startPage,
+            @JsonProperty("end_page") Integer endPage,
+            @JsonProperty("total_pages") Integer totalPages,
             @JsonProperty("batch_status") String batchStatus,
             @JsonProperty("index_status") String indexStatus,
-            @JsonProperty("processed_pages") int processedPages,
-            @JsonProperty("indexed_pages") int indexedPages,
-            @JsonProperty("succeeded_pages") int succeededPages,
-            @JsonProperty("limited_pages") int limitedPages,
-            @JsonProperty("failed_pages") int failedPages,
-            @JsonProperty("vlm_calls") int vlmCalls,
+            @JsonProperty("processed_pages") Integer processedPages,
+            @JsonProperty("indexed_pages") Integer indexedPages,
+            @JsonProperty("succeeded_pages") Integer succeededPages,
+            @JsonProperty("limited_pages") Integer limitedPages,
+            @JsonProperty("failed_pages") Integer failedPages,
+            @JsonProperty("vlm_calls") Integer vlmCalls,
             @JsonProperty("pages") List<PageResult> pages) {
     }
 
@@ -92,7 +97,7 @@ public final class BrainIndexWire {
             @JsonProperty("job_id") String jobId,
             @JsonProperty("scope") String scope,
             @JsonProperty("status") String status,
-            @JsonProperty("already_revoked") boolean alreadyRevoked,
-            @JsonProperty("purged_pages") int purgedPages) {
+            @JsonProperty("already_revoked") Boolean alreadyRevoked,
+            @JsonProperty("purged_pages") Integer purgedPages) {
     }
 }

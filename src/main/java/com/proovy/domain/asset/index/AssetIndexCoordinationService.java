@@ -31,6 +31,7 @@ public class AssetIndexCoordinationService {
     private final AssetIndexRevokeOutboxStore revokeOutboxStore;
     private final AssetIndexProperties properties;
     private final ObjectProvider<BrainIndexClient> brainIndexClientProvider;
+    private final String revokeOwner = "revoke-" + UUID.randomUUID().toString().substring(0, 8);
 
     public AssetIndexCoordinationService(
             AssetIndexJobStore jobStore,
@@ -131,18 +132,37 @@ public class AssetIndexCoordinationService {
             TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
                 @Override
                 public void afterCommit() {
-                    dispatchRevokeEntries(revokeOutboxStore.findPendingByIds(outboxIds));
+                    dispatchClaimedRevokeIds(outboxIds);
                 }
             });
         } else {
-            dispatchRevokeEntries(revokeOutboxStore.findPendingByIds(outboxIds));
+            dispatchClaimedRevokeIds(outboxIds);
         }
     }
 
-    /** 만기된 PENDING revoke outbox 항목을 재전송한다. */
+    /** 만기된 PENDING revoke outbox 항목을 SKIP LOCKED 선점 후 재전송한다. */
     public int drainDueRevokes(int batchLimit) {
-        List<AssetIndexRevokeOutboxStore.RevokeOutboxEntry> due = revokeOutboxStore.findDuePending(batchLimit);
-        return dispatchRevokeEntries(due);
+        if (brainIndexClientProvider.getIfAvailable() == null) {
+            return 0;
+        }
+        List<AssetIndexRevokeOutboxStore.RevokeOutboxEntry> claimed =
+                revokeOutboxStore.claimDuePending(revokeOwner, properties.revokeLeaseTtl(), batchLimit);
+        return dispatchRevokeEntries(claimed);
+    }
+
+    /** 운영 복구: 영구 오류로 FAILED에 머문 revoke outbox 항목을 다시 PENDING으로 되돌린다. */
+    public int requeueFailedRevokes() {
+        return revokeOutboxStore.requeueAllFailed();
+    }
+
+    private void dispatchClaimedRevokeIds(List<Long> outboxIds) {
+        if (brainIndexClientProvider.getIfAvailable() == null) {
+            log.debug("[AssetIndex] BrainIndexClient 미설정으로 revoke outbox 전달 보류 - count: {}", outboxIds.size());
+            return;
+        }
+        List<AssetIndexRevokeOutboxStore.RevokeOutboxEntry> claimed =
+                revokeOutboxStore.claimPendingByIds(outboxIds, revokeOwner, properties.revokeLeaseTtl());
+        dispatchRevokeEntries(claimed);
     }
 
     int dispatchRevokeEntries(List<AssetIndexRevokeOutboxStore.RevokeOutboxEntry> entries) {
@@ -151,11 +171,11 @@ public class AssetIndexCoordinationService {
         }
         BrainIndexClient client = brainIndexClientProvider.getIfAvailable();
         if (client == null) {
-            log.debug("[AssetIndex] BrainIndexClient 미설정으로 revoke outbox 전달 보류 - count: {}", entries.size());
             return 0;
         }
         int completed = 0;
         for (AssetIndexRevokeOutboxStore.RevokeOutboxEntry entry : entries) {
+            String owner = entry.leaseOwner() != null ? entry.leaseOwner() : revokeOwner;
             BrainIndexWire.RevokeRequest request = new BrainIndexWire.RevokeRequest(
                     BrainIndexWire.CONTRACT_VERSION,
                     String.valueOf(entry.noteId()),
@@ -164,22 +184,30 @@ public class AssetIndexCoordinationService {
                     entry.reason());
             try {
                 BrainIndexWire.RevokeResponse response = client.revoke(request);
-                revokeOutboxStore.markCompleted(entry.id());
+                revokeOutboxStore.markCompleted(entry.id(), owner);
                 completed++;
                 log.info("[AssetIndex] Brain revoke 완료 - outboxId: {}, noteId: {}, assetId: {}, alreadyRevoked: {}, purgedPages: {}",
                         entry.id(), entry.noteId(), entry.assetId(),
                         response.alreadyRevoked(), response.purgedPages());
             } catch (BrainIndexCallException e) {
-                Duration backoff = computeBackoff(properties.revokeRetryBackoff(), entry.attemptCount());
-                revokeOutboxStore.recordFailure(
-                        entry.id(), e.safeErrorCode(), backoff, properties.revokeMaxAttempts());
-                log.warn("[AssetIndex] Brain revoke 실패 (재시도 예약) - outboxId: {}, assetId: {}, error: {}",
-                        entry.id(), entry.assetId(), e.safeErrorCode());
+                Duration backoff = computeBackoff(
+                        properties.revokeRetryBackoff(), entry.attemptCount(), properties.revokeMaxBackoff());
+                if (e.isRetryable()) {
+                    // 일시적 장애는 FAILED로 고착시키지 않고 상한 백오프로 영구 재시도 가능(PENDING) 유지
+                    revokeOutboxStore.recordTransientFailure(entry.id(), owner, e.safeErrorCode(), backoff);
+                    log.warn("[AssetIndex] Brain revoke 일시 실패 (PENDING 재시도 유지) - outboxId: {}, assetId: {}, attempt: {}, error: {}",
+                            entry.id(), entry.assetId(), entry.attemptCount() + 1, e.safeErrorCode());
+                } else {
+                    revokeOutboxStore.recordPermanentFailure(
+                            entry.id(), owner, e.safeErrorCode(), backoff, properties.revokeMaxAttempts());
+                    log.warn("[AssetIndex] Brain revoke 비재시도 오류 - outboxId: {}, assetId: {}, attempt: {}, error: {}",
+                            entry.id(), entry.assetId(), entry.attemptCount() + 1, e.safeErrorCode());
+                }
             } catch (RuntimeException e) {
-                Duration backoff = computeBackoff(properties.revokeRetryBackoff(), entry.attemptCount());
-                revokeOutboxStore.recordFailure(
-                        entry.id(), "UNEXPECTED_ERROR", backoff, properties.revokeMaxAttempts());
-                log.warn("[AssetIndex] Brain revoke 예기치 못한 오류 (재시도 예약) - outboxId: {}, assetId: {}",
+                Duration backoff = computeBackoff(
+                        properties.revokeRetryBackoff(), entry.attemptCount(), properties.revokeMaxBackoff());
+                revokeOutboxStore.recordTransientFailure(entry.id(), owner, "UNEXPECTED_ERROR", backoff);
+                log.warn("[AssetIndex] Brain revoke 예기치 못한 오류 (PENDING 재시도 유지) - outboxId: {}, assetId: {}",
                         entry.id(), entry.assetId());
             }
         }
@@ -187,8 +215,13 @@ public class AssetIndexCoordinationService {
     }
 
     static Duration computeBackoff(Duration base, int attemptCount) {
-        long shift = Math.min(4, Math.max(0, attemptCount));
-        long millis = Math.min(Duration.ofSeconds(60).toMillis(), base.toMillis() * (1L << shift));
+        return computeBackoff(base, attemptCount, Duration.ofSeconds(60));
+    }
+
+    static Duration computeBackoff(Duration base, int attemptCount, Duration maxCap) {
+        long shift = Math.min(8, Math.max(0, attemptCount));
+        long capMillis = Math.max(base.toMillis(), maxCap.toMillis());
+        long millis = Math.min(capMillis, base.toMillis() * (1L << shift));
         return Duration.ofMillis(Math.max(100L, millis));
     }
 }

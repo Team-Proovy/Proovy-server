@@ -148,6 +148,7 @@ proovy:
     text-batch-size: ${INDEX_TEXT_BATCH_SIZE:20}
     scan-batch-size: ${INDEX_SCAN_BATCH_SIZE:5}
     lease-ttl: ${INDEX_LEASE_TTL:90s}
+    batch-timeout: ${INDEX_BATCH_TIMEOUT:180s}
     poll-interval: ${INDEX_POLL_INTERVAL:2s}
     grant-ttl-minutes: ${INDEX_GRANT_TTL_MINUTES:5}
     max-batch-retries: ${INDEX_MAX_BATCH_RETRIES:3}
@@ -210,3 +211,5 @@ proovy:
   brain:
     auth:
       mode: id-token
+  index:
+    worker-enabled: ${INDEX_WORKER_ENABLED:true}

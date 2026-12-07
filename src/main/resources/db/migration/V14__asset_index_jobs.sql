@@ -72,25 +72,27 @@ CREATE INDEX idx_asset_index_jobs_claimable
 -- =====================================================================
 
 CREATE TABLE asset_index_revoke_outbox (
-    id              BIGSERIAL    PRIMARY KEY,
-    note_id         BIGINT       NOT NULL,
-    asset_id        BIGINT       NOT NULL,
-    job_id          UUID,
-    reason          VARCHAR(32)  NOT NULL DEFAULT 'asset_deleted'
+    id               BIGSERIAL    PRIMARY KEY,
+    note_id          BIGINT       NOT NULL,
+    asset_id         BIGINT       NOT NULL,
+    job_id           UUID,
+    reason           VARCHAR(32)  NOT NULL DEFAULT 'asset_deleted'
         CONSTRAINT ck_asset_index_revoke_reason CHECK (reason IN (
             'asset_deleted', 'job_canceled', 'stale_job', 'superseded'
         )),
-    status          VARCHAR(16)  NOT NULL DEFAULT 'PENDING'
+    status           VARCHAR(16)  NOT NULL DEFAULT 'PENDING'
         CONSTRAINT ck_asset_index_revoke_status CHECK (status IN ('PENDING', 'COMPLETED', 'FAILED')),
-    attempt_count   INTEGER      NOT NULL DEFAULT 0
+    attempt_count    INTEGER      NOT NULL DEFAULT 0
         CONSTRAINT ck_asset_index_revoke_attempts CHECK (attempt_count >= 0),
-    next_attempt_at TIMESTAMPTZ  NOT NULL DEFAULT now(),
-    last_error      VARCHAR(128),
-    created_at      TIMESTAMPTZ  NOT NULL DEFAULT now(),
-    updated_at      TIMESTAMPTZ  NOT NULL DEFAULT now(),
-    completed_at    TIMESTAMPTZ
+    next_attempt_at  TIMESTAMPTZ  NOT NULL DEFAULT now(),
+    lease_owner      VARCHAR(128),
+    lease_expires_at TIMESTAMPTZ,
+    last_error       VARCHAR(128),
+    created_at       TIMESTAMPTZ  NOT NULL DEFAULT now(),
+    updated_at       TIMESTAMPTZ  NOT NULL DEFAULT now(),
+    completed_at     TIMESTAMPTZ
 );
 
 CREATE INDEX idx_asset_index_revoke_outbox_pending
-    ON asset_index_revoke_outbox (next_attempt_at, id)
+    ON asset_index_revoke_outbox (next_attempt_at, lease_expires_at, id)
     WHERE status = 'PENDING';
