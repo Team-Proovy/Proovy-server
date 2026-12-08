@@ -57,9 +57,9 @@
     }
   ],
   "files": {
-    "browser-run-v1/CATALOG.md": "b9db268f358165ca978df0c3804235bb89fb9af02a6a62f8652cba460bea5d47",
+    "browser-run-v1/CATALOG.md": "db7cfb61a5b157e6c10cfc98e348cf7d03634c8d43725c7833a48909a35460fa",
     "browser-run-v1/admission/decisions.json": "e1a2e635bd5ef5b5679c91fbf07c9986d4524b895e943aafbe54cba523ee3f17",
-    "browser-run-v1/build_fixtures.py": "84e8f2fd18c0691160e673b20d76b50d14cfc15aeb7878c014409a35fb4e3c25",
+    "browser-run-v1/build_fixtures.py": "bc56a7234e84eaed7edddad9a491617aba53acf32fac3f69feb661bde4715774",
     "browser-run-v1/cancel/cases.json": "5922e570198fbc1fe5590a232f005eb53a97e12c267942a8ade4ca0a3f30f5d1",
     "browser-run-v1/cursors/cases.json": "84ca79c922bf40b82ab354ae65db8f030001e6704ac84096034d9920f5ab5232",
     "browser-run-v1/fingerprint/different-attachment.json": "d62b651eb90be126c8edefa8b57fb743407713527f10a85e3bf3bae2b378076d",
@@ -138,6 +138,7 @@
     "browser-run-v1/responses/invalid/conversation-active-run-deadline.json": "c02c7378fbb9051db65d811bffeaa814b538ed162156c46e2f661823d73602ff",
     "browser-run-v1/responses/invalid/conversation-active-run-terminal-status.json": "e3a3834f6d3f076884f633d561bb4a46796fa1e61039998004ba8eacfa2881ce",
     "browser-run-v1/responses/invalid/conversation-check-reason-exposed.json": "698dd174dc991e90e5293be97ad85c011578c1f183e51fdeac0f8e1f2de4a344",
+    "browser-run-v1/responses/invalid/conversation-clarification-candidates-on-substantive.json": "3e6099b11ac25cc8a72e37c7b9a1b8608e96c9e550cf8c2d2e1b6c1272dfc950",
     "browser-run-v1/responses/invalid/conversation-completed-without-response.json": "cd9af5da6b5efbd9d56608c426c6a452fd7d7996b9ba4631a27fb38f70e864c5",
     "browser-run-v1/responses/invalid/conversation-failure-class.json": "2f1044f292554b1ce875abb577bbe7a05d80bb8c024ad99dab0855d846d80a4e",
     "browser-run-v1/responses/invalid/conversation-re-explanation-verified.json": "4adf47c229c4c91432dc8817530e7021becd12022ae97aa0301438d10f413bac",
@@ -156,6 +157,7 @@
     "browser-run-v1/responses/valid/cancel-already-canceling.json": "d1a0e24bda3cdfba1369467413ecfcce4aa9e22300c80af6582d94e222e9a273",
     "browser-run-v1/responses/valid/cancel-already-terminal.json": "923887ec159561397c1b22872df70f5a2c9657e689aaeed5eca33df1586181fd",
     "browser-run-v1/responses/valid/conversation-active-run.json": "be1245a9904bd3f3943e96f00d1d2fefc79911491614ed82e7d9af46a0adbaa9",
+    "browser-run-v1/responses/valid/conversation-clarification-candidates.json": "e295a1e21b7935ddf964dc80a2ae6e3192c24a87ed11eba78d07a80331366ad8",
     "browser-run-v1/responses/valid/conversation-clarification-failed-canceled.json": "8cdb0df31aef7aa6159d27d4718d5c5410c71dc6f46d3afee326e05cbead57bb",
     "browser-run-v1/responses/valid/conversation-completed.json": "7861253413aaedd7cd74ba03c53effe8a6b10077473b236c418bd100ed5a7c40",
     "browser-run-v1/responses/valid/conversation-verified-then-re-explanation.json": "656eefa3556e261cd827c878a7f7d33ff84fe894d640b3d50f1ffeaf7a43df0a",
@@ -180,7 +182,7 @@
     "browser-run-v1/responses/valid/status-failed.json": "2ca351b211c4169b983680d79e5f5cd7758ac001bcd4faf8662a776a6eb03111",
     "browser-run-v1/responses/valid/status-pending.json": "31800c303144fdc60b687cff9a3255eb5c50eb3159630d141e439517453f9540",
     "browser-run-v1/responses/valid/status-running.json": "27ea69d644229aace5a10dfc213abdaadeb644664906b301be9a6cb15f951244",
-    "browser-run-v1/schemas/browser-run.schema.json": "39faa63c21adc56172a00490742604c9ffb3fed7d83c5cb384657ce34cdc88ea",
+    "browser-run-v1/schemas/browser-run.schema.json": "896784358d94c6e3a9777a4215f05597b3c11f9c8f3fd4d62e3b9a5d8ac61038",
     "browser-run-v1/streams/invalid/activity-without-start.json": "c7d7ccc5e3adeed4abbaafcc0424761ac5c0e437aa76952216d02ed19f347d6d",
     "browser-run-v1/streams/invalid/argue-step-with-statement.json": "89d09228df20ac61ff795c9918b255fc1d9a0bbc9cc19d093edcb461a07a66d4",
     "browser-run-v1/streams/invalid/assistant-message-id-mismatch.json": "ef17a27a6d3fb52ea03d8cd58e715897472fcb7c398afec58bdfee30e87b98e0",
@@ -189,7 +191,9 @@
     "browser-run-v1/streams/invalid/cancel-unknown-cause.json": "b41e8cee73c34f7d8dc629b787159c1926dc643eb2b75607e409fce0125f6f55",
     "browser-run-v1/streams/invalid/check-reason-exposed.json": "592a99683a4905117a46364402aead536f0842e84580f1e91491a25d1f355e6c",
     "browser-run-v1/streams/invalid/clarification-candidates-empty.json": "ff213782b40ff42a7a0f6d21eacafbc4a5316668c850cb4f4fc3ad0853d2c464",
+    "browser-run-v1/streams/invalid/clarification-candidates-null.json": "d0c8097361a577688c75f2bac03905ca6b8db7ed86cb82d157906196198192b0",
     "browser-run-v1/streams/invalid/clarification-candidates-on-substantive.json": "86a45fc7c70d50986944d7b342a7738989afa27f615a1eaab043952cfe47d5b5",
+    "browser-run-v1/streams/invalid/clarification-candidates-source-marker.json": "0b5943b4b11356f1b12e91da0efde1960fbb71d1d4ea488b4afd800b919a4d6b",
     "browser-run-v1/streams/invalid/event-after-terminal.json": "7136c96c648eace52eefec6323ec2927edbe4622284793179625aa407351ec2f",
     "browser-run-v1/streams/invalid/extension-without-response-kind.json": "a7edba3047318c97d664e3f6331c2ae750167095db08cccf1fd2662775ab5ef9",
     "browser-run-v1/streams/invalid/failure-class-in-run-failed.json": "0f482044fda0371a22f6c41cddae0ecffb2bbb48ab427f3cc9a8fe5249ec779d",
@@ -249,6 +253,6 @@
     "browser-run-v1/streams/valid/verified-multiple-choice-with-read-back.json": "1d86322b59d3bcbb9b45ab6ef566adf8e64a2cd3e3d23bc0b917b014d510bc08"
   },
   "dependencies": {
-    "terminal-v2/browser.schema.json": "6e45754e2b33a37eaad976097e71621eb40f93af8bb3dc51ad9592e8e889e959"
+    "terminal-v2/browser.schema.json": "7840d1872ac29bb1645263c64a392e17a0cc11acdd79491f0809f8b3252568ff"
   }
 }

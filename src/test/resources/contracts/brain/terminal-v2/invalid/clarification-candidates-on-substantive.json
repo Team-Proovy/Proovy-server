@@ -254,5 +254,5 @@
   },
   "source_outcome": "reject",
   "browser_outcome": "reject",
-  "schema_outcome": "accept"
+  "schema_outcome": "reject"
 }

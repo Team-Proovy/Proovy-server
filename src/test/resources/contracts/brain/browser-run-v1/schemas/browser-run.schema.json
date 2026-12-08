@@ -3251,7 +3251,7 @@
       ]
     },
     "ClarificationCandidate": {
-      "description": "browser-run-fixtures-v1.3 additive candidate item for ambiguous problem-number lookup (task 2.26).",
+      "description": "browser-run-fixtures-v1.3 additive candidate item for ambiguous problem-number lookup (task 2.26). Semantic rule beyond JSON Schema: (assetId, pageNumber, problemNumber) tuples must be unique within clarificationCandidates even if fileName/unitTitle differ.",
       "type": "object",
       "additionalProperties": false,
       "required": [
@@ -3268,7 +3268,10 @@
           "type": "string",
           "minLength": 1,
           "maxLength": 255,
-          "pattern": "^[^\\x00-\\x1f\\x7f-\\x9f]+(?![\\s\\S])"
+          "pattern": "^[^\\x00-\\x1f\\x7f-\\x9f]+(?![\\s\\S])",
+          "not": {
+            "pattern": "\\[\\[|\\]\\]"
+          }
         },
         "pageNumber": {
           "type": "integer",
@@ -3281,7 +3284,10 @@
               "type": "string",
               "minLength": 1,
               "maxLength": 200,
-              "pattern": "^[^\\x00-\\x1f\\x7f-\\x9f]+(?![\\s\\S])"
+              "pattern": "^[^\\x00-\\x1f\\x7f-\\x9f]+(?![\\s\\S])",
+              "not": {
+                "pattern": "\\[\\[|\\]\\]"
+              }
             },
             {
               "type": "null"
@@ -3292,7 +3298,10 @@
           "type": "string",
           "minLength": 1,
           "maxLength": 32,
-          "pattern": "^[^\\x00-\\x1f\\x7f-\\x9f]+(?![\\s\\S])"
+          "pattern": "^[^\\x00-\\x1f\\x7f-\\x9f]+(?![\\s\\S])",
+          "not": {
+            "pattern": "\\[\\[|\\]\\]"
+          }
         }
       }
     },

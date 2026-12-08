@@ -756,7 +756,9 @@ def _phase2_defs() -> dict[str, Any]:
         },
         "ClarificationCandidate": {
             "description": "browser-run-fixtures-v1.3 additive candidate item for "
-            "ambiguous problem-number lookup (task 2.26).",
+            "ambiguous problem-number lookup (task 2.26). Semantic rule beyond "
+            "JSON Schema: (assetId, pageNumber, problemNumber) tuples must be "
+            "unique within clarificationCandidates even if fileName/unitTitle differ.",
             "type": "object",
             "additionalProperties": False,
             "required": ["assetId", "fileName", "pageNumber", "problemNumber"],
@@ -767,6 +769,7 @@ def _phase2_defs() -> dict[str, Any]:
                     "minLength": 1,
                     "maxLength": 255,
                     "pattern": f"^[^\\x00-\\x1f\\x7f-\\x9f]+{END}",
+                    "not": {"pattern": "\\[\\[|\\]\\]"},
                 },
                 "pageNumber": {
                     "type": "integer",
@@ -779,6 +782,7 @@ def _phase2_defs() -> dict[str, Any]:
                         "minLength": 1,
                         "maxLength": 200,
                         "pattern": f"^[^\\x00-\\x1f\\x7f-\\x9f]+{END}",
+                        "not": {"pattern": "\\[\\[|\\]\\]"},
                     }
                 ),
                 "problemNumber": {
@@ -786,6 +790,7 @@ def _phase2_defs() -> dict[str, Any]:
                     "minLength": 1,
                     "maxLength": 32,
                     "pattern": f"^[^\\x00-\\x1f\\x7f-\\x9f]+{END}",
+                    "not": {"pattern": "\\[\\[|\\]\\]"},
                 },
             },
         },
@@ -2984,6 +2989,26 @@ def invalid_streams(valid: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any
             ),
             True,
         ),
+        "clarification-candidates-null": (
+            "S7",
+            "[v1.3] clarificationCandidates는 null을 허용하지 않는다(없으면 생략).",
+            mutate(
+                valid["clarification-candidates-completed"]["frames"],
+                lambda f: f[-1]["payload"].update(clarificationCandidates=None),
+            ),
+            True,
+        ),
+        "clarification-candidates-source-marker": (
+            "S7",
+            "[v1.3] clarificationCandidates 텍스트 필드는 [[source:...]] 마커를 허용하지 않는다.",
+            mutate(
+                valid["clarification-candidates-completed"]["frames"],
+                lambda f: f[-1]["payload"]["clarificationCandidates"][0].update(
+                    unitTitle="1단원 [[source:sref-1]]"
+                ),
+            ),
+            True,
+        ),
     }
     cases.update(_phase2_invalid_streams(valid, mutate))
     return {
@@ -3762,6 +3787,39 @@ def responses(
                 "nextBefore": fixed_uuid("message/older"),
             }
         ),
+        "conversation-clarification-candidates": _ok(
+            {
+                "noteId": NOTE_ID,
+                "activeRun": None,
+                "messages": [
+                    user_message(
+                        ids("clarification-candidates-completed")["userMessageId"],
+                        ids("clarification-candidates-completed")["runId"],
+                        "34번 풀어 줘",
+                        at(0),
+                    ),
+                    assistant(
+                        "COMPLETED",
+                        ids("clarification-candidates-completed")["runId"],
+                        ids("clarification-candidates-completed")["assistantMessageId"],
+                        at(1),
+                        responseDisposition="clarification_only",
+                        clarificationReason=valid_streams[
+                            "clarification-candidates-completed"
+                        ]["frames"][-1]["payload"]["clarificationReason"],
+                        assistantResponse=valid_streams[
+                            "clarification-candidates-completed"
+                        ]["frames"][-1]["payload"]["assistantResponse"],
+                        clarificationCandidates=deepcopy(
+                            valid_streams["clarification-candidates-completed"][
+                                "frames"
+                            ][-1]["payload"]["clarificationCandidates"]
+                        ),
+                    ),
+                ],
+                "nextBefore": None,
+            }
+        ),
         "conversation-clarification-failed-canceled": _ok(
             {
                 "noteId": NOTE_ID,
@@ -3887,6 +3945,36 @@ def responses(
         }
 
     invalid = {
+        "conversation-clarification-candidates-on-substantive": (
+            "ConversationPageResponse",
+            "[v1.3] substantive 대화 이력 응답에는 clarificationCandidates를 실을 수 없다.",
+            _ok(
+                {
+                    "noteId": NOTE_ID,
+                    "activeRun": None,
+                    "messages": [
+                        user_message(
+                            source["userMessageId"],
+                            source["runId"],
+                            "이 문제를 풀어줘",
+                            at(0),
+                        ),
+                        {
+                            **deepcopy(completed_assistant),
+                            "assistant": {
+                                **deepcopy(completed_assistant["assistant"]),
+                                "clarificationCandidates": deepcopy(
+                                    valid_streams["clarification-candidates-completed"][
+                                        "frames"
+                                    ][-1]["payload"]["clarificationCandidates"]
+                                ),
+                            },
+                        },
+                    ],
+                    "nextBefore": None,
+                }
+            ),
+        ),
         "status-retrying": (
             "RunStatusResponse",
             "내부 RETRYING은 RUNNING으로 투영해야 한다.",
@@ -4230,7 +4318,7 @@ spec 04·ADR 0017·`docs/plan/27`의 화면 wire다. `contract_version`은 `brow
   교차 색인해도 충돌하지 않는다(`test_fixtures_describing_one_run_agree_by_run_id`). 진행 중 run은 시점 snapshot이라
   non-terminal 상태가 서로 다를 수 있다(예: `status-running` RUNNING → `cancel-accepted-running` CANCELING). invalid fixture는 색인 대상이 아니다.
 - [v1.2, task 2.14] `re_explanation.delta` 본문 delta 프레임 추가(`terminal-v2/browser.schema.json` `ReExplanationDeltaBrowserEvent`): `deltaIndex`(0..N 연속 정수)·`delta`(SafeMarkdown 누적 본문 조각). 재설명 turn에서 `DisclosureScope.FULL`일 때만 송신하며 `run.completed`에서 canonical `assistantResponse`로 대체된다. `re-explanation-streaming`·`canceled-during-re-explanation` fixture 및 규칙 `S8` 추가.
-- [v1.3, task 2.26] 문제 번호 찾기 되묻기 구조화 후보 목록(`ClarificationCandidatesExtension`) 추가: `run.completed` payload와 대화 조회 `AssistantMessageContent`에 선택 필드 `clarificationCandidates[]`(`assetId`·`fileName`·`pageNumber`·`unitTitle`·`problemNumber`)를 허용한다(`responseDisposition == "clarification_only"`일 때만 허용, 빈 배열 금지). `clarification-candidates-completed` 및 부정 fixture 2건 추가. 기존 fixture는 모두 byte-identical.
+- [v1.3, task 2.26] 문제 번호 찾기 되묻기 구조화 후보 목록(`ClarificationCandidatesExtension`) 추가: `run.completed` payload와 대화 조회 `AssistantMessageContent`에 선택 필드 `clarificationCandidates[]`(`assetId`·`fileName`·`pageNumber`·`unitTitle`·`problemNumber`)를 허용한다(`responseDisposition == "clarification_only"`일 때만 허용, 빈 배열·`null`·`[[`/`]]` 마커 금지). JSON Schema 외 의미 검증 규칙: `(assetId, pageNumber, problemNumber)` 튜플은 메타데이터(`fileName`/`unitTitle`)가 다르더라도 중복 불가. `clarification-candidates-completed`·`conversation-clarification-candidates` 및 부정 fixture 추가. 기존 fixture는 모두 byte-identical.
 - stream 규칙 S1~S8: `manifest.stream_rules`. replay와 live의 유일한 허용 차이는 read-time `sourceReferences[].available`.
 
 ## 형식·경계 판정

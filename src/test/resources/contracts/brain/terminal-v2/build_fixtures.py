@@ -802,8 +802,15 @@ def build() -> None:
     for name in (
         "clarification-candidates-on-substantive",
         "clarification-candidates-empty",
+        "clarification-candidates-null",
         "clarification-candidates-duplicate",
+        "clarification-candidates-dup-metadata",
+        "clarification-candidates-extra-field",
+        "clarification-candidates-source-marker",
+        "clarification-candidates-snake-on-browser",
     ):
+        source_outcome = "reject"
+        browser_outcome = "reject"
         if name == "clarification-candidates-on-substantive":
             source, browser = deepcopy(direct["source"]), deepcopy(direct["browser"])
             source["payload"]["clarification_candidates"] = deepcopy(
@@ -812,14 +819,20 @@ def build() -> None:
             browser["payload"]["clarificationCandidates"] = deepcopy(
                 candidates_pair["browser"]["payload"]["clarificationCandidates"]
             )
-            schema_outcome = "accept"
+            schema_outcome = "reject"
         elif name == "clarification-candidates-empty":
             source = deepcopy(candidates_pair["source"])
             browser = deepcopy(candidates_pair["browser"])
             source["payload"]["clarification_candidates"] = []
             browser["payload"]["clarificationCandidates"] = []
             schema_outcome = "reject"
-        else:
+        elif name == "clarification-candidates-null":
+            source = deepcopy(candidates_pair["source"])
+            browser = deepcopy(candidates_pair["browser"])
+            source["payload"]["clarification_candidates"] = None
+            browser["payload"]["clarificationCandidates"] = None
+            schema_outcome = "reject"
+        elif name == "clarification-candidates-duplicate":
             source = deepcopy(candidates_pair["source"])
             browser = deepcopy(candidates_pair["browser"])
             first_src = deepcopy(source["payload"]["clarification_candidates"][0])
@@ -827,13 +840,54 @@ def build() -> None:
             source["payload"]["clarification_candidates"] = [first_src, first_src]
             browser["payload"]["clarificationCandidates"] = [first_br, first_br]
             schema_outcome = "accept"
+        elif name == "clarification-candidates-dup-metadata":
+            source = deepcopy(candidates_pair["source"])
+            browser = deepcopy(candidates_pair["browser"])
+            first_src = deepcopy(source["payload"]["clarification_candidates"][0])
+            second_src = deepcopy(first_src)
+            second_src["unit_title"] = "다른 단원 제목"
+            second_src["file_name"] = "다른_파일명.pdf"
+            first_br = deepcopy(browser["payload"]["clarificationCandidates"][0])
+            second_br = deepcopy(first_br)
+            second_br["unitTitle"] = "다른 단원 제목"
+            second_br["fileName"] = "다른_파일명.pdf"
+            source["payload"]["clarification_candidates"] = [first_src, second_src]
+            browser["payload"]["clarificationCandidates"] = [first_br, second_br]
+            schema_outcome = "accept"
+        elif name == "clarification-candidates-extra-field":
+            source = deepcopy(candidates_pair["source"])
+            browser = deepcopy(candidates_pair["browser"])
+            source["payload"]["clarification_candidates"][0]["job_id"] = "job-leak-1"
+            browser["payload"]["clarificationCandidates"][0]["jobId"] = "job-leak-1"
+            schema_outcome = "reject"
+        elif name == "clarification-candidates-source-marker":
+            source = deepcopy(candidates_pair["source"])
+            browser = deepcopy(candidates_pair["browser"])
+            source["payload"]["clarification_candidates"][0]["unit_title"] = (
+                "1단원 [[source:sref-1]]"
+            )
+            browser["payload"]["clarificationCandidates"][0]["unitTitle"] = (
+                "1단원 [[source:sref-1]]"
+            )
+            schema_outcome = "reject"
+        else:
+            source = deepcopy(candidates_pair["source"])
+            browser = deepcopy(candidates_pair["browser"])
+            # Snake_case spelling of known candidate keys must fail on both sides.
+            source["payload"]["clarificationCandidates"] = source["payload"].pop(
+                "clarification_candidates"
+            )
+            browser["payload"]["clarification_candidates"] = browser["payload"].pop(
+                "clarificationCandidates"
+            )
+            schema_outcome = "accept"
         save(
             ROOT / "invalid" / f"{name}.json",
             {
                 "source": source,
                 "browser": browser,
-                "source_outcome": "reject",
-                "browser_outcome": "reject",
+                "source_outcome": source_outcome,
+                "browser_outcome": browser_outcome,
                 "schema_outcome": schema_outcome,
             },
         )

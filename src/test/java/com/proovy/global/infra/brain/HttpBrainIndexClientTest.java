@@ -169,6 +169,13 @@ class HttpBrainIndexClientTest {
                 .isEqualTo(BrainIndexCallException.Kind.STALE_LEASE);
         assertThat(HttpBrainIndexClient.classifyError(409, mapper.readTree("{\"error\":\"conflict\",\"reason\":\"fence_mismatch\"}")).kind())
                 .isEqualTo(BrainIndexCallException.Kind.STALE_LEASE);
+
+        // 504 batch_deadline_exceeded -> UNAVAILABLE (retryable with cursor retained)
+        BrainIndexCallException deadline504 = HttpBrainIndexClient.classifyError(
+                504, mapper.readTree("{\"error\":\"batch_deadline_exceeded\"}"));
+        assertThat(deadline504.kind()).isEqualTo(BrainIndexCallException.Kind.UNAVAILABLE);
+        assertThat(deadline504.httpStatus()).isEqualTo(504);
+        assertThat(deadline504.isRetryable()).isTrue();
     }
 
     @Test

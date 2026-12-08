@@ -1,22 +1,27 @@
 {
   "repository": "Team-Proovy/proovy-brain",
-  "commit": "3cbdc68c34d1ef5b3ac55ea531dd6475712c23e8",
+  "commit": "1dc126b63967f6976ae3f1a13b29618917aae132",
   "source_path": "tests/fixtures/contracts",
   "consumer_version": "terminal-fixtures-v2.3",
   "manifest": "terminal-v2/manifest.json",
-  "manifest_sha256": "001861380412b91f4dde20cb3a188b901c308ff9fc0cabfee286af9b695a72fb",
+  "manifest_sha256": "9be42f14b690b4d30b2ff36d73ac294f9f292b63e767009fa374699203ca9629",
   "files_note": "terminal-v2 manifest에는 파일별 sha256이 없어, pin commit에서 복사한 직후 계산한 값을 적는다(README 갱신 절차). browser.schema.json은 PIN.json(browser-run-v1 dependency)도 소유한다.",
   "files": {
-    "terminal-v2/browser.schema.json": "6e45754e2b33a37eaad976097e71621eb40f93af8bb3dc51ad9592e8e889e959",
-    "terminal-v2/build_fixtures.py": "08993fce66ff728dbd2eaa7eface4941c87dd1917f4c7310a6df1167fa9e462e",
+    "terminal-v2/browser.schema.json": "7840d1872ac29bb1645263c64a392e17a0cc11acdd79491f0809f8b3252568ff",
+    "terminal-v2/build_fixtures.py": "0b4ea29a9c26525b63125fbbc9bbf59e1e6f8c160860786935e0c985fc3e57c1",
     "terminal-v2/invalid/attachment-message-mismatch.json": "ef498910d1ba3dc307c9a051af8f9f27905822a89812f8bd34364a8a5dd97d2b",
     "terminal-v2/invalid/attachment-missing-reason.json": "e8815446296f2175d9db9e57f5ba04c66447138b2d663ec7812076efc6c916cb",
     "terminal-v2/invalid/attachment-recoverable.json": "ca7308c0dddf32b233a0df5f74c624b60c4b4b2bfacf33045cb0a5a0bf2eed6f",
     "terminal-v2/invalid/attachment-unknown-reason.json": "7b4e300d4fdbb8e0d5efd9511d1bf381da4f898306f7c899106e45dcc45e552a",
     "terminal-v2/invalid/attachment-wrong-class.json": "b690edf30bef40dd4a4f9792c01e2f55d905adf93ba6a701533dfed2fb9058a8",
+    "terminal-v2/invalid/clarification-candidates-dup-metadata.json": "5dc1b9b38eeb89cb1f094471a30f832121a91bc0bda717bd8c6d63d58ded44e0",
     "terminal-v2/invalid/clarification-candidates-duplicate.json": "cb12685a310d9ff5bd6ba5e856afef40ccce04f05a0ebb82e546fc10386cab70",
     "terminal-v2/invalid/clarification-candidates-empty.json": "cdef16bae1ada77741dc660f6a6141cfda2758b55ee8136ff4d5b76dede7087a",
-    "terminal-v2/invalid/clarification-candidates-on-substantive.json": "c420c507961dab64e793fb2e3eef09b34788db55990f26d2e910e169dc4a21ae",
+    "terminal-v2/invalid/clarification-candidates-extra-field.json": "1162ec4352e1b9691f769a95d46729c783f6fa0f335942a5d0565251739ac6f2",
+    "terminal-v2/invalid/clarification-candidates-null.json": "3c195cb57f554176981ad0d19bcdd08917c6af51a3cbb2960083d65367465fd8",
+    "terminal-v2/invalid/clarification-candidates-on-substantive.json": "b1e3e953d6060e3fc6f76bea58a53e7c838934d4a87daaf510cd9459cb59d9ae",
+    "terminal-v2/invalid/clarification-candidates-snake-on-browser.json": "08c2123aa6dd6b60088530f68861cda0ddfb22ddc8cb2d15bf2610ea851d2291",
+    "terminal-v2/invalid/clarification-candidates-source-marker.json": "947fc93ab4a9b7ad21615db02aabb9cd7c901b85d3398fcb0620ec41b0e56237",
     "terminal-v2/invalid/code.json": "0c76b2ba2bda754da70ff359be51b096af23c26a82d9a059b13a3ca645dbceb6",
     "terminal-v2/invalid/delta-empty.json": "4054dd330489570c1e20b5f7e80663592f4dd14f198f30008c9ef2e983d1cc1c",
     "terminal-v2/invalid/delta-negative-index.json": "aacb587fe2b4a8733364000d4ad7a022aa7cd01a36f047e0c47d1f8373b73455",
@@ -76,6 +81,6 @@
     "terminal-v2/pairs/verified-answer-ref.json": "b176aa5c499270e7613edfb8b59823080e5bd9cbafd9a32f6c60e7ced64f75fa",
     "terminal-v2/pairs/zero-step-fallback.json": "1d4d5869c60b9281225fc4771589e3f023dabdf8a8060236c08214f1653d814f",
     "terminal-v2/redelivery.json": "44d6f0d5450ef68e1bf5c91b6c6c4e2c797070bdddc58cd441c82f8b9a9ee9c7",
-    "terminal-v2/source.schema.json": "9e5957bde304d61892ec4ca693011a9fb5f029f3e3aea7d45539944c34cfe62e"
+    "terminal-v2/source.schema.json": "0d7af3d5f89021368a623e562b6a88547d8d2edf729d49a90bff24fb7b930220"
   }
 }

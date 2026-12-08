@@ -1014,6 +1014,11 @@
         "file_name": {
           "maxLength": 255,
           "minLength": 1,
+          "not": {
+            "pattern": "\\[\\[|\\]\\]",
+            "type": "string"
+          },
+          "pattern": "^[^\\x00-\\x1f\\x7f-\\x9f]+$",
           "title": "File Name",
           "type": "string"
         },
@@ -1028,6 +1033,7 @@
             {
               "maxLength": 200,
               "minLength": 1,
+              "pattern": "^[^\\x00-\\x1f\\x7f-\\x9f]+$",
               "type": "string"
             },
             {
@@ -1035,11 +1041,20 @@
             }
           ],
           "default": null,
+          "not": {
+            "pattern": "\\[\\[|\\]\\]",
+            "type": "string"
+          },
           "title": "Unit Title"
         },
         "problem_number": {
           "maxLength": 32,
           "minLength": 1,
+          "not": {
+            "pattern": "\\[\\[|\\]\\]",
+            "type": "string"
+          },
+          "pattern": "^[^\\x00-\\x1f\\x7f-\\x9f]+$",
           "title": "Problem Number",
           "type": "string"
         }
@@ -2702,21 +2717,13 @@
           "title": "Solution Checks"
         },
         "clarification_candidates": {
-          "anyOf": [
-            {
-              "items": {
-                "$ref": "#/$defs/ClarificationCandidate"
-              },
-              "maxItems": 20,
-              "minItems": 1,
-              "type": "array"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "title": "Clarification Candidates"
+          "title": "Clarification Candidates",
+          "items": {
+            "$ref": "#/$defs/ClarificationCandidate"
+          },
+          "maxItems": 20,
+          "minItems": 1,
+          "type": "array"
         }
       },
       "required": [
@@ -2726,7 +2733,26 @@
         "tier"
       ],
       "title": "RunCompletedPayload",
-      "type": "object"
+      "type": "object",
+      "allOf": [
+        {
+          "if": {
+            "required": [
+              "clarification_candidates"
+            ]
+          },
+          "then": {
+            "required": [
+              "response_disposition"
+            ],
+            "properties": {
+              "response_disposition": {
+                "const": "clarification_only"
+              }
+            }
+          }
+        }
+      ]
     },
     "RunFailedEvent": {
       "additionalProperties": false,
