@@ -22,8 +22,8 @@ class TerminalContractMirrorTest {
 
     @ParameterizedTest(name = "{0}")
     @CsvSource({
-            // terminal-v2는 2.26(Brain integration candidate 1dc126b)에서 v2.3으로 올렸고, response-v1·publication-v1은 바뀌지 않아 303a9e4 그대로다.
-            "terminal-v2, terminal-fixtures-v2.3, 1dc126b63967f6976ae3f1a13b29618917aae132",
+            // terminal-v2는 2.26(Brain integration candidate 53afa23)에서 v2.3으로 올렸고, response-v1·publication-v1은 바뀌지 않아 303a9e4 그대로다.
+            "terminal-v2, terminal-fixtures-v2.3, 53afa2394b34f3c35e360bf91b221e46525791d8",
             "response-v1, response-fixtures-v1, 303a9e45943207cb22fc555452cc781fb8117d21",
             "publication-v1, publication-fixtures-v1.2, 303a9e45943207cb22fc555452cc781fb8117d21"})
     void mirrorMatchesPin(String artifact, String consumerVersion, String commit) throws Exception {
