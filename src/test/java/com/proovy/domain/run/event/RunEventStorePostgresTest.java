@@ -713,6 +713,11 @@ class RunEventStorePostgresTest {
                             .isEqualTo(expectedSeq);
                 });
             } else {
+                // activity 없는 즉시 확정(clarification_only 등) stream도 coordinator가 claim 후 terminal 확정한다
+                if (!claimed && !"CANCELED".equals(finalStatus)) {
+                    claim(run);
+                    claimed = true;
+                }
                 // page 경계부터 terminal까지 한 transaction
                 List<TerminalRunEvent> batch = new ArrayList<>();
                 for (; i < frames.size(); i++) {

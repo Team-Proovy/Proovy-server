@@ -81,6 +81,7 @@ import org.springframework.test.context.bean.override.mockito.MockitoBean;
         "spring.data.redis.host=127.0.0.1", "spring.data.redis.port=1",
         "spring.task.scheduling.pool.size=1",
         "proovy.index.worker-enabled=false",
+        "proovy.asset.cleanup-initial-delay-ms=3600000",
         "proovy.subscription.plan-transition-fixed-delay-ms=3600000",
         "proovy.subscription.auto-renew-fixed-delay-ms=3600000"
 })

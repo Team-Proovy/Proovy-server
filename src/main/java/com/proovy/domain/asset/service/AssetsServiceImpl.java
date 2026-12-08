@@ -903,7 +903,7 @@ public class AssetsServiceImpl implements AssetsService {
     }
 
     @Override
-    @Scheduled(fixedRate = 300000)
+    @Scheduled(fixedRate = 300000, initialDelayString = "${proovy.asset.cleanup-initial-delay-ms:0}")
     public void cleanupFailedUploadAssets() {
         reconcilePendingPromotions();
         reconcileExpiredPendingAssets();

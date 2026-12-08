@@ -1,6 +1,7 @@
 package com.proovy.domain.storage.service;
 
 import com.proovy.domain.asset.entity.Asset;
+import com.proovy.domain.asset.index.AssetIndexCoordinationService;
 import com.proovy.domain.asset.repository.AssetRepository;
 import com.proovy.domain.note.entity.Note;
 import com.proovy.domain.note.repository.NoteRepository;
@@ -26,6 +27,7 @@ import org.mockito.quality.Strictness;
 import org.springframework.test.util.ReflectionTestUtils;
 
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 
 import static org.assertj.core.api.Assertions.*;
@@ -53,6 +55,9 @@ class StorageServiceTest {
 
     @Mock
     private GcsService s3Service;
+
+    @Mock
+    private AssetIndexCoordinationService assetIndexCoordinationService;
 
     private User testUser;
     private Note testNote;
@@ -95,6 +100,8 @@ class StorageServiceTest {
                 .planType(PlanType.PRO)
                 .isActive(true)
                 .build();
+
+        given(assetIndexCoordinationService.getStatusesForAssets(any())).willReturn(Map.of());
     }
 
     @Nested
