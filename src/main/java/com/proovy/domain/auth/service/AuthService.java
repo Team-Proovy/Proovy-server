@@ -100,6 +100,9 @@ public class AuthService {
      * state를 생성하고 Redis에 저장 후 authorize URL 반환
      */
     public NaverAuthUrlResponse generateNaverAuthUrl() {
+        if (!naverClient.isEnabled()) {
+            throw new BusinessException(ErrorCode.AUTH4003);
+        }
         // 1. state 생성 (UUID)
         String state = UUID.randomUUID().toString();
 
@@ -126,6 +129,9 @@ public class AuthService {
      */
     @Transactional
     public LoginResponse naverLogin(@Valid NaverLoginRequest request) {
+        if (!naverClient.isEnabled()) {
+            throw new BusinessException(ErrorCode.AUTH4003);
+        }
         // 1. 네이버 액세스 토큰 발급
         NaverTokenResponse naverToken = naverClient.getAccessToken(request.code());
         log.info("네이버 토큰 발급 성공, expires_in: {}", naverToken.expiresIn());

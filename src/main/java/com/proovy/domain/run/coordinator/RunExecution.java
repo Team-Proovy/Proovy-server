@@ -27,6 +27,7 @@ import java.time.Instant;
 import java.util.Iterator;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.stream.Stream;
 import lombok.extern.slf4j.Slf4j;
@@ -34,6 +35,7 @@ import org.springframework.dao.DataAccessResourceFailureException;
 import org.springframework.dao.RecoverableDataAccessException;
 import org.springframework.dao.TransientDataAccessException;
 import org.springframework.transaction.CannotCreateTransactionException;
+import reactor.core.publisher.Mono;
 import reactor.core.publisher.Sinks;
 
 /**
@@ -120,6 +122,7 @@ final class RunExecution implements Runnable {
     private final CountDownLatch stopLatch = new CountDownLatch(1);
     private final Sinks.Empty<Void> stopSink = Sinks.empty();
     private volatile StopReason stopReason;
+    private volatile long shutdownDeadlineNanos;
     private volatile Result result;
     private int resends;
     private AiRun run;
@@ -148,6 +151,14 @@ final class RunExecution implements Runnable {
 
     /** 멈춤 신호: 열린 stream 구독을 끊고(Brain 실행은 계속된다) backoff 대기를 깨운다. */
     void stop(StopReason reason) {
+        stop(reason, 0L);
+    }
+
+    /** 종료 예산을 함께 전달하는 멈춤 신호: SHUTDOWN 정리(lease 만료)가 단일 종료 deadline을 넘지 않게 한다. */
+    void stop(StopReason reason, long shutdownDeadlineNanos) {
+        if (shutdownDeadlineNanos > 0L && this.shutdownDeadlineNanos == 0L) {
+            this.shutdownDeadlineNanos = shutdownDeadlineNanos;
+        }
         if (stopReason == null) {
             stopReason = reason;
         }
@@ -266,8 +277,11 @@ final class RunExecution implements Runnable {
             log.warn("retry count not persisted: runId={}, cause={}", claim.runId(),
                     unavailable.getClass().getSimpleName());
         }
-        if (await(policy.backoff(resends))) {
+        if (awaitClamped(policy.backoff(resends), deadline)) {
             return Result.STOPPED;
+        }
+        if (deadline != null && !now().isBefore(deadline)) {
+            return expire();
         }
         return reconcile(deadline);
     }
@@ -357,22 +371,40 @@ final class RunExecution implements Runnable {
             if (stopped()) {
                 return Result.STOPPED;
             }
-            if (!now().isBefore(deadline)) {
+            if (deadline != null && !now().isBefore(deadline)) {
                 return expire();
             }
             RunStatusResponse status;
             try {
-                status = deps.brain().status(RunStatusQuery.of(claim.runId().toString(), claim.attempt(),
-                        claim.fenceToken())).block();
+                RunStatusQuery query = RunStatusQuery.of(claim.runId().toString(), claim.attempt(),
+                        claim.fenceToken());
+                // 첫 status 조회는 cold Brain 기동 여유(first-status-timeout, 고정 deadline 이하)를 쓰고,
+                // 후속 재조회는 일반 request-timeout(고정 deadline 이하)을 쓴다.
+                Mono<RunStatusResponse> lookup = check == 1
+                        ? deps.brain().firstStatus(query, deadline)
+                        : deps.brain().status(query, deadline);
+                status = lookup.takeUntilOther(stopSink.asMono()).block();
             } catch (BrainCallException failure) {
                 deps.metrics().statusCheck("FAILED_" + failure.kind().name());
+                if (stopped()) {
+                    return Result.STOPPED;
+                }
+                if (deadline != null && !now().isBefore(deadline)) {
+                    return expire();
+                }
                 if (check >= maxChecks) {
                     return exhausted(deadline, "status_" + failure.kind().name());
                 }
-                if (await(policy.backoff(check))) {
+                if (awaitClamped(policy.backoff(check), deadline)) {
                     return Result.STOPPED;
                 }
+                if (deadline != null && !now().isBefore(deadline)) {
+                    return expire();
+                }
                 continue;
+            }
+            if (stopped()) {
+                return Result.STOPPED;
             }
             if (status == null) {
                 throw new IllegalStateException("status returned no response");
@@ -492,7 +524,7 @@ final class RunExecution implements Runnable {
 
     private Result failByServer(RunFailureCode code, String reason) {
         TerminalSettlement settlement = deps.terminals().failByServer(claim.runId(), claim.attempt(),
-                claim.fenceToken(), code, true);
+                claim.fenceToken(), deps.owner(), code, true);
         log.warn("server failure: runId={}, attempt={}, code={}, reason={}, outcome={}", claim.runId(),
                 claim.attempt(), code.wireValue(), reason, settlement.outcome());
         if (settlement.isSettled()) {
@@ -514,11 +546,37 @@ final class RunExecution implements Runnable {
     }
 
     private void expireLease() {
+        Duration budget = Duration.ofMillis(500);
+        BooleanSupplier shouldAbort = () -> false;
+        if (stopReason == StopReason.SHUTDOWN && shutdownDeadlineNanos > 0L) {
+            long remNs = shutdownDeadlineNanos - System.nanoTime();
+            if (remNs <= 0L) {
+                log.warn("skipping lease expiry: shutdown budget exhausted, runId={}", claim.runId());
+                return;
+            }
+            Duration remaining = Duration.ofNanos(remNs);
+            budget = remaining.compareTo(budget) < 0 ? remaining : budget;
+            long deadline = shutdownDeadlineNanos;
+            shouldAbort = () -> System.nanoTime() >= deadline;
+        }
         try {
-            deps.claims().expireLease(claim, deps.owner());
+            deps.claims().expireLeaseBounded(claim, deps.owner(), budget, shouldAbort);
         } catch (RuntimeException e) {
             log.warn("lease expiry failed: runId={}, cause={}", claim.runId(), e.getClass().getSimpleName());
         }
+    }
+
+    /** backoff 대기를 고정 deadline의 남은 시간으로 클램프한다(deadline을 넘어 잠들지 않는다). */
+    private boolean awaitClamped(Duration delay, Instant deadline) {
+        if (deadline == null) {
+            return await(delay);
+        }
+        Duration remaining = Duration.between(now(), deadline);
+        if (remaining.isZero() || remaining.isNegative()) {
+            return stopped();
+        }
+        Duration bounded = delay.compareTo(remaining) > 0 ? remaining : delay;
+        return await(bounded);
     }
 
     /** true면 기다리는 중 멈춤 신호를 받았다. */

@@ -240,6 +240,8 @@ class HttpBrainIndexClientTest {
                 Duration.ofSeconds(2),
                 Duration.ofSeconds(5),
                 Duration.ofSeconds(15),
+                Duration.ofSeconds(15),
+                Duration.ofSeconds(15),
                 Duration.ofSeconds(30),
                 DataSize.ofMegabytes(2));
         return new HttpBrainIndexClient(props, new SharedTokenCredentials("test-shared-token"), Duration.ofSeconds(5));

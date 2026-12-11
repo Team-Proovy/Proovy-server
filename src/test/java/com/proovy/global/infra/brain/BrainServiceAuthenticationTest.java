@@ -6,6 +6,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import com.google.auth.oauth2.IdToken;
 import com.google.auth.oauth2.IdTokenProvider;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Base64;
@@ -92,6 +93,43 @@ class BrainServiceAuthenticationTest {
                         "proovy.brain.auth.mode=id-token", "proovy.brain.auth.audience=" + AUDIENCE)
                 .run(app -> assertThat(app).hasFailed());
         context.withPropertyValues("proovy.brain.base-url=https://brain.example")
+                .run(app -> assertThat(app).hasFailed());
+    }
+
+    @Test
+    @DisplayName("cold Brain 기동 timeout(first-frame·first-status)은 일반 30s idle·10s request와 분리 바인딩되고 양수만 허용한다")
+    void coldStartupTimeoutPropertiesAreSeparateAndValidated() {
+        context.withPropertyValues("proovy.brain.base-url=http://localhost:8000",
+                        "proovy.brain.auth.mode=shared-token", "proovy.brain.auth.shared-token=local-token")
+                .run(app -> {
+                    BrainClientProperties props = app.getBean(BrainClientProperties.class);
+                    assertThat(props.connectTimeout()).isEqualTo(Duration.ofSeconds(5));
+                    assertThat(props.requestTimeout()).isEqualTo(Duration.ofSeconds(10));
+                    assertThat(props.firstStatusTimeout()).isEqualTo(Duration.ofSeconds(45));
+                    assertThat(props.streamFirstFrameTimeout()).isEqualTo(Duration.ofSeconds(45));
+                    assertThat(props.streamIdleTimeout()).isEqualTo(Duration.ofSeconds(30));
+                    assertThat(props.streamDeadlineGrace()).isEqualTo(Duration.ofMinutes(3));
+                });
+
+        context.withPropertyValues("proovy.brain.base-url=http://localhost:8000",
+                        "proovy.brain.auth.mode=shared-token", "proovy.brain.auth.shared-token=local-token",
+                        "proovy.brain.first-status-timeout=25s",
+                        "proovy.brain.stream-first-frame-timeout=50s")
+                .run(app -> {
+                    BrainClientProperties props = app.getBean(BrainClientProperties.class);
+                    assertThat(props.requestTimeout()).isEqualTo(Duration.ofSeconds(10));
+                    assertThat(props.streamIdleTimeout()).isEqualTo(Duration.ofSeconds(30));
+                    assertThat(props.firstStatusTimeout()).isEqualTo(Duration.ofSeconds(25));
+                    assertThat(props.streamFirstFrameTimeout()).isEqualTo(Duration.ofSeconds(50));
+                });
+
+        context.withPropertyValues("proovy.brain.base-url=http://localhost:8000",
+                        "proovy.brain.auth.mode=shared-token", "proovy.brain.auth.shared-token=local-token",
+                        "proovy.brain.stream-first-frame-timeout=0s")
+                .run(app -> assertThat(app).hasFailed());
+        context.withPropertyValues("proovy.brain.base-url=http://localhost:8000",
+                        "proovy.brain.auth.mode=shared-token", "proovy.brain.auth.shared-token=local-token",
+                        "proovy.brain.first-status-timeout=-1s")
                 .run(app -> assertThat(app).hasFailed());
     }
 

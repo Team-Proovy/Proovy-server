@@ -13,7 +13,6 @@ import com.proovy.global.response.ErrorCode;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.dao.DataIntegrityViolationException;
-import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.PlatformTransactionManager;
@@ -44,7 +43,7 @@ public class SubscriptionService {
         User user = userRepository.findById(userId)
                 .orElseThrow(() -> new BusinessException(ErrorCode.USER4041));
 
-        applyDuePlanChangeForUser(userId);
+        reconcileDueSubscriptionForUser(userId);
 
         UserPlan userPlan = userPlanRepository.findActiveByUserId(userId)
                 .orElseGet(() -> createDefaultFreePlan(user));
@@ -57,7 +56,7 @@ public class SubscriptionService {
         User user = userRepository.findByIdForUpdate(userId)
                 .orElseThrow(() -> new BusinessException(ErrorCode.USER4041));
 
-        applyDuePlanChangeForUser(userId);
+        reconcileDueSubscriptionForUser(userId);
 
         PlanType requestedPlanType = validateAndGetPlanType(request.planType());
 
@@ -87,7 +86,7 @@ public class SubscriptionService {
         userRepository.findByIdForUpdate(userId)
                 .orElseThrow(() -> new BusinessException(ErrorCode.USER4041));
 
-        applyDuePlanChangeForUser(userId);
+        reconcileDueSubscriptionForUser(userId);
 
         UserPlan activePlan = userPlanRepository.findActiveByUserIdForUpdate(userId)
                 .orElseThrow(() -> new BusinessException(ErrorCode.USER4042));
@@ -100,7 +99,7 @@ public class SubscriptionService {
         userRepository.findByIdForUpdate(userId)
                 .orElseThrow(() -> new BusinessException(ErrorCode.USER4041));
 
-        applyDuePlanChangeForUser(userId);
+        reconcileDueSubscriptionForUser(userId);
 
         UserPlan activePlan = userPlanRepository.findActiveByUserIdForUpdate(userId)
                 .orElseThrow(() -> new BusinessException(ErrorCode.USER4042));
@@ -118,45 +117,93 @@ public class SubscriptionService {
     }
 
     /**
-     * 예약된 플랜 변경 처리 (플랜 취소 → FREE 전환)
+     * 예약된 플랜 변경 배치 처리 (플랜 취소·다운그레이드 만료 전환).
+     *
+     * <p>min-instances=0 환경에서 저빈도 유지보수 Job(예: 6시간~1일 1회)이 미접속 계정의 만료 전환을 수렴시키며,
+     * 활성 사용자는 수동 조회/변경({@link #getSubscription}, {@link #upgradePlan}, {@link #cancelSubscription},
+     * {@link #resumeSubscription}) 시 동일 행 잠금({@code PESSIMISTIC_WRITE})으로 즉시 수렴해 배치 지연과 무관하게 일관성을 보장한다.
      */
-    @Scheduled(fixedDelayString = "${proovy.subscription.plan-transition-fixed-delay-ms:60000}")
     @Transactional(readOnly = true)
     public void processDuePlanTransitions() {
-        LocalDateTime now = nowInBillingZone();
-        List<Long> duePlanIds = userPlanRepository.findDueScheduledChangeIds(now, PLAN_TRANSITION_BATCH_SIZE);
-        int processedCount = 0;
+        processDuePlanTransitions(Long.MAX_VALUE, 1);
+    }
 
-        for (Long duePlanId : duePlanIds) {
-            if (processDuePlanTransitionInNewTransaction(duePlanId, now)) {
-                processedCount++;
+    @Transactional(readOnly = true)
+    public int processDuePlanTransitions(long timeBudgetMs, int maxBatches) {
+        long deadlineNanos = timeBudgetMs == Long.MAX_VALUE
+                ? Long.MAX_VALUE
+                : System.nanoTime() + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(Math.max(1L, timeBudgetMs));
+        int boundedBatches = Math.max(1, maxBatches);
+        int totalProcessed = 0;
+
+        for (int batch = 0; batch < boundedBatches && System.nanoTime() < deadlineNanos; batch++) {
+            LocalDateTime now = nowInBillingZone();
+            List<Long> duePlanIds = userPlanRepository.findDueScheduledChangeIds(now, PLAN_TRANSITION_BATCH_SIZE);
+            if (duePlanIds.isEmpty()) {
+                break;
+            }
+            int processedCount = 0;
+            for (Long duePlanId : duePlanIds) {
+                if (System.nanoTime() >= deadlineNanos) {
+                    break;
+                }
+                if (processDuePlanTransitionInNewTransaction(duePlanId, now)) {
+                    processedCount++;
+                }
+            }
+            totalProcessed += processedCount;
+            log.info("예약된 플랜 변경 처리 완료: batch={}, requestedCount={}, processedCount={}",
+                    batch + 1, duePlanIds.size(), processedCount);
+            if (processedCount == 0 || duePlanIds.size() < PLAN_TRANSITION_BATCH_SIZE) {
+                break;
             }
         }
-
-        if (!duePlanIds.isEmpty()) {
-            log.info("예약된 플랜 변경 처리 완료: requestedCount={}, processedCount={}", duePlanIds.size(), processedCount);
-        }
+        return totalProcessed;
     }
 
     /**
-     * 자동 갱신 처리 (같은 플랜으로 1개월 연장)
+     * 자동 갱신 배치 처리 (같은 플랜으로 1개월 연장 + 월간 크레딧 멱등 지급).
+     *
+     * <p>저빈도 유지보수 Job 실행 사이의 지연 시간 동안 사용자가 구독 조회·변경을 요청하면
+     * {@link #reconcileDueSubscriptionForUser(Long)}가 동일 행 잠금과 {@code lastMonthlyGrantPlanId} 중복 방지로
+     * 배치와 동일한 갱신 결과를 즉시 반영한다.
      */
-    @Scheduled(fixedDelayString = "${proovy.subscription.auto-renew-fixed-delay-ms:60000}")
     @Transactional(readOnly = true)
     public void processAutoRenewals() {
-        LocalDateTime now = nowInBillingZone();
-        List<Long> autoRenewPlanIds = userPlanRepository.findDueAutoRenewIds(now, PLAN_TRANSITION_BATCH_SIZE);
-        int processedCount = 0;
+        processAutoRenewals(Long.MAX_VALUE, 1);
+    }
 
-        for (Long planId : autoRenewPlanIds) {
-            if (processAutoRenewInNewTransaction(planId, now)) {
-                processedCount++;
+    @Transactional(readOnly = true)
+    public int processAutoRenewals(long timeBudgetMs, int maxBatches) {
+        long deadlineNanos = timeBudgetMs == Long.MAX_VALUE
+                ? Long.MAX_VALUE
+                : System.nanoTime() + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(Math.max(1L, timeBudgetMs));
+        int boundedBatches = Math.max(1, maxBatches);
+        int totalProcessed = 0;
+
+        for (int batch = 0; batch < boundedBatches && System.nanoTime() < deadlineNanos; batch++) {
+            LocalDateTime now = nowInBillingZone();
+            List<Long> autoRenewPlanIds = userPlanRepository.findDueAutoRenewIds(now, PLAN_TRANSITION_BATCH_SIZE);
+            if (autoRenewPlanIds.isEmpty()) {
+                break;
+            }
+            int processedCount = 0;
+            for (Long planId : autoRenewPlanIds) {
+                if (System.nanoTime() >= deadlineNanos) {
+                    break;
+                }
+                if (processAutoRenewInNewTransaction(planId, now)) {
+                    processedCount++;
+                }
+            }
+            totalProcessed += processedCount;
+            log.info("자동 갱신 처리 완료: batch={}, requestedCount={}, processedCount={}",
+                    batch + 1, autoRenewPlanIds.size(), processedCount);
+            if (processedCount == 0 || autoRenewPlanIds.size() < PLAN_TRANSITION_BATCH_SIZE) {
+                break;
             }
         }
-
-        if (!autoRenewPlanIds.isEmpty()) {
-            log.info("자동 갱신 처리 완료: requestedCount={}, processedCount={}", autoRenewPlanIds.size(), processedCount);
-        }
+        return totalProcessed;
     }
 
     private PlanType validateAndGetPlanType(String planTypeStr) {
@@ -214,13 +261,27 @@ public class SubscriptionService {
         return SubscriptionResponse.fromCanceled(activePlan, canceledAt);
     }
 
-    private void applyDuePlanChangeForUser(Long userId) {
+    /**
+     * 사용자 접근 시 만기 도래한 예약 플랜 전환 및 자동 갱신을 행 잠금 아래 즉시 수렴한다.
+     * 저빈도 유지보수 Job과의 동시 실행은 PESSIMISTIC_WRITE + 월간 크레딧 lastMonthlyGrantPlanId로 직렬화·멱등 보장된다.
+     */
+    private void reconcileDueSubscriptionForUser(Long userId) {
         LocalDateTime now = nowInBillingZone();
         try {
-            userPlanRepository.findDueScheduledChangeByUserIdForUpdate(userId, now)
-                    .ifPresent(this::applyDuePlanChange);
+            boolean transitioned = userPlanRepository.findDueScheduledChangeByUserIdForUpdate(userId, now)
+                    .filter(plan -> isDueScheduledChange(plan, now))
+                    .map(plan -> {
+                        applyDuePlanChange(plan);
+                        return true;
+                    })
+                    .orElse(false);
+            if (!transitioned) {
+                userPlanRepository.findDueAutoRenewByUserIdForUpdate(userId, now)
+                        .filter(plan -> isDueAutoRenew(plan, now))
+                        .ifPresent(plan -> applyAutoRenew(plan, now));
+            }
         } catch (DataIntegrityViolationException e) {
-            log.warn("사용자별 만료 플랜 전환 충돌 감지: userId={}", userId, e);
+            log.warn("사용자별 만료 구독 수렴 충돌 감지: userId={}", userId, e);
             throw new BusinessException(ErrorCode.USER4092);
         }
     }
