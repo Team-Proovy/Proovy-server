@@ -1,11 +1,14 @@
 package com.proovy.global.maintenance;
 
+import com.proovy.domain.asset.index.AssetIndexCoordinationService;
+import com.proovy.domain.asset.index.AssetIndexWorker;
 import com.proovy.domain.asset.service.AssetsService;
 import com.proovy.domain.credit.service.CreditBalanceService;
 import com.proovy.domain.run.dispatch.RunRuntimeCleanupService;
 import com.proovy.domain.user.service.SubscriptionService;
 import com.proovy.global.infra.thumbnail.ThumbnailService;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.ApplicationArguments;
 import org.springframework.boot.ApplicationRunner;
@@ -52,6 +55,8 @@ public class MaintenanceJobRunner implements ApplicationRunner, ExitCodeGenerato
     private final CreditBalanceService creditBalanceService;
     private final RunDispatchReservationRetentionService reservationRetentionService;
     private final RunRuntimeCleanupService runtimeCleanupService;
+    private final AssetIndexCoordinationService assetIndexCoordinationService;
+    private final AssetIndexWorker assetIndexWorker;
     private final MaintenanceJobProperties properties;
     private final Clock clock;
     private final LongSupplier nanoTimeSupplier;
@@ -66,9 +71,14 @@ public class MaintenanceJobRunner implements ApplicationRunner, ExitCodeGenerato
                                 CreditBalanceService creditBalanceService,
                                 RunDispatchReservationRetentionService reservationRetentionService,
                                 RunRuntimeCleanupService runtimeCleanupService,
+                                ObjectProvider<AssetIndexCoordinationService> assetIndexCoordinationServiceProvider,
+                                ObjectProvider<AssetIndexWorker> assetIndexWorkerProvider,
                                 MaintenanceJobProperties properties) {
         this(assetsService, thumbnailService, subscriptionService, creditBalanceService,
-                reservationRetentionService, runtimeCleanupService, properties, Clock.systemUTC(), System::nanoTime);
+                reservationRetentionService, runtimeCleanupService,
+                assetIndexCoordinationServiceProvider != null ? assetIndexCoordinationServiceProvider.getIfAvailable() : null,
+                assetIndexWorkerProvider != null ? assetIndexWorkerProvider.getIfAvailable() : null,
+                properties, Clock.systemUTC(), System::nanoTime);
     }
 
     MaintenanceJobRunner(AssetsService assetsService,
@@ -80,12 +90,30 @@ public class MaintenanceJobRunner implements ApplicationRunner, ExitCodeGenerato
                          MaintenanceJobProperties properties,
                          Clock clock,
                          LongSupplier nanoTimeSupplier) {
+        this(assetsService, thumbnailService, subscriptionService, creditBalanceService,
+                reservationRetentionService, runtimeCleanupService,
+                null, null, properties, clock, nanoTimeSupplier);
+    }
+
+    MaintenanceJobRunner(AssetsService assetsService,
+                         ThumbnailService thumbnailService,
+                         SubscriptionService subscriptionService,
+                         CreditBalanceService creditBalanceService,
+                         RunDispatchReservationRetentionService reservationRetentionService,
+                         RunRuntimeCleanupService runtimeCleanupService,
+                         AssetIndexCoordinationService assetIndexCoordinationService,
+                         AssetIndexWorker assetIndexWorker,
+                         MaintenanceJobProperties properties,
+                         Clock clock,
+                         LongSupplier nanoTimeSupplier) {
         this.assetsService = assetsService;
         this.thumbnailService = thumbnailService;
         this.subscriptionService = subscriptionService;
         this.creditBalanceService = creditBalanceService;
         this.reservationRetentionService = reservationRetentionService;
         this.runtimeCleanupService = runtimeCleanupService;
+        this.assetIndexCoordinationService = assetIndexCoordinationService;
+        this.assetIndexWorker = assetIndexWorker;
         this.properties = properties;
         this.clock = clock;
         this.nanoTimeSupplier = nanoTimeSupplier != null ? nanoTimeSupplier : System::nanoTime;
@@ -96,6 +124,8 @@ public class MaintenanceJobRunner implements ApplicationRunner, ExitCodeGenerato
             long durationMs,
             int thumbnailJobsProcessed,
             int runtimeCleanupsCompleted,
+            int assetIndexRevokesCompleted,
+            int assetIndexBatchesProcessed,
             int planTransitionsProcessed,
             int autoRenewalsProcessed,
             int dailyCreditsReset,
@@ -127,6 +157,8 @@ public class MaintenanceJobRunner implements ApplicationRunner, ExitCodeGenerato
         List<String> failedSteps = new ArrayList<>();
 
         int thumbnailJobsProcessed = 0;
+        int assetIndexRevokesCompleted = 0;
+        int assetIndexBatchesProcessed = 0;
         int planTransitionsProcessed = 0;
         int autoRenewalsProcessed = 0;
         int dailyCreditsReset = 0;
@@ -158,6 +190,55 @@ public class MaintenanceJobRunner implements ApplicationRunner, ExitCodeGenerato
 
         int runtimeCleanupsCompleted = drainRuntimeCleanups(
                 overallDeadlineNanos, completedSteps, deferredSteps, skippedSteps, failedSteps);
+
+        // 1b. Note Asset PDF 색인 revoke outbox 명시적 유한 드레인 (삭제 자산 tombstone 보장)
+        if (assetIndexCoordinationService != null) {
+            long revokeBudget = remainingBudgetMs(
+                    overallDeadlineNanos, properties.getAssetIndexRevokeTimeBudgetMs());
+            if (revokeBudget > 0) {
+                long stageStart = nanoTimeSupplier.getAsLong();
+                try {
+                    AssetIndexCoordinationService.BoundedRevokeDrainResult res =
+                            assetIndexCoordinationService.drainDueRevokesBounded(
+                                    properties.getAssetIndexRevokeBatchSize(), revokeBudget, nanoTimeSupplier);
+                    assetIndexRevokesCompleted = res != null ? res.completed() : 0;
+                    completedSteps.add("asset-index-revokes");
+                    boolean overBudget = isStageOverBudget("asset-index-revokes", stageStart, revokeBudget);
+                    if ((res != null && res.deferred()) || overBudget) {
+                        deferredSteps.add("asset-index-revokes");
+                    }
+                } catch (Exception e) {
+                    failedSteps.add("asset-index-revokes");
+                    log.error("[MaintenanceJob] PDF 색인 revoke outbox 드레인 실패: {}", e.getMessage(), e);
+                }
+            } else {
+                skippedSteps.add("asset-index-revokes");
+            }
+        }
+
+        // 1c. Note Asset PDF 색인 작업 zero-scale 영속 폴백 드레인 (서비스 인스턴스 0개 구간에서도 재개·재시도·완료 보장)
+        if (assetIndexWorker != null) {
+            long indexBudget = remainingBudgetMs(overallDeadlineNanos, properties.getAssetIndexTimeBudgetMs());
+            if (indexBudget > 0) {
+                long stageStart = nanoTimeSupplier.getAsLong();
+                try {
+                    AssetIndexWorker.BoundedIndexDrainResult res =
+                            assetIndexWorker.drainDueIndexBatchesBounded(
+                                    properties.getAssetIndexMaxBatches(), indexBudget, nanoTimeSupplier);
+                    assetIndexBatchesProcessed = res != null ? res.batchesProcessed() : 0;
+                    completedSteps.add("asset-index-jobs");
+                    boolean overBudget = isStageOverBudget("asset-index-jobs", stageStart, indexBudget);
+                    if ((res != null && res.deferred()) || overBudget) {
+                        deferredSteps.add("asset-index-jobs");
+                    }
+                } catch (Exception e) {
+                    failedSteps.add("asset-index-jobs");
+                    log.error("[MaintenanceJob] PDF 색인 작업 폴백 드레인 실패: {}", e.getMessage(), e);
+                }
+            } else {
+                skippedSteps.add("asset-index-jobs");
+            }
+        }
 
         // 2. 업로드 실패·만료 PENDING·staging·미귀속 턴 첨부·outbox·영속 커서 고아 GCS 대조 (단일 절대 예산 공유)
         long storageBudget = remainingBudgetMs(overallDeadlineNanos, properties.getReconcileTimeBudgetMs());
@@ -300,6 +381,8 @@ public class MaintenanceJobRunner implements ApplicationRunner, ExitCodeGenerato
                 durationMs,
                 thumbnailJobsProcessed,
                 runtimeCleanupsCompleted,
+                assetIndexRevokesCompleted,
+                assetIndexBatchesProcessed,
                 planTransitionsProcessed,
                 autoRenewalsProcessed,
                 dailyCreditsReset,
@@ -311,8 +394,9 @@ public class MaintenanceJobRunner implements ApplicationRunner, ExitCodeGenerato
         lastReport.set(report);
         exitCode.set(code);
 
-        log.info("[MaintenanceJob] 단일 유지보수 실행 종료 - exitCode={}, durationMs={}, runtimeCleanupsCompleted={}, completed={}, deferred={}, skipped={}, failed={}",
-                code, durationMs, runtimeCleanupsCompleted, completedSteps, deferredSteps, skippedSteps, failedSteps);
+        log.info("[MaintenanceJob] 단일 유지보수 실행 종료 - exitCode={}, durationMs={}, runtimeCleanupsCompleted={}, assetIndexRevokesCompleted={}, assetIndexBatchesProcessed={}, completed={}, deferred={}, skipped={}, failed={}",
+                code, durationMs, runtimeCleanupsCompleted, assetIndexRevokesCompleted, assetIndexBatchesProcessed,
+                completedSteps, deferredSteps, skippedSteps, failedSteps);
         return report;
     }
 

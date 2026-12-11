@@ -4,6 +4,7 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
 import java.util.Objects;
@@ -126,6 +127,41 @@ public class AssetIndexRevokeOutboxStore {
                   AND status = 'PENDING'
                   AND lease_owner = ?
                 """, id, owner) == 1;
+    }
+
+    /** 유한 예산 소진으로 미처리된 선점 행의 lease를 즉시 반납한다(본인 owner일 때만). */
+    public int releaseLeases(Collection<Long> ids, String owner) {
+        if (ids == null || ids.isEmpty() || owner == null || owner.isBlank()) {
+            return 0;
+        }
+        String placeholders = String.join(", ", Collections.nCopies(ids.size(), "?"));
+        String sql = """
+                UPDATE asset_index_revoke_outbox
+                SET lease_owner = NULL,
+                    lease_expires_at = NULL,
+                    updated_at = now()
+                WHERE id IN (%s)
+                  AND status = 'PENDING'
+                  AND lease_owner = ?
+                """.formatted(placeholders);
+        List<Object> params = new ArrayList<>(ids.size() + 1);
+        params.addAll(ids);
+        params.add(owner);
+        return jdbc.update(sql, params.toArray());
+    }
+
+    /** 현재 즉시 선점 가능한 만기 PENDING revoke 항목이 남아 있는지 확인한다. */
+    public boolean hasDuePending() {
+        Boolean exists = jdbc.queryForObject("""
+                SELECT EXISTS (
+                    SELECT 1
+                    FROM asset_index_revoke_outbox
+                    WHERE status = 'PENDING'
+                      AND next_attempt_at <= now()
+                      AND (lease_expires_at IS NULL OR lease_expires_at <= now())
+                )
+                """, Boolean.class);
+        return Boolean.TRUE.equals(exists);
     }
 
     /**

@@ -20,6 +20,18 @@ public class MaintenanceJobProperties {
     private int runtimeCleanupBatchSize = 100;
     private long runtimeCleanupTimeBudgetMs = 30_000L;
 
+    /** Note Asset PDF 색인 revoke outbox 1회 실행당 최대 처리 건수. */
+    private int assetIndexRevokeBatchSize = 20;
+
+    /** Note Asset PDF 색인 revoke outbox 단계 시간 예산(ms). */
+    private long assetIndexRevokeTimeBudgetMs = 15_000L;
+
+    /** Note Asset PDF 색인 배치 1회 실행당 최대 배치 처리 수(zero-scale 영속 폴백). */
+    private int assetIndexMaxBatches = 4;
+
+    /** Note Asset PDF 색인 배치 단계 시간 예산(ms). */
+    private long assetIndexTimeBudgetMs = 30_000L;
+
     /** 스토리지 하위 정리(만료 PENDING·FAILED·staging·outbox) 배치당 최대 행 수. */
     private int storageBatchSize = 100;
 

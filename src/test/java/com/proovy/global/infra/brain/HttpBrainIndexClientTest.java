@@ -233,6 +233,48 @@ class HttpBrainIndexClientTest {
                 .isEqualTo(BrainIndexCallException.Kind.MALFORMED_RESPONSE);
     }
 
+    @Test
+    void indexBatchAndRevokeClampHttpTimeoutToShorterCallerBudget() throws Exception {
+        server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/internal/v1/index/batches", exchange -> {
+            try {
+                Thread.sleep(800);
+            } catch (InterruptedException ignored) {
+                Thread.currentThread().interrupt();
+            }
+            exchange.sendResponseHeaders(200, -1);
+            exchange.close();
+        });
+        server.createContext("/internal/v1/index/revoke", exchange -> {
+            try {
+                Thread.sleep(800);
+            } catch (InterruptedException ignored) {
+                Thread.currentThread().interrupt();
+            }
+            exchange.sendResponseHeaders(200, -1);
+            exchange.close();
+        });
+        server.start();
+
+        HttpBrainIndexClient client = newClient(server.getAddress().getPort());
+        BrainIndexWire.BatchRequest batchReq = new BrainIndexWire.BatchRequest(
+                BrainIndexWire.CONTRACT_VERSION, "job-timeout", 1, "fence-1", "10", "20",
+                BrainIndexWire.ASSET_KIND_NOTE_ASSET, BrainIndexWire.MIME_PDF,
+                "a".repeat(64), 1024L, 5, 1, 5, "pdf-index-v1", "https://storage.example/signed");
+        BrainIndexWire.RevokeRequest revokeReq = new BrainIndexWire.RevokeRequest(
+                BrainIndexWire.CONTRACT_VERSION, "10", "20", null, "asset_deleted");
+
+        assertThatThrownBy(() -> client.indexBatch(batchReq, Duration.ofMillis(120)))
+                .isInstanceOf(BrainIndexCallException.class)
+                .extracting(e -> ((BrainIndexCallException) e).kind())
+                .isEqualTo(BrainIndexCallException.Kind.TIMEOUT);
+
+        assertThatThrownBy(() -> client.revoke(revokeReq, Duration.ofMillis(120)))
+                .isInstanceOf(BrainIndexCallException.class)
+                .extracting(e -> ((BrainIndexCallException) e).kind())
+                .isEqualTo(BrainIndexCallException.Kind.TIMEOUT);
+    }
+
     private static HttpBrainIndexClient newClient(int port) {
         BrainClientProperties props = new BrainClientProperties(
                 URI.create("http://127.0.0.1:" + port),

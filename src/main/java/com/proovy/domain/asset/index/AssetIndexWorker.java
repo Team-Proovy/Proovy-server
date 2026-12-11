@@ -15,6 +15,7 @@ import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.LongSupplier;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.context.SmartLifecycle;
@@ -94,19 +95,26 @@ public class AssetIndexWorker implements SmartLifecycle {
             log.info("[AssetIndexWorker] BrainIndexClient 미구성; 색인 워커 및 revoke 복구 루프를 시작하지 않습니다.");
             return;
         }
+        if (!properties.revokeRecoveryEnabled() && !properties.workerEnabled()) {
+            log.info("[AssetIndexWorker] proovy.index.worker-enabled=false, revoke-recovery-enabled=false; 백그라운드 폴러를 시작하지 않습니다. owner={}",
+                    workerOwner);
+            return;
+        }
         if (!running.compareAndSet(false, true)) {
             return;
         }
 
-        // 1. Revoke outbox 복구 루프는 Brain client가 있으면 workerEnabled=false여도 항상 시작한다.
-        long revokeMs = properties.revokePollInterval().toMillis();
-        this.revokeScheduler = Executors.newSingleThreadScheduledExecutor(r -> {
-            Thread t = new Thread(r, "asset-index-revoke-scheduler");
-            t.setDaemon(true);
-            return t;
-        });
-        revokeScheduler.scheduleWithFixedDelay(this::drainRevokesSafely, 0L, revokeMs, TimeUnit.MILLISECONDS);
-        revokeRecoveryActive.set(true);
+        // 1. Revoke outbox 복구 루프는 revokeRecoveryEnabled=true일 때만 기동한다(유지보수 Job에서는 명시 단계가 소유).
+        if (properties.revokeRecoveryEnabled()) {
+            long revokeMs = properties.revokePollInterval().toMillis();
+            this.revokeScheduler = Executors.newSingleThreadScheduledExecutor(r -> {
+                Thread t = new Thread(r, "asset-index-revoke-scheduler");
+                t.setDaemon(true);
+                return t;
+            });
+            revokeScheduler.scheduleWithFixedDelay(this::drainRevokesSafely, 0L, revokeMs, TimeUnit.MILLISECONDS);
+            revokeRecoveryActive.set(true);
+        }
 
         // 2. 배치 색인 워커는 workerEnabled=true일 때만 시작한다.
         if (!properties.workerEnabled()) {
@@ -259,11 +267,80 @@ public class AssetIndexWorker implements SmartLifecycle {
     public record BatchStepResult(AssetIndexJob nextJob, int nextBatchSize, boolean fencedOut) {
     }
 
+    public record BoundedIndexDrainResult(int batchesProcessed, int jobsClaimed, boolean deferred) {
+    }
+
+    /**
+     * 유지보수 Job 등 유한 예산 호출자용: 만기된 PENDING/stale RUNNING 색인 job을
+     * {@code maxBatches}와 절대 시간 예산({@code timeBudgetMs}) 내에서 펜싱 처리한다.
+     * 예산 또는 배치 상한에 도달해 작업이 남으면 현재 lease를 펜스 검증 아래 반납(PENDING)해
+     * 다음 유지보수 실행이나 기동된 서비스 워커가 즉시 이어받을 수 있게 한다.
+     */
+    public BoundedIndexDrainResult drainDueIndexBatchesBounded(
+            int maxBatches, long timeBudgetMs, LongSupplier nanoTimeSupplier) {
+        if (brainIndexClientProvider.getIfAvailable() == null || maxBatches <= 0) {
+            return new BoundedIndexDrainResult(0, 0, false);
+        }
+        LongSupplier clock = nanoTimeSupplier != null ? nanoTimeSupplier : System::nanoTime;
+        long deadlineNanos = clock.getAsLong() + TimeUnit.MILLISECONDS.toNanos(Math.max(1L, timeBudgetMs));
+
+        int batchesProcessed = 0;
+        int jobsClaimed = 0;
+        boolean deferred = false;
+
+        while (batchesProcessed < maxBatches) {
+            if (clock.getAsLong() >= deadlineNanos) {
+                deferred = true;
+                break;
+            }
+            Optional<AssetIndexJob> claimedOpt = claimNext();
+            if (claimedOpt.isEmpty()) {
+                break;
+            }
+            jobsClaimed++;
+            AssetIndexJob current = claimedOpt.get();
+            int batchSize = Math.min(properties.scanBatchSize(), properties.textBatchSize());
+
+            while (current != null && current.nextPage() <= current.totalPages() && batchesProcessed < maxBatches) {
+                long remainingNanos = deadlineNanos - clock.getAsLong();
+                if (remainingNanos <= 0L) {
+                    deferred = true;
+                    break;
+                }
+                Duration timeoutOverride = Duration.ofNanos(Math.max(1_000_000L, remainingNanos));
+                BatchStepResult step = executeSingleBatch(current, batchSize, timeoutOverride);
+                batchesProcessed++;
+                if (step.nextJob() == null) {
+                    current = null;
+                    break;
+                }
+                current = step.nextJob();
+                batchSize = step.nextBatchSize();
+            }
+
+            if (current != null && current.nextPage() <= current.totalPages()) {
+                jobStore.releaseLeaseForContinuation(current.jobId(), current.fenceToken(), current.leaseOwner());
+                deferred = true;
+                break;
+            }
+        }
+
+        if (!deferred && batchesProcessed >= maxBatches && jobStore.hasClaimableWork()) {
+            deferred = true;
+        }
+        return new BoundedIndexDrainResult(batchesProcessed, jobsClaimed, deferred);
+    }
+
     /**
      * claim된 job의 현재 cursor({@code nextPage})에서 정확히 한 배치만 실행하고 DB 상태를 갱신한다.
      * 배치 실행 중에는 lease heartbeat를 주기적으로 갱신해 장시간 스캔 배치의 조기 takeover를 막는다.
      */
     public BatchStepResult executeSingleBatch(AssetIndexJob current, int requestedBatchSize) {
+        return executeSingleBatch(current, requestedBatchSize, null);
+    }
+
+    public BatchStepResult executeSingleBatch(
+            AssetIndexJob current, int requestedBatchSize, Duration callTimeoutOverride) {
         BrainIndexClient client = brainIndexClientProvider.getIfAvailable();
         if (client == null) {
             log.warn("[AssetIndexWorker] BrainIndexClient 없음 - jobId: {}", current.jobId());
@@ -341,7 +418,9 @@ public class AssetIndexWorker implements SmartLifecycle {
                     renewIntervalMs,
                     renewIntervalMs,
                     TimeUnit.MILLISECONDS);
-            response = client.indexBatch(request);
+            response = callTimeoutOverride != null
+                    ? client.indexBatch(request, callTimeoutOverride)
+                    : client.indexBatch(request);
         } catch (BrainIndexCallException e) {
             if (e.kind() == BrainIndexCallException.Kind.STALE_LEASE) {
                 // 다른 워커가 더 높은 attempt/fence로 takeover한 상태이므로 DB 행을 건드리지 않고 즉시 중단한다.

@@ -305,6 +305,39 @@ public class AssetIndexJobStore {
                 owner) == 1;
     }
 
+    /**
+     * 유한 예산(유지보수 Job 등)에서 남은 페이지를 다음 실행·워커가 즉시 이어받을 수 있도록
+     * 현재 펜스를 유지한 채 lease만 반납하고 {@code PENDING}(즉시 실행 가능)으로 되돌린다.
+     * 이미 취소되거나 다른 워커가 takeover한 경우 0 rows로 무시된다.
+     */
+    public boolean releaseLeaseForContinuation(UUID jobId, String fenceToken, String owner) {
+        return jdbc.update("""
+                UPDATE asset_index_jobs
+                SET status = 'PENDING',
+                    lease_owner = NULL,
+                    lease_expires_at = NULL,
+                    next_attempt_at = now(),
+                    updated_at = now()
+                WHERE job_id = ?
+                  AND status = 'RUNNING'
+                  AND fence_token = ?
+                  AND lease_owner = ?
+                """, jobId, fenceToken, owner) == 1;
+    }
+
+    /** 현재 즉시 선점 가능한(PENDING 만기 또는 lease 만료 RUNNING) job이 남아 있는지 확인한다. */
+    public boolean hasClaimableWork() {
+        Boolean exists = jdbc.queryForObject("""
+                SELECT EXISTS (
+                    SELECT 1
+                    FROM asset_index_jobs
+                    WHERE (status = 'PENDING' AND next_attempt_at <= now())
+                       OR (status = 'RUNNING' AND (lease_expires_at IS NULL OR lease_expires_at <= now()))
+                )
+                """, Boolean.class);
+        return Boolean.TRUE.equals(exists);
+    }
+
     /** 자산 삭제 트랜잭션 안에서 진행 중(PENDING/RUNNING) job을 즉시 취소하고 lease/fence를 제거한다. */
     public int cancelActiveJobsForAssets(Collection<Long> assetIds) {
         if (assetIds == null || assetIds.isEmpty()) {

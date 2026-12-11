@@ -20,6 +20,7 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.LongSupplier;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.DisposableBean;
 import org.springframework.beans.factory.ObjectProvider;
@@ -201,6 +202,9 @@ public class AssetIndexCoordinationService implements DisposableBean {
         }
     }
 
+    public record BoundedRevokeDrainResult(int completed, boolean deferred) {
+    }
+
     /** 만기된 PENDING revoke outbox 항목을 유한 청크 + 호출별 고유 토큰으로 선점 후 재전송한다. */
     public int drainDueRevokes(int batchLimit) {
         if (brainIndexClientProvider.getIfAvailable() == null || batchLimit <= 0) {
@@ -225,24 +229,92 @@ public class AssetIndexCoordinationService implements DisposableBean {
         return totalCompleted;
     }
 
+    /**
+     * 유지보수 Job 등 유한 예산 호출자용: 만기 PENDING revoke outbox 항목을
+     * {@code batchLimit}와 절대 시간 예산({@code timeBudgetMs}) 내에서 선점·전달한다.
+     * 예산이 소진되면 미처리 선점 행의 lease를 반납하고 {@code deferred=true}를 반환한다.
+     */
+    public BoundedRevokeDrainResult drainDueRevokesBounded(
+            int batchLimit, long timeBudgetMs, LongSupplier nanoTimeSupplier) {
+        if (brainIndexClientProvider.getIfAvailable() == null || batchLimit <= 0) {
+            return new BoundedRevokeDrainResult(0, false);
+        }
+        LongSupplier clock = nanoTimeSupplier != null ? nanoTimeSupplier : System::nanoTime;
+        long deadlineNanos = clock.getAsLong() + TimeUnit.MILLISECONDS.toNanos(Math.max(1L, timeBudgetMs));
+
+        int totalCompleted = 0;
+        int remaining = batchLimit;
+        boolean deferred = false;
+        while (remaining > 0) {
+            if (clock.getAsLong() >= deadlineNanos) {
+                deferred = true;
+                break;
+            }
+            int chunk = Math.min(remaining, MAX_CLAIM_BATCH_SIZE);
+            String claimToken = newClaimToken();
+            List<AssetIndexRevokeOutboxStore.RevokeOutboxEntry> claimed =
+                    revokeOutboxStore.claimDuePending(claimToken, properties.revokeLeaseTtl(), chunk);
+            if (claimed.isEmpty()) {
+                break;
+            }
+            BoundedRevokeDrainResult chunkRes = dispatchRevokeEntriesBounded(claimed, deadlineNanos, clock);
+            totalCompleted += chunkRes.completed();
+            remaining -= claimed.size();
+            if (chunkRes.deferred()) {
+                deferred = true;
+                break;
+            }
+            if (claimed.size() < chunk) {
+                break;
+            }
+        }
+        if (!deferred && remaining <= 0 && revokeOutboxStore.hasDuePending()) {
+            deferred = true;
+        }
+        return new BoundedRevokeDrainResult(totalCompleted, deferred);
+    }
+
     /** 운영 복구: 영구 오류로 FAILED에 머문 revoke outbox 항목을 다시 PENDING으로 되돌린다. */
     public int requeueFailedRevokes() {
         return revokeOutboxStore.requeueAllFailed();
     }
 
     int dispatchRevokeEntries(List<AssetIndexRevokeOutboxStore.RevokeOutboxEntry> entries) {
+        return dispatchRevokeEntriesBounded(entries, Long.MAX_VALUE, null).completed();
+    }
+
+    BoundedRevokeDrainResult dispatchRevokeEntriesBounded(
+            List<AssetIndexRevokeOutboxStore.RevokeOutboxEntry> entries,
+            long deadlineNanos,
+            LongSupplier clock) {
         if (entries == null || entries.isEmpty()) {
-            return 0;
+            return new BoundedRevokeDrainResult(0, false);
         }
         BrainIndexClient client = brainIndexClientProvider.getIfAvailable();
         if (client == null) {
-            return 0;
+            return new BoundedRevokeDrainResult(0, false);
         }
         int completed = 0;
-        for (AssetIndexRevokeOutboxStore.RevokeOutboxEntry entry : entries) {
+        boolean deferred = false;
+        for (int i = 0; i < entries.size(); i++) {
+            AssetIndexRevokeOutboxStore.RevokeOutboxEntry entry = entries.get(i);
             String claimToken = entry.leaseOwner();
             if (claimToken == null || claimToken.isBlank()) {
                 continue;
+            }
+            Duration timeoutOverride = null;
+            if (clock != null) {
+                long remainingNanos = deadlineNanos - clock.getAsLong();
+                if (remainingNanos <= 0L) {
+                    List<Long> unprocessedIds = entries.subList(i, entries.size()).stream()
+                            .filter(e -> claimToken.equals(e.leaseOwner()))
+                            .map(AssetIndexRevokeOutboxStore.RevokeOutboxEntry::id)
+                            .toList();
+                    revokeOutboxStore.releaseLeases(unprocessedIds, claimToken);
+                    deferred = true;
+                    break;
+                }
+                timeoutOverride = Duration.ofNanos(Math.max(1_000_000L, remainingNanos));
             }
             BrainIndexWire.RevokeRequest request = new BrainIndexWire.RevokeRequest(
                     BrainIndexWire.CONTRACT_VERSION,
@@ -251,7 +323,9 @@ public class AssetIndexCoordinationService implements DisposableBean {
                     entry.jobId() != null ? entry.jobId().toString() : null,
                     entry.reason());
             try {
-                BrainIndexWire.RevokeResponse response = client.revoke(request);
+                BrainIndexWire.RevokeResponse response = timeoutOverride != null
+                        ? client.revoke(request, timeoutOverride)
+                        : client.revoke(request);
                 boolean marked = revokeOutboxStore.markCompleted(entry.id(), claimToken);
                 if (marked) {
                     completed++;
@@ -292,7 +366,7 @@ public class AssetIndexCoordinationService implements DisposableBean {
                         entry.id(), entry.assetId());
             }
         }
-        return completed;
+        return new BoundedRevokeDrainResult(completed, deferred);
     }
 
     static String newClaimToken() {

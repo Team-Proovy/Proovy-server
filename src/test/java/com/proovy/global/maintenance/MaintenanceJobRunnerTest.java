@@ -4,12 +4,15 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import com.proovy.domain.asset.index.AssetIndexCoordinationService;
+import com.proovy.domain.asset.index.AssetIndexWorker;
 import com.proovy.domain.asset.service.AssetsService;
 import com.proovy.domain.credit.service.CreditBalanceService;
 import com.proovy.domain.run.dispatch.RunRuntimeCleanupService;
@@ -213,6 +216,83 @@ class MaintenanceJobRunnerTest {
         assertThat(report.exitCode()).isEqualTo(1);
         assertThat(report.failedSteps()).containsExactly("run-runtime-cleanup");
         assertThat(report.completedSteps()).contains("storage-cleanup-and-reconcile");
+    }
+
+    @Test
+    void runnerExecutesBoundedAssetIndexRevokesAndJobsWithBudgetCapsAndSummaries() {
+        var assets = mock(AssetsService.class);
+        var thumbnail = mock(ThumbnailService.class);
+        var subscriptions = mock(SubscriptionService.class);
+        var credits = mock(CreditBalanceService.class);
+        var retention = mock(RunDispatchReservationRetentionService.class);
+        var indexCoord = mock(AssetIndexCoordinationService.class);
+        var indexWorker = mock(AssetIndexWorker.class);
+
+        var properties = new MaintenanceJobProperties();
+        properties.setTotalTimeBudgetMs(100L);
+        properties.setAssetIndexRevokeBatchSize(7);
+        properties.setAssetIndexRevokeTimeBudgetMs(25L);
+        properties.setAssetIndexMaxBatches(3);
+        properties.setAssetIndexTimeBudgetMs(40L);
+
+        when(thumbnail.processDueThumbnailJobsBounded(anyInt(), anyLong(), any()))
+                .thenReturn(new ThumbnailService.ThumbnailBatchResult(0, 0, false));
+        when(indexCoord.drainDueRevokesBounded(anyInt(), anyLong(), any()))
+                .thenReturn(new AssetIndexCoordinationService.BoundedRevokeDrainResult(2, true));
+        when(indexWorker.drainDueIndexBatchesBounded(anyInt(), anyLong(), any()))
+                .thenReturn(new AssetIndexWorker.BoundedIndexDrainResult(3, 2, true));
+        when(assets.cleanupFailedUploadAssetsBounded(anyInt(), anyInt(), anyLong(), any()))
+                .thenReturn(new AssetsService.BoundedMaintenanceResult(0, false));
+        when(assets.markTimedOutOcrAsFailed(anyInt(), anyLong(), any()))
+                .thenReturn(new AssetsService.BoundedMaintenanceResult(0, false));
+        when(retention.pruneExpiredReservations(
+                any(Duration.class), any(Duration.class), anyInt(), anyInt(), anyLong(), any()))
+                .thenReturn(new RunDispatchReservationRetentionService.RetentionPruneResult(0, true, false));
+
+        var runner = new MaintenanceJobRunner(
+                assets, thumbnail, subscriptions, credits, retention, runtimeCleanup,
+                indexCoord, indexWorker, properties, wallClock, () -> 1_000L);
+
+        var report = runner.executeMaintenancePass();
+
+        verify(indexCoord).drainDueRevokesBounded(eq(7), eq(25L), any());
+        verify(indexWorker).drainDueIndexBatchesBounded(eq(3), eq(40L), any());
+        assertThat(report.exitCode()).isZero();
+        assertThat(report.assetIndexRevokesCompleted()).isEqualTo(2);
+        assertThat(report.assetIndexBatchesProcessed()).isEqualTo(3);
+        assertThat(report.completedSteps()).contains("asset-index-revokes", "asset-index-jobs");
+        assertThat(report.deferredSteps()).contains("asset-index-revokes", "asset-index-jobs");
+        assertThat(report.failedSteps()).isEmpty();
+    }
+
+    @Test
+    void runnerSkipsAssetIndexStagesWhenOverallBudgetExhaustedBeforeThem() {
+        var assets = mock(AssetsService.class);
+        var thumbnail = mock(ThumbnailService.class);
+        var subscriptions = mock(SubscriptionService.class);
+        var credits = mock(CreditBalanceService.class);
+        var retention = mock(RunDispatchReservationRetentionService.class);
+        var indexCoord = mock(AssetIndexCoordinationService.class);
+        var indexWorker = mock(AssetIndexWorker.class);
+
+        var properties = new MaintenanceJobProperties();
+        properties.setTotalTimeBudgetMs(50L);
+        var monotonic = new AtomicLong(1_000_000L);
+        when(thumbnail.processDueThumbnailJobsBounded(anyInt(), anyLong(), any())).thenAnswer(ignored -> {
+            monotonic.addAndGet(TimeUnit.MILLISECONDS.toNanos(60L));
+            return new ThumbnailService.ThumbnailBatchResult(1, 0, true);
+        });
+
+        var runner = new MaintenanceJobRunner(
+                assets, thumbnail, subscriptions, credits, retention, runtimeCleanup,
+                indexCoord, indexWorker, properties, wallClock, monotonic::get);
+
+        var report = runner.executeMaintenancePass();
+
+        assertThat(report.exitCode()).isZero();
+        assertThat(report.skippedSteps()).contains("asset-index-revokes", "asset-index-jobs");
+        verify(indexCoord, never()).drainDueRevokesBounded(anyInt(), anyLong(), any());
+        verify(indexWorker, never()).drainDueIndexBatchesBounded(anyInt(), anyLong(), any());
     }
 
 }

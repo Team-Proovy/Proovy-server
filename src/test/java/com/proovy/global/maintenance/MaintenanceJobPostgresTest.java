@@ -26,6 +26,7 @@ import com.proovy.domain.asset.entity.AssetStatus;
 import com.proovy.domain.asset.entity.AssetThumbnailJob;
 import com.proovy.domain.asset.entity.StorageCleanupOutbox;
 import com.proovy.domain.asset.entity.StorageReconcileState;
+import com.proovy.domain.asset.index.AssetIndexWorker;
 import com.proovy.domain.asset.repository.AssetRepository;
 import com.proovy.domain.asset.repository.AssetThumbnailJobRepository;
 import com.proovy.domain.asset.repository.StorageCleanupOutboxRepository;
@@ -184,6 +185,7 @@ class MaintenanceJobPostgresTest {
     @PersistenceContext EntityManager entityManager;
     @Autowired GcsService gcsService;
     @Autowired BrainRunClient brainRunClient;
+    @Autowired AssetIndexWorker assetIndexWorker;
 
     @org.junit.jupiter.api.BeforeEach
     void resetJobStubs() {
@@ -198,14 +200,17 @@ class MaintenanceJobPostgresTest {
         assertThat(applicationContext).isNotInstanceOf(WebApplicationContext.class);
         assertThat(applicationContext.getBeansOfType(InProcessMaintenanceSchedulers.class)).isEmpty();
         assertThat(applicationContext.getBeansOfType(RunCoordinator.class)).isEmpty();
+        assertThat(assetIndexWorker.isRunning()).isFalse();
+        assertThat(assetIndexWorker.isBatchPollingActive()).isFalse();
+        assertThat(assetIndexWorker.isRevokeRecoveryActive()).isFalse();
 
         assertThat(applicationContext.getEnvironment().getProperty("proovy.run.dispatch.mode"))
                 .isEqualTo("local-poll");
         assertThat(jdbcTemplate.queryForList("""
                 SELECT version FROM flyway_schema_history
-                WHERE version IN ('11', '12', '12.1', '13') AND success
+                WHERE version IN ('11', '12', '12.1', '13', '14') AND success
                 ORDER BY installed_rank
-                """, String.class)).containsExactly("11", "12", "12.1", "13");
+                """, String.class)).containsExactly("11", "12", "12.1", "13", "14");
         assertThat(maintenanceJobRunner.getExitCode()).isZero();
         MaintenanceJobRunner.MaintenanceRunReport firstReport = maintenanceJobRunner.getLastReport();
         assertThat(firstReport).isNotNull();
@@ -214,6 +219,8 @@ class MaintenanceJobPostgresTest {
         assertThat(firstReport.completedSteps()).containsExactly(
                 "thumbnail-jobs",
                 "run-runtime-cleanup",
+                "asset-index-revokes",
+                "asset-index-jobs",
                 "storage-cleanup-and-reconcile",
                 "ocr-timeout",
                 "subscription-plan-transitions",

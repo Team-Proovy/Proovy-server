@@ -93,20 +93,40 @@ public class HttpBrainIndexClient implements BrainIndexClient {
 
     @Override
     public BrainIndexWire.BatchResponse indexBatch(BrainIndexWire.BatchRequest request) {
+        return indexBatch(request, null);
+    }
+
+    @Override
+    public BrainIndexWire.BatchResponse indexBatch(BrainIndexWire.BatchRequest request, Duration timeoutOverride) {
         Objects.requireNonNull(request, "request");
+        Duration effectiveTimeout = clampTimeout(batchTimeout, timeoutOverride);
         BrainIndexWire.BatchResponse response = postJson(
-                BATCHES_PATH, request, BrainIndexWire.BatchResponse.class, batchTimeout);
+                BATCHES_PATH, request, BrainIndexWire.BatchResponse.class, effectiveTimeout);
         validateBatchResponse(request, response);
         return response;
     }
 
     @Override
     public BrainIndexWire.RevokeResponse revoke(BrainIndexWire.RevokeRequest request) {
+        return revoke(request, null);
+    }
+
+    @Override
+    public BrainIndexWire.RevokeResponse revoke(BrainIndexWire.RevokeRequest request, Duration timeoutOverride) {
         Objects.requireNonNull(request, "request");
+        Duration effectiveTimeout = clampTimeout(requestTimeout, timeoutOverride);
         BrainIndexWire.RevokeResponse response = postJson(
-                REVOKE_PATH, request, BrainIndexWire.RevokeResponse.class, requestTimeout);
+                REVOKE_PATH, request, BrainIndexWire.RevokeResponse.class, effectiveTimeout);
         validateRevokeResponse(request, response);
         return response;
+    }
+
+    private static Duration clampTimeout(Duration configured, Duration override) {
+        if (override == null) {
+            return configured;
+        }
+        Duration bounded = override.isNegative() || override.isZero() ? Duration.ofMillis(1) : override;
+        return bounded.compareTo(configured) < 0 ? bounded : configured;
     }
 
     static void validateBatchResponse(BrainIndexWire.BatchRequest req, BrainIndexWire.BatchResponse resp) {
