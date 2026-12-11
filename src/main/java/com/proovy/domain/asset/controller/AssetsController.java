@@ -3,8 +3,10 @@ package com.proovy.domain.asset.controller;
 import com.proovy.domain.asset.dto.request.UploadUrlRequest;
 import com.proovy.domain.asset.dto.response.AssetDetailResponse;
 import com.proovy.domain.asset.dto.response.DownloadUrlResponse;
+import com.proovy.domain.asset.dto.response.UploadPolicyResponse;
 import com.proovy.domain.asset.dto.response.UploadUrlResponse;
 import com.proovy.domain.asset.service.AssetsService;
+import com.proovy.domain.run.snapshot.RunSnapshotProperties;
 import com.proovy.global.response.ApiResponse;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.Parameter;
@@ -23,20 +25,26 @@ import com.proovy.global.security.UserPrincipal;
 public class AssetsController {
 
     private final AssetsService assetsService;
+    private final RunSnapshotProperties runSnapshotProperties;
+
+    @GetMapping("/upload-policy")
+    @Operation(
+            summary = "업로드 정책 조회",
+            description = "플랜과 무관한 형식별 단일 업로드 한도(PDF 20MB·100쪽, 이미지 15MB), 허용 MIME, 턴당 첨부 상한을 반환합니다."
+    )
+    public ApiResponse<UploadPolicyResponse> getUploadPolicy() {
+        return ApiResponse.success("업로드 정책이 조회되었습니다.", UploadPolicyResponse.from(runSnapshotProperties));
+    }
 
     @PostMapping("/upload-url")
     @Operation(
             summary = "업로드용 Presigned URL 발급",
             description = """
-                    S3 직접 업로드를 위한 Presigned URL을 발급합니다.
+                    GCS 직접 업로드를 위한 Presigned URL을 발급합니다.
 
                     **지원 파일 형식**: PDF, PNG, JPEG, WEBP
-                    - application/pdf
-                    - image/png
-                    - image/jpeg
-                    - image/webp
-
-                    **최대 파일 크기**: 30MB (31,457,280 bytes)
+                    - application/pdf (최대 20MB, 100쪽)
+                    - image/png, image/jpeg, image/webp (최대 15MB)
 
                     **URL 유효 시간**: 15분
                     """

@@ -127,6 +127,7 @@ class GcsLocalEmulatorHttpChainTest {
             // 5. RunAssetAccess 발급 -> Brain이 받을 read_url 생성 + proxy 경유 바이트 일치
             JdbcTemplate jdbc = mock(JdbcTemplate.class);
             UUID runId = UUID.randomUUID();
+            UUID userMsgId = UUID.randomUUID();
             UUID attId = UUID.randomUUID();
             String originalSha256 = HashUtils.sha256(originalJpeg);
             ObjectNode snapshot = MAPPER.createObjectNode();
@@ -138,6 +139,7 @@ class GcsLocalEmulatorHttpChainTest {
 
             AiRun run = mock(AiRun.class);
             when(run.getId()).thenReturn(runId);
+            when(run.getUserMessageId()).thenReturn(userMsgId);
             when(run.getUserId()).thenReturn(7L);
             when(run.getNoteId()).thenReturn(42L);
             when(run.getRequestSnapshot()).thenReturn(snapshot);
@@ -158,7 +160,8 @@ class GcsLocalEmulatorHttpChainTest {
                         return List.of(mapper.mapRow(rs, 0));
                     });
             when(jdbc.query(anyString(), org.mockito.ArgumentMatchers.<RowMapper<?>>any(),
-                    org.mockito.ArgumentMatchers.eq(42L), org.mockito.ArgumentMatchers.eq(7L),
+                    org.mockito.ArgumentMatchers.eq(42L), org.mockito.ArgumentMatchers.eq(userMsgId),
+                    org.mockito.ArgumentMatchers.eq(7L), org.mockito.ArgumentMatchers.eq(7L),
                     org.mockito.ArgumentMatchers.eq(attId)))
                     .thenAnswer(inv -> {
                         @SuppressWarnings("unchecked")
@@ -166,6 +169,9 @@ class GcsLocalEmulatorHttpChainTest {
                         java.sql.ResultSet rs = mock(java.sql.ResultSet.class);
                         when(rs.getObject("attachment_id", UUID.class)).thenReturn(attId);
                         when(rs.getString("object_key")).thenReturn(assetKey);
+                        when(rs.getString("sha256")).thenReturn(originalSha256);
+                        when(rs.getLong("byte_size")).thenReturn((long) originalJpeg.length);
+                        when(rs.wasNull()).thenReturn(false);
                         return List.of(mapper.mapRow(rs, 0));
                     });
 

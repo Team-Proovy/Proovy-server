@@ -1,8 +1,12 @@
 package com.proovy.domain.storage.service;
 
 import com.proovy.domain.asset.entity.Asset;
+import com.proovy.domain.asset.entity.AssetPurpose;
 import com.proovy.domain.asset.entity.AssetStatus;
+import com.proovy.domain.asset.index.AssetIndexCoordinationService;
+import com.proovy.domain.asset.index.AssetIndexStatusView;
 import com.proovy.domain.asset.repository.AssetRepository;
+import com.proovy.domain.asset.service.StorageCleanupOutboxService;
 import com.proovy.domain.note.entity.Note;
 import com.proovy.domain.note.repository.NoteRepository;
 import com.proovy.domain.storage.dto.request.BulkDeleteRequest;
@@ -18,6 +22,8 @@ import com.proovy.global.exception.BusinessException;
 import com.proovy.global.infra.gcs.GcsService;
 import com.proovy.global.response.ErrorCode;
 import com.proovy.domain.run.admission.RunAssetDeletionGuard;
+import jakarta.persistence.EntityManager;
+import jakarta.persistence.PersistenceContext;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
@@ -44,6 +50,11 @@ public class StorageService {
     private final UserPlanRepository userPlanRepository;
     private final GcsService s3Service;
     private final RunAssetDeletionGuard runAssetDeletionGuard;
+    private final StorageCleanupOutboxService storageCleanupOutboxService;
+    private final AssetIndexCoordinationService assetIndexCoordinationService;
+
+    @PersistenceContext
+    private EntityManager entityManager;
 
     /**
      * 자산 일괄 삭제
@@ -72,41 +83,33 @@ public class StorageService {
         // run이 의존한 asset은 hard delete할 수 없다 (S13 DELETING 전환 전, 접수와 같은 Note 잠금 순서)
         runAssetDeletionGuard.requireNoRunDependency(assets.stream().map(Asset::getNoteId).toList(), assetIds);
 
-        // GCS 키 수집 (원본 + 썸네일, 중복 제거)
-        Set<String> objectKeysToDelete = new HashSet<>();
-        long totalFileSize = 0L;
-
-        for (Asset asset : assets) {
-            // 원본 파일
-            objectKeysToDelete.add(asset.getObjectKey());
-            totalFileSize += asset.getFileSize();
-
-            // 썸네일 파일 (원본과 다른 경우에만)
-            if (asset.getThumbnailObjectKey() != null && !asset.getThumbnailObjectKey().equals(asset.getObjectKey())) {
-                objectKeysToDelete.add(asset.getThumbnailObjectKey());
-            }
+        // Note 잠금 획득 후 L1 캐시를 비우고 최신 자산 상태·키를 재조회한다.
+        if (entityManager != null) {
+            entityManager.clear();
+        }
+        List<Asset> freshAssets = assetRepository.findAllByIdIn(assetIds);
+        if (freshAssets.size() != assetIds.size()) {
+            throw new BusinessException(ErrorCode.STORAGE4001);
         }
 
-        // DB에서 자산 삭제
-        assetRepository.deleteAllInBatch(assets);
+        List<StorageCleanupOutboxService.CleanupTarget> cleanupTargets =
+                storageCleanupOutboxService.collectTargets(freshAssets);
+        long totalFileSize = freshAssets.stream()
+                .mapToLong(Asset::getFileSize)
+                .sum();
 
-        // 트랜잭션 커밋 후 GCS 파일 삭제 (Note 잠금을 쥔 채 네트워크를 기다리지 않는다, 단건 삭제와 같은 방식)
-        List<String> objectKeys = new ArrayList<>(objectKeysToDelete);
-        TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
-            @Override
-            public void afterCommit() {
-                try {
-                    s3Service.deleteFiles(objectKeys);
-                } catch (Exception e) {
-                    log.error("[Storage] GCS 파일 삭제 실패 - userId: {}, count: {}, error: {}",
-                            userId, objectKeys.size(), e.getMessage());
-                }
-            }
-        });
+        // 진행 중인 Note Asset PDF 색인 job 취소 + Brain revoke 영속 outbox 적재
+        assetIndexCoordinationService.cancelAndScheduleRevokeInCurrentTx(freshAssets, "asset_deleted");
+
+        // DB에서 자산 삭제
+        assetRepository.deleteAllInBatch(freshAssets);
+
+        // 영속 cleanup outbox 등록 및 커밋 후 즉시 삭제 시도 (staging/pendingConfirmed 포함, 미만료 write window 보호)
+        storageCleanupOutboxService.enqueueAndScheduleAfterCommit(cleanupTargets);
 
         // 스토리지 용량 반환 로깅
         log.info("[Storage] 사용자 {} - {} 개 파일 삭제, 용량 반환: {} bytes",
-                userId, assets.size(), totalFileSize);
+                userId, freshAssets.size(), totalFileSize);
 
         return BulkDeleteResponse.of(assetIds);
     }
@@ -143,10 +146,13 @@ public class StorageService {
             notes = noteRepository.findByUserIdOrderByCreatedAtDesc(userId);
         }
 
-        // 전체 자산 조회 (실패 업로드 정리 추적 행 제외)
+        // 전체 보관함(NOTE_ASSET) 조회 (실패 업로드 정리 추적 행 및 TURN_ATTACHMENT 제외)
         List<Asset> allAssets = assetRepository.findAllByUserId(userId).stream()
                 .filter(asset -> asset.getStatus() != AssetStatus.FAILED)
+                .filter(asset -> asset.getPurpose() == AssetPurpose.NOTE_ASSET)
                 .toList();
+
+        Map<Long, AssetIndexStatusView> indexStatuses = assetIndexCoordinationService.getStatusesForAssets(allAssets);
 
         // 노트별 자산 그룹화
         Map<Long, List<Asset>> assetsByNoteId = allAssets.stream()
@@ -175,7 +181,7 @@ public class StorageService {
                                     asset.getFileName().toLowerCase().contains(lowerKeyword))
                             .map(asset -> {
                                 String thumbnailUrl = s3Service.getThumbnailUrl(asset.getThumbnailObjectKey());
-                                return AssetSummaryDto.of(asset, thumbnailUrl);
+                                return AssetSummaryDto.of(asset, thumbnailUrl, indexStatuses.get(asset.getId()));
                             })
                             .toList();
 

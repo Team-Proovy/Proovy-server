@@ -1,5 +1,6 @@
 package com.proovy.domain.run.snapshot;
 
+import static com.proovy.domain.run.brain.InternalRunContract.MAX_ACTIVE_NOTE_PDFS;
 import static com.proovy.domain.run.brain.InternalRunContract.MAX_CLAIM_STATEMENT_CHARS;
 import static com.proovy.domain.run.brain.InternalRunContract.MAX_HISTORY_MESSAGES;
 import static com.proovy.domain.run.brain.InternalRunContract.MAX_PROBLEM_SUMMARY_CHARS;
@@ -10,6 +11,7 @@ import static com.proovy.domain.run.brain.InternalRunContract.MAX_VERIFIED_SOLUT
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.proovy.domain.run.brain.ActiveNotePdf;
 import com.proovy.domain.run.brain.AssetMime;
 import com.proovy.domain.run.brain.ExecutionLimits;
 import com.proovy.domain.run.brain.ExecutionOptions;
@@ -19,6 +21,7 @@ import com.proovy.domain.run.brain.InternalRunContract;
 import com.proovy.domain.run.brain.InternalRunContractViolation;
 import com.proovy.domain.run.brain.InternalRunRequest;
 import com.proovy.domain.run.brain.InternalRunWire;
+import com.proovy.domain.run.brain.NoteAssetIndexStatus;
 import com.proovy.domain.run.brain.RetrievalScope;
 import com.proovy.domain.run.brain.RunInput;
 import com.proovy.domain.run.brain.SolutionReferenceStatus;
@@ -33,6 +36,7 @@ import com.proovy.domain.run.contract.ConversationRunRequest;
 import com.proovy.domain.run.entity.RunAssetDependencyKind;
 import com.proovy.domain.run.snapshot.RunAssetFacts.CurrentAttachment;
 import com.proovy.domain.run.snapshot.RunAssetFacts.ViewerAsset;
+import com.proovy.domain.run.snapshot.RunSnapshotSources.ActiveNotePdfRow;
 import com.proovy.domain.run.snapshot.RunSnapshotSources.AttachmentRow;
 import com.proovy.domain.run.snapshot.RunSnapshotSources.CompletedTurn;
 import com.proovy.domain.run.snapshot.RunSnapshotSources.CorpusAsset;
@@ -111,6 +115,7 @@ public class RunSnapshotFactory {
         List<TurnAttachmentRef> attachmentRefs = attachmentRefs(noteId, history);
 
         List<CorpusAsset> corpus = sources.activeAssets(noteId);
+        List<ActiveNotePdf> activeNotePdfs = activeNotePdfs(noteId);
         RunSnapshotProperties.Retrieval retrieval = properties.retrieval();
         String noteKey = String.valueOf(noteId);
         RetrievalScope scope = new RetrievalScope(noteKey, corpusVersion(corpus),
@@ -128,7 +133,8 @@ public class RunSnapshotFactory {
                     new RunInput(request.text(), request.latex(), request.requestedTasks(),
                             request.requestedOutputs(), properties.locale()),
                     history.messages(), solutionRefs, attachmentRefs, viewer == null ? null : viewer.context(),
-                    scope, current.stream().map(RunSnapshotFactory::unissued).toList(), null, options);
+                    scope, current.stream().map(RunSnapshotFactory::unissued).toList(), null, options,
+                    activeNotePdfs);
         } catch (InternalRunContractViolation e) {
             // 검증된 브라우저 body와 Server가 고른 범위로는 생기지 않아야 한다(Server 버그).
             throw new IllegalStateException("run snapshot violates internal-run-v1: " + e.getMessage());
@@ -240,6 +246,44 @@ public class RunSnapshotFactory {
         return newest(refs, MAX_TURN_ATTACHMENT_REFS);
     }
 
+    private List<ActiveNotePdf> activeNotePdfs(long noteId) {
+        List<ActiveNotePdfRow> rows = sources.activeNotePdfs(noteId, MAX_ACTIVE_NOTE_PDFS);
+        List<ActiveNotePdf> pdfs = new ArrayList<>(rows.size());
+        for (ActiveNotePdfRow row : rows) {
+            try {
+                NoteAssetIndexStatus status = mapIndexStatus(row.indexJobStatus());
+                String indexJobId = (status != NoteAssetIndexStatus.NOT_INDEXED && row.indexJobId() != null)
+                        ? row.indexJobId().toString()
+                        : null;
+                pdfs.add(new ActiveNotePdf(
+                        String.valueOf(row.assetId()),
+                        row.fileName(),
+                        row.sha256(),
+                        row.pageCount(),
+                        status,
+                        indexJobId,
+                        null));
+            } catch (InternalRunContractViolation e) {
+                log.warn("active note PDF {} omitted from run snapshot: not representable ({})",
+                        row.assetId(), e.getMessage());
+            }
+        }
+        return pdfs;
+    }
+
+    private static NoteAssetIndexStatus mapIndexStatus(String indexJobStatus) {
+        if (indexJobStatus == null || indexJobStatus.isBlank()) {
+            return NoteAssetIndexStatus.NOT_INDEXED;
+        }
+        return switch (indexJobStatus.trim()) {
+            case "PENDING", "RUNNING", "INDEXING" -> NoteAssetIndexStatus.INDEXING;
+            case "READY" -> NoteAssetIndexStatus.READY;
+            case "READY_WITH_LIMITATIONS" -> NoteAssetIndexStatus.READY_WITH_LIMITATIONS;
+            case "FAILED" -> NoteAssetIndexStatus.FAILED;
+            default -> NoteAssetIndexStatus.NOT_INDEXED;
+        };
+    }
+
     private void requireCurrentAttachments(List<UUID> requested, List<CurrentAttachment> resolved) {
         List<UUID> resolvedIds = resolved.stream().map(CurrentAttachment::attachmentId).toList();
         if (!resolvedIds.equals(requested)) {
@@ -250,15 +294,15 @@ public class RunSnapshotFactory {
         for (CurrentAttachment attachment : resolved) {
             total += attachment.byteSize();
             boolean withinItem = attachment.mime().isPdf()
-                    ? attachment.byteSize() <= policy.maxPdfSize().toBytes()
-                    && attachment.pageCount() != null && attachment.pageCount() <= policy.maxPdfPages()
-                    : attachment.byteSize() <= policy.maxImageSize().toBytes()
-                    && attachment.pixelCount() != null && attachment.pixelCount() <= policy.maxImagePixels();
+                    ? attachment.byteSize() <= policy.effectiveMaxPdfSizeBytes()
+                    && attachment.pageCount() != null && attachment.pageCount() <= policy.effectiveMaxPdfPages()
+                    : attachment.byteSize() <= policy.effectiveMaxImageSizeBytes()
+                    && attachment.pixelCount() != null && attachment.pixelCount() <= policy.effectiveMaxImagePixels();
             if (!withinItem) {
                 throw RunSnapshotRejectedException.referenceUnavailable();
             }
         }
-        if (resolved.size() > policy.maxCount() || total > policy.maxTotalSize().toBytes()) {
+        if (resolved.size() > policy.effectiveMaxCount() || total > policy.effectiveMaxTotalSizeBytes()) {
             throw RunSnapshotRejectedException.referenceUnavailable();
         }
     }

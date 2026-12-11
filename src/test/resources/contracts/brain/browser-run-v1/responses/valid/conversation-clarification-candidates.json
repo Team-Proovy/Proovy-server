@@ -1,0 +1,92 @@
+{
+  "schema": "ConversationPageResponse",
+  "http": 200,
+  "body": {
+    "isSuccess": true,
+    "code": "COMMON200",
+    "message": "요청에 성공했습니다.",
+    "result": {
+      "noteId": "123",
+      "activeRun": null,
+      "messages": [
+        {
+          "messageId": "7ecf4b94-aad1-5f2c-a70f-6dbba4aa7a7f",
+          "role": "user",
+          "status": "COMPLETED",
+          "runId": "5eaf2d8b-b80d-5793-90d3-2edc751ba478",
+          "createdAt": "2026-10-17T09:00:00Z",
+          "user": {
+            "text": "34번 풀어 줘",
+            "latex": null,
+            "requestedTasks": [
+              "solve"
+            ],
+            "requestedOutputs": [
+              "text"
+            ],
+            "turnAttachments": [
+              {
+                "attachmentId": "d99f9829-981e-5da9-a3fe-b3bed3b7439e",
+                "mime": "image/png",
+                "displayName": "문제.png"
+              }
+            ],
+            "viewerFocus": {
+              "noteAssetId": "asset-9f8c",
+              "page": 3,
+              "selection": null
+            }
+          }
+        },
+        {
+          "messageId": "d823930c-8342-582f-abf0-df9a0e3179dc",
+          "role": "assistant",
+          "status": "COMPLETED",
+          "runId": "5eaf2d8b-b80d-5793-90d3-2edc751ba478",
+          "createdAt": "2026-10-17T09:00:01Z",
+          "assistant": {
+            "responseDisposition": "clarification_only",
+            "clarificationReason": "ambiguous_target",
+            "assistantResponse": {
+              "responsePages": [
+                {
+                  "responsePageId": "page-1",
+                  "presentation": "main",
+                  "resultBlocks": [
+                    {
+                      "blockId": "block-1",
+                      "body": "어떤 문제의 풀이를 원하는지 알려 주세요.",
+                      "kind": "rich_text"
+                    }
+                  ]
+                }
+              ],
+              "sourceReferences": [],
+              "plainText": "어떤 문제의 풀이를 원하는지 알려 주세요."
+            },
+            "verificationSummary": [],
+            "failure": null,
+            "cancel": null,
+            "clarificationCandidates": [
+              {
+                "assetId": "asset-note-pdf-1",
+                "fileName": "미적분_기출문제집.pdf",
+                "pageNumber": 18,
+                "unitTitle": "1단원 수열의 극한",
+                "problemNumber": "34"
+              },
+              {
+                "assetId": "asset-note-pdf-1",
+                "fileName": "미적분_기출문제집.pdf",
+                "pageNumber": 64,
+                "unitTitle": null,
+                "problemNumber": "34"
+              }
+            ]
+          }
+        }
+      ],
+      "nextBefore": null
+    }
+  }
+}

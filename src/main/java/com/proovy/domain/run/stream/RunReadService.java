@@ -259,7 +259,8 @@ public class RunReadService {
                 payload.get("verificationSummary").forEach(summary::add);
                 yield new AssistantMessageContent(payload.get("responseDisposition").asText(),
                         textOrNull(payload, "clarificationReason"), payload.get("assistantResponse"), summary, null,
-                        null, textOrNull(payload, "responseKind"), textOrNull(payload, "assuranceScope"), payload.get("solutionChecks"));
+                        null, textOrNull(payload, "responseKind"), textOrNull(payload, "assuranceScope"),
+                        payload.get("solutionChecks"), payload.get("clarificationCandidates"));
             }
             case FAILED -> {
                 JsonNode failed = runEvents.get("run.failed");

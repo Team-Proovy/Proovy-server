@@ -24,7 +24,8 @@ public record AssistantMessageContent(
         AssistantCancel cancel,
         @JsonInclude(JsonInclude.Include.NON_NULL) String responseKind,
         @JsonInclude(JsonInclude.Include.NON_NULL) String assuranceScope,
-        @JsonInclude(JsonInclude.Include.NON_NULL) JsonNode solutionChecks
+        @JsonInclude(JsonInclude.Include.NON_NULL) JsonNode solutionChecks,
+        @JsonInclude(JsonInclude.Include.NON_NULL) JsonNode clarificationCandidates
 ) {
 
     @JsonCreator
@@ -37,6 +38,9 @@ public record AssistantMessageContent(
         if (solutionChecks != null && !solutionChecks.isArray()) {
             throw new IllegalArgumentException("solutionChecks must be an array");
         }
+        if (clarificationCandidates != null && (!clarificationCandidates.isArray() || clarificationCandidates.isEmpty())) {
+            throw new IllegalArgumentException("clarificationCandidates must be a non-empty array");
+        }
     }
 
     /** 확장 필드 없는 완료 본문. */
@@ -44,7 +48,15 @@ public record AssistantMessageContent(
                                    List<JsonNode> verificationSummary, AssistantFailure failure,
                                    AssistantCancel cancel) {
         this(responseDisposition, clarificationReason, assistantResponse, verificationSummary, failure, cancel,
-                null, null, null);
+                null, null, null, null);
+    }
+
+    public AssistantMessageContent(String responseDisposition, String clarificationReason, JsonNode assistantResponse,
+                                   List<JsonNode> verificationSummary, AssistantFailure failure,
+                                   AssistantCancel cancel, String responseKind, String assuranceScope,
+                                   JsonNode solutionChecks) {
+        this(responseDisposition, clarificationReason, assistantResponse, verificationSummary, failure, cancel,
+                responseKind, assuranceScope, solutionChecks, null);
     }
 
     public static AssistantMessageContent placeholder() {

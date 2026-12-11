@@ -79,6 +79,9 @@ public class TerminalReplay {
         if (storedSummary.hasNonNull("clarificationReason")) {
             payload.set("clarificationReason", storedSummary.get("clarificationReason"));
         }
+        if (storedSummary.hasNonNull("clarificationCandidates")) {
+            payload.set("clarificationCandidates", storedSummary.get("clarificationCandidates"));
+        }
         ObjectNode response = payload.putObject("assistantResponse");
         response.set("responsePages", camel(message.responsePages()));
         ArrayNode references = response.putArray("sourceReferences");
@@ -107,11 +110,20 @@ public class TerminalReplay {
     /** terminal transaction이 저장하는 {@code run.completed} 최소 요약. */
     static ObjectNode completedSummary(String assistantMessageId, ResponseDisposition disposition,
                                        ClarificationReason clarificationReason, String model, String tier) {
+        return completedSummary(assistantMessageId, disposition, clarificationReason, model, tier, null);
+    }
+
+    static ObjectNode completedSummary(String assistantMessageId, ResponseDisposition disposition,
+                                       ClarificationReason clarificationReason, String model, String tier,
+                                       JsonNode clarificationCandidates) {
         ObjectNode summary = JsonNodeFactory.instance.objectNode();
         summary.put("assistantMessageId", assistantMessageId);
         summary.put("responseDisposition", disposition.wireValue());
         if (clarificationReason != null) {
             summary.put("clarificationReason", clarificationReason.wireValue());
+        }
+        if (clarificationCandidates != null && clarificationCandidates.isArray() && !clarificationCandidates.isEmpty()) {
+            summary.set("clarificationCandidates", clarificationCandidates);
         }
         summary.put("model", model);
         summary.put("tier", tier);

@@ -36,6 +36,11 @@ public final class RunSnapshotCodec {
         for (JsonNode attachment : document.withArray("turn_attachments")) {
             ((ObjectNode) attachment).remove(READ_URL);
         }
+        if (document.get("active_note_pdfs") instanceof ArrayNode pdfs) {
+            for (JsonNode pdf : pdfs) {
+                ((ObjectNode) pdf).remove(READ_URL);
+            }
+        }
         ((ObjectNode) document.get("execution_options")).remove(USAGE);
         return document;
     }
@@ -68,6 +73,14 @@ public final class RunSnapshotCodec {
             }
             ((ObjectNode) attachment).put(READ_URL, url);
         }
+        if (document.get("active_note_pdfs") instanceof ArrayNode pdfs) {
+            for (JsonNode pdf : pdfs) {
+                String url = access.activeNotePdfReadUrls().get(pdf.path("asset_id").asText());
+                if (url != null) {
+                    ((ObjectNode) pdf).put(READ_URL, url);
+                }
+            }
+        }
         ((ObjectNode) document.get("execution_options")).set(USAGE, InternalRunWire.tree(usage));
         try {
             return InternalRunWire.read(document, InternalRunRequest.class);
@@ -82,6 +95,7 @@ public final class RunSnapshotCodec {
                 || document.path("viewer_context").has(READ_URL)
                 || !(document.get("turn_attachments") instanceof ArrayNode attachments)
                 || containsReadUrl(attachments)
+                || (document.get("active_note_pdfs") instanceof ArrayNode pdfs && containsReadUrl(pdfs))
                 || !(document.get("execution_options") instanceof ObjectNode options)
                 || options.has(USAGE);
         if (leaked) {

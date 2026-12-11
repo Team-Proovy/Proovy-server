@@ -100,6 +100,7 @@ spec 04·ADR 0017·`docs/plan/27`의 화면 wire다. `contract_version`은 `brow
   교차 색인해도 충돌하지 않는다(`test_fixtures_describing_one_run_agree_by_run_id`). 진행 중 run은 시점 snapshot이라
   non-terminal 상태가 서로 다를 수 있다(예: `status-running` RUNNING → `cancel-accepted-running` CANCELING). invalid fixture는 색인 대상이 아니다.
 - [v1.2, task 2.14] `re_explanation.delta` 본문 delta 프레임 추가(`terminal-v2/browser.schema.json` `ReExplanationDeltaBrowserEvent`): `deltaIndex`(0..N 연속 정수)·`delta`(SafeMarkdown 누적 본문 조각). 재설명 turn에서 `DisclosureScope.FULL`일 때만 송신하며 `run.completed`에서 canonical `assistantResponse`로 대체된다. `re-explanation-streaming`·`canceled-during-re-explanation` fixture 및 규칙 `S8` 추가.
+- [v1.3, task 2.26] 문제 번호 찾기 되묻기 구조화 후보 목록(`ClarificationCandidatesExtension`) 추가: `run.completed` payload와 대화 조회 `AssistantMessageContent`에 선택 필드 `clarificationCandidates[]`(`assetId`·`fileName`·`pageNumber`·`unitTitle`·`problemNumber`)를 허용한다(`responseDisposition == "clarification_only"`일 때만 허용, 빈 배열·`null`·`[[`/`]]` 마커 금지). JSON Schema 외 의미 검증 규칙: `(assetId, pageNumber, problemNumber)` 튜플은 메타데이터(`fileName`/`unitTitle`)가 다르더라도 중복 불가. `clarification-candidates-completed`·`conversation-clarification-candidates` 및 부정 fixture 추가. 기존 fixture는 모두 byte-identical.
 - stream 규칙 S1~S8: `manifest.stream_rules`. replay와 live의 유일한 허용 차이는 read-time `sourceReferences[].available`.
 
 ## 형식·경계 판정
@@ -262,6 +263,7 @@ spec 04·ADR 0017·`docs/plan/27`의 화면 wire다. `contract_version`은 `brow
 | `canceled-during-re-explanation` | CANCELED | 7 | [v1.2] 재설명 delta 스트리밍 중 취소 — deltaIndex 0 전달 뒤 run.canceling → run.canceled. 이후 delta는 송신되지 않으며 부분 본문은 VerifiedSolution으로 승격되지 않는다. |
 | `canceled-pending` | CANCELED | 2 | PENDING 취소 — run.canceling 없이 run.canceled. |
 | `canceled-running` | CANCELED | 8 | RUNNING 취소 — canceling 뒤 진행 Activity만 canceled. |
+| `clarification-candidates-completed` | COMPLETED | 4 | [v1.3] 번호 찾기 중복 후보 clarification_only — run.completed에 clarificationCandidates[](assetId/fileName/pageNumber/unitTitle/problemNumber) 포함(정답표 제외, source 없음). |
 | `clarification-completed` | COMPLETED | 7 | clarification_only — 1 page, source 없음, completed(보상은 Server 정책). |
 | `failed-invalid-attachment` | FAILED | 2 | invalid_attachment — reason sub-code만 추가. |
 | `failed-verification` | FAILED | 8 | verification_failed — page 이벤트·풀이 없음. |
@@ -289,6 +291,10 @@ spec 04·ADR 0017·`docs/plan/27`의 화면 wire다. `contract_version`은 `brow
 | `cancel-message-mismatch` | S7 | 예 | cause별 고정 message와 다름. |
 | `cancel-unknown-cause` | S7 | 예 | 허용되지 않은 cancel cause. |
 | `check-reason-exposed` | S7 | 예 | 검산기 사유 코드(checkReason)는 내부 전용. |
+| `clarification-candidates-empty` | S7 | 예 | [v1.3] clarificationCandidates는 빈 배열을 허용하지 않는다(없으면 생략). |
+| `clarification-candidates-null` | S7 | 예 | [v1.3] clarificationCandidates는 null을 허용하지 않는다(없으면 생략). |
+| `clarification-candidates-on-substantive` | S7 | 예 | [v1.3] substantive 완료 응답에는 clarificationCandidates를 실을 수 없다. |
+| `clarification-candidates-source-marker` | S7 | 예 | [v1.3] clarificationCandidates 텍스트 필드는 [[source:...]] 마커를 허용하지 않는다. |
 | `event-after-terminal` | S2 | 아니오(순서 규칙) | terminal 뒤 activity. |
 | `extension-without-response-kind` | S7 | 예 | responseKind·assuranceScope·solutionChecks는 함께 오거나 모두 없다. |
 | `failure-class-in-run-failed` | S7 | 예 | run.failed에 failureClass. |
@@ -382,6 +388,7 @@ runs: `terminal` = `5e186280-06ec-5099-8087-8de875b2b83b` COMPLETED, lastDurable
 | `cancel-already-canceling` | `RunCancelResponse` | 200 | – |
 | `cancel-already-terminal` | `RunCancelResponse` | 200 | – |
 | `conversation-active-run` | `ConversationPageResponse` | 200 | – |
+| `conversation-clarification-candidates` | `ConversationPageResponse` | 200 | – |
 | `conversation-clarification-failed-canceled` | `ConversationPageResponse` | 200 | – |
 | `conversation-completed` | `ConversationPageResponse` | 200 | – |
 | `conversation-verified-then-re-explanation` | `ConversationPageResponse` | 200 | – |
@@ -416,6 +423,7 @@ runs: `terminal` = `5e186280-06ec-5099-8087-8de875b2b83b` COMPLETED, lastDurable
 | `conversation-active-run-deadline` | `ConversationPageResponse` | activeRun에 deadline. |
 | `conversation-active-run-terminal-status` | `ConversationPageResponse` | activeRun은 PENDING\|RUNNING\|CANCELING만. |
 | `conversation-check-reason-exposed` | `ConversationPageResponse` | [v1.1] 저장·재조회 응답에도 검산기 사유 코드(checkReason)는 없다. |
+| `conversation-clarification-candidates-on-substantive` | `ConversationPageResponse` | [v1.3] substantive 대화 이력 응답에는 clarificationCandidates를 실을 수 없다. |
 | `conversation-completed-without-response` | `ConversationPageResponse` | COMPLETED assistant는 assistantResponse 필수. |
 | `conversation-failure-class` | `ConversationPageResponse` | assistant failure에 failureClass. |
 | `conversation-re-explanation-verified` | `ConversationPageResponse` | [v1.1] 저장된 재설명 응답도 assuranceScope는 not_applicable뿐. |

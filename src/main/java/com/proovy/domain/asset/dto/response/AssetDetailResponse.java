@@ -4,6 +4,8 @@ import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.proovy.domain.asset.entity.Asset;
+import com.proovy.domain.asset.entity.AssetPurpose;
+import com.proovy.domain.asset.index.AssetIndexStatusView;
 import io.swagger.v3.oas.annotations.media.Schema;
 import lombok.Builder;
 import lombok.Getter;
@@ -21,6 +23,13 @@ public class AssetDetailResponse {
 
     @Schema(description = "소속 노트 ID", example = "10")
     private Long noteId;
+
+    @Schema(description = "업로드 용도 (NOTE_ASSET, TURN_ATTACHMENT)", example = "NOTE_ASSET")
+    private String purpose;
+
+    @Schema(description = "턴 첨부 불투명 UUID 식별자 (purpose가 TURN_ATTACHMENT이고 ACTIVE일 때만 포함)",
+            example = "550e8400-e29b-41d4-a716-446655440000")
+    private String attachmentId;
 
     @Schema(description = "파일 출처 (upload: 업로드)", example = "upload")
     private String source;
@@ -40,7 +49,13 @@ public class AssetDetailResponse {
     @Schema(description = "총 페이지 수 (PDF/PPT인 경우)", example = "12")
     private Integer totalPages;
 
-    @Schema(description = "OCR 처리 상태 (pending, processing, completed, failed)", example = "completed")
+    @Schema(description = "색인 상태 (NOTE_ASSET PDF 전용: NOT_INDEXED, INDEXING, READY, READY_WITH_LIMITATIONS, FAILED)", example = "INDEXING")
+    private String indexStatus;
+
+    @Schema(description = "색인 완료된 유효 페이지 수 (NOTE_ASSET PDF 전용)", example = "20")
+    private Integer indexedPages;
+
+    @Schema(description = "OCR 처리 상태 (구형 호환 필드, indexStatus로 대체)", example = "completed")
     private String ocrStatus;
 
     @Schema(description = "OCR 추출 텍스트 (ocrStatus가 completed일 때만 포함)")
@@ -84,15 +99,32 @@ public class AssetDetailResponse {
     }
 
     public static AssetDetailResponse from(Asset asset, String thumbnailUrl) {
+        return from(asset, thumbnailUrl, null);
+    }
+
+    public static AssetDetailResponse from(Asset asset, String thumbnailUrl, String attachmentId) {
+        return from(asset, thumbnailUrl, attachmentId, AssetIndexStatusView.resolveForAsset(asset, null));
+    }
+
+    public static AssetDetailResponse from(
+            Asset asset, String thumbnailUrl, String attachmentId, AssetIndexStatusView indexStatusView) {
+        AssetIndexStatusView effectiveIndex = AssetIndexStatusView.resolveForAsset(asset, indexStatusView);
+        Integer effectiveTotalPages = (effectiveIndex != null && effectiveIndex.totalPages() != null)
+                ? effectiveIndex.totalPages()
+                : asset.getPageCount();
         AssetDetailResponseBuilder builder = AssetDetailResponse.builder()
                 .assetId(asset.getId())
                 .noteId(asset.getNoteId())
+                .purpose((asset.getPurpose() != null ? asset.getPurpose() : AssetPurpose.NOTE_ASSET).name())
+                .attachmentId(attachmentId)
                 .source(asset.getSource().name())
                 .fileName(asset.getFileName())
                 .fileSize(asset.getFileSize())
                 .mimeType(asset.getMimeType())
                 .thumbnailUrl(thumbnailUrl)
-                .totalPages(asset.getPageCount())
+                .totalPages(effectiveTotalPages)
+                .indexStatus(effectiveIndex != null ? effectiveIndex.statusWireValue() : null)
+                .indexedPages(effectiveIndex != null ? effectiveIndex.indexedPages() : null)
                 .ocrStatus(asset.getOcrStatus() != null ? asset.getOcrStatus().name() : null)
                 .ocrProcessedAt(asset.getOcrProcessedAt())
                 .createdAt(asset.getCreatedAt());

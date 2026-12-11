@@ -35,9 +35,32 @@ public record AcceptedCompletion(
         String model,
         String tier,
         TerminalRecheck recheck,
-        CompletionExtension extension) implements AcceptedTerminal {
+        CompletionExtension extension,
+        JsonNode clarificationCandidates) implements AcceptedTerminal {
 
     public AcceptedCompletion {
         verifiedSolutions = List.copyOf(verifiedSolutions);
+    }
+
+    public AcceptedCompletion(
+            String runId,
+            int attempt,
+            String fenceToken,
+            String sourceEventId,
+            ResponseDisposition disposition,
+            ClarificationReason clarificationReason,
+            JsonNode responsePages,
+            JsonNode sourceReferences,
+            String plainText,
+            String contentSha256,
+            JsonNode verificationSummary,
+            List<VerifiedSolutionInput> verifiedSolutions,
+            String model,
+            String tier,
+            TerminalRecheck recheck,
+            CompletionExtension extension) {
+        this(runId, attempt, fenceToken, sourceEventId, disposition, clarificationReason, responsePages,
+                sourceReferences, plainText, contentSha256, verificationSummary, verifiedSolutions, model, tier,
+                recheck, extension, null);
     }
 }

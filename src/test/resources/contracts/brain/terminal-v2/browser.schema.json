@@ -869,6 +869,73 @@
       "title": "ClaimVerificationSummary",
       "type": "object"
     },
+    "ClarificationCandidate": {
+      "additionalProperties": false,
+      "description": "One structured candidate page for an ambiguous problem-number lookup (task 2.26).\n\nAdditive wire shape (snake_case source ↔ camelCase browser-run-v1):\n``asset_id``/``assetId``, ``file_name``/``fileName``,\n``page_number``/``pageNumber``, ``unit_title``/``unitTitle``,\n``problem_number``/``problemNumber``.",
+      "properties": {
+        "assetId": {
+          "maxLength": 128,
+          "minLength": 1,
+          "title": "Asset Id",
+          "type": "string"
+        },
+        "fileName": {
+          "maxLength": 255,
+          "minLength": 1,
+          "not": {
+            "pattern": "\\[\\[|\\]\\]",
+            "type": "string"
+          },
+          "pattern": "^[^\\x00-\\x1f\\x7f-\\x9f]+$",
+          "title": "File Name",
+          "type": "string"
+        },
+        "pageNumber": {
+          "maximum": 1000,
+          "minimum": 1,
+          "title": "Page Number",
+          "type": "integer"
+        },
+        "unitTitle": {
+          "anyOf": [
+            {
+              "maxLength": 200,
+              "minLength": 1,
+              "pattern": "^[^\\x00-\\x1f\\x7f-\\x9f]+$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "not": {
+            "pattern": "\\[\\[|\\]\\]",
+            "type": "string"
+          },
+          "title": "Unit Title"
+        },
+        "problemNumber": {
+          "maxLength": 32,
+          "minLength": 1,
+          "not": {
+            "pattern": "\\[\\[|\\]\\]",
+            "type": "string"
+          },
+          "pattern": "^[^\\x00-\\x1f\\x7f-\\x9f]+$",
+          "title": "Problem Number",
+          "type": "string"
+        }
+      },
+      "required": [
+        "assetId",
+        "fileName",
+        "pageNumber",
+        "problemNumber"
+      ],
+      "title": "ClarificationCandidate",
+      "type": "object"
+    },
     "ClarificationReason": {
       "description": "The allowlisted reasons a clarification-only response may carry.",
       "enum": [
@@ -2394,6 +2461,15 @@
           "default": null,
           "title": "Solution Checks"
         },
+        "clarificationCandidates": {
+          "title": "Clarification Candidates",
+          "items": {
+            "$ref": "#/$defs/ClarificationCandidate"
+          },
+          "maxItems": 20,
+          "minItems": 1,
+          "type": "array"
+        },
         "assistantMessageId": {
           "type": "string",
           "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$"
@@ -2407,7 +2483,27 @@
         "assistantMessageId"
       ],
       "title": "RunCompletedPayload",
-      "type": "object"
+      "type": "object",
+      "allOf": [
+        {
+          "if": {
+            "required": [
+              "clarificationCandidates"
+            ]
+          },
+          "then": {
+            "required": [
+              "responseDisposition"
+            ],
+            "properties": {
+              "responseDisposition": {
+                "const": "clarification_only"
+              }
+            },
+            "additionalProperties": true
+          }
+        }
+      ]
     },
     "RunFailedEvent": {
       "additionalProperties": true,

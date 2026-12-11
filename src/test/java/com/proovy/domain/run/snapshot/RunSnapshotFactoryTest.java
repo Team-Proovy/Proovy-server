@@ -23,6 +23,7 @@ import com.proovy.domain.run.contract.ViewerFocus;
 import com.proovy.domain.run.entity.RunAssetDependencyKind;
 import com.proovy.domain.run.snapshot.RunAssetFacts.CurrentAttachment;
 import com.proovy.domain.run.snapshot.RunAssetFacts.ViewerAsset;
+import com.proovy.domain.run.snapshot.RunSnapshotSources.ActiveNotePdfRow;
 import com.proovy.domain.run.snapshot.RunSnapshotSources.AttachmentRow;
 import com.proovy.domain.run.snapshot.RunSnapshotSources.CompletedTurn;
 import com.proovy.domain.run.snapshot.RunSnapshotSources.CorpusAsset;
@@ -473,8 +474,14 @@ class RunSnapshotFactoryTest {
     }
 
     @Test
-    void defaultAssetFactsRejectAttachmentsUntilTheUploadPathExists() {
-        StoredRunAssetFacts stored = new StoredRunAssetFacts(null, defaults());
+    void storedAssetFactsRejectUnresolvedAttachments() {
+        var jdbc = org.mockito.Mockito.mock(org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate.class);
+        org.mockito.Mockito.when(jdbc.query(
+                        org.mockito.ArgumentMatchers.anyString(),
+                        org.mockito.ArgumentMatchers.anyMap(),
+                        org.mockito.ArgumentMatchers.<org.springframework.jdbc.core.RowMapper<Object>>any()))
+                .thenReturn(List.of());
+        StoredRunAssetFacts stored = new StoredRunAssetFacts(jdbc, defaults());
         assertThat(stored.currentAttachments(USER, NOTE, List.of())).isEmpty();
         assertThatThrownBy(() -> stored.currentAttachments(USER, NOTE, List.of(UUID.randomUUID())))
                 .isInstanceOf(RunSnapshotRejectedException.class)
@@ -567,6 +574,7 @@ class RunSnapshotFactoryTest {
         final List<SolutionRow> solutions = new ArrayList<>();
         final List<AttachmentRow> attachments = new ArrayList<>();
         final List<CorpusAsset> assets = new ArrayList<>();
+        final List<ActiveNotePdfRow> activePdfs = new ArrayList<>();
         final List<Collection<UUID>> solutionQueries = new ArrayList<>();
 
         CompletedTurn turn(String user, String assistant) {
@@ -622,6 +630,68 @@ class RunSnapshotFactoryTest {
         public List<CorpusAsset> activeAssets(long noteId) {
             return List.copyOf(assets);
         }
+
+        @Override
+        public List<ActiveNotePdfRow> activeNotePdfs(long noteId, int limit) {
+            return activePdfs.stream().limit(limit).toList();
+        }
+    }
+
+    @Test
+    void activeNotePdfsAreIncludedWhenViewerIsClosedAndExcludedFromStoredSnapshotUrls() {
+        sources.activePdfs.add(new ActiveNotePdfRow(3001L, "calculus.pdf", "a".repeat(64), 12, "completed"));
+        sources.activePdfs.add(new ActiveNotePdfRow(3002L, "workbook.pdf", "b".repeat(64), 20, "processing"));
+
+        RunSnapshot snapshot = factory(defaults()).create(UUID.randomUUID(), USER, NOTE,
+                request("34번 풀어줘", null), NOW);
+
+        assertThat(snapshot.requestSnapshot().toString()).doesNotContain("read_url");
+        RunAssetAccess access = new RunAssetAccess(null, null, Map.of(),
+                Map.of("3001", "https://storage.example/3001.pdf?sig=1",
+                        "3002", "https://storage.example/3002.pdf?sig=2"));
+        InternalRunRequest delivered = firstDelivery(snapshot, access);
+
+        assertThat(delivered.viewerContext()).isNull();
+        assertThat(delivered.activeNotePdfs()).hasSize(2);
+        assertThat(delivered.activeNotePdfs().get(0).readUrl()).isEqualTo("https://storage.example/3001.pdf?sig=1");
+        assertThat(delivered.activeNotePdfs().get(0).indexStatus().wireValue()).isEqualTo("NOT_INDEXED");
+        assertThat(delivered.activeNotePdfs().get(0).indexJobId()).isNull();
+        assertThat(delivered.activeNotePdfs().get(1).indexStatus().wireValue()).isEqualTo("NOT_INDEXED");
+        assertThat(delivered.activeNotePdfs().get(1).indexJobId()).isNull();
+    }
+
+    @Test
+    void activeNotePdfSerializesAuthoritativeIndexJobIdWhenIndexedAndOmitsWhenNotIndexed() throws Exception {
+        UUID readyJobId = UUID.randomUUID();
+        UUID canceledJobId = UUID.randomUUID();
+        sources.activePdfs.add(new ActiveNotePdfRow(
+                3001L, "calculus.pdf", "a".repeat(64), 12, "completed", "READY", readyJobId));
+        sources.activePdfs.add(new ActiveNotePdfRow(
+                3002L, "canceled.pdf", "b".repeat(64), 20, "completed", "CANCELED", canceledJobId));
+
+        RunSnapshot snapshot = factory(defaults()).create(UUID.randomUUID(), USER, NOTE,
+                request("34번 풀어줘", null), NOW);
+        RunAssetAccess access = new RunAssetAccess(null, null, Map.of(),
+                Map.of("3001", "https://storage.example/3001.pdf?sig=1",
+                        "3002", "https://storage.example/3002.pdf?sig=2"));
+        InternalRunRequest delivered = firstDelivery(snapshot, access);
+
+        String wireJson = new String(com.proovy.domain.run.brain.InternalRunWire.write(delivered),
+                java.nio.charset.StandardCharsets.UTF_8);
+        com.fasterxml.jackson.databind.JsonNode root = new com.fasterxml.jackson.databind.ObjectMapper().readTree(wireJson);
+        com.fasterxml.jackson.databind.JsonNode pdfs = root.get("active_note_pdfs");
+        assertThat(pdfs.size()).isEqualTo(2);
+        assertThat(pdfs.get(0).get("index_status").asText()).isEqualTo("READY");
+        assertThat(pdfs.get(0).get("index_job_id").asText()).isEqualTo(readyJobId.toString());
+        assertThat(pdfs.get(1).get("index_status").asText()).isEqualTo("NOT_INDEXED");
+        assertThat(pdfs.get(1).has("index_job_id")).isFalse();
+
+        // Round-trip deserialization preserves index_job_id and withReadUrl keeps it intact
+        InternalRunRequest roundTripped = com.proovy.domain.run.brain.InternalRunWire.read(wireJson, InternalRunRequest.class);
+        assertThat(roundTripped.activeNotePdfs().get(0).indexJobId()).isEqualTo(readyJobId.toString());
+        assertThat(roundTripped.activeNotePdfs().get(0).withReadUrl("https://storage.example/new").indexJobId())
+                .isEqualTo(readyJobId.toString());
+        assertThat(roundTripped.activeNotePdfs().get(1).indexJobId()).isNull();
     }
 
     static final class FakeAssetFacts implements RunAssetFacts {

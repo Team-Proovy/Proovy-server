@@ -27,13 +27,22 @@ public interface NoteRepository extends JpaRepository<Note, Long> {
      */
     @Query(value = """
             SELECT DISTINCT n.* FROM notes n
-            LEFT JOIN assets a ON a.note_id = n.note_id
+            LEFT JOIN assets a
+                   ON a.note_id = n.note_id
+                  AND a.purpose = 'NOTE_ASSET'
+                  AND a.status <> 'FAILED'
             WHERE n.user_id = :userId
               AND (n.title ILIKE '%' || :keyword || '%'
                    OR a.file_name ILIKE '%' || :keyword || '%')
             ORDER BY n.created_at DESC
             """, nativeQuery = true)
     List<Note> searchByTitleOrFileName(@Param("userId") Long userId, @Param("keyword") String keyword);
+
+    /**
+     * Note 단위 자산 용량 예약/확정/삭제 직렬화용 행 잠금 (RunAssetDeletionGuard와 동일한 FOR NO KEY UPDATE).
+     */
+    @Query(value = "SELECT note_id FROM notes WHERE note_id = :noteId FOR NO KEY UPDATE", nativeQuery = true)
+    Long lockByIdForNoKeyUpdate(@Param("noteId") Long noteId);
 
     /**
      * 사용자의 노트 목록 페이지네이션 조회

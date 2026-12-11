@@ -67,7 +67,16 @@ public class NoteDetailResponse {
         @Schema(description = "파일 크기 (bytes)", example = "1048576")
         private Long fileSize;
 
-        @Schema(description = "OCR 상태", example = "COMPLETED")
+        @Schema(description = "색인 상태 (NOTE_ASSET PDF 전용: NOT_INDEXED, INDEXING, READY, READY_WITH_LIMITATIONS, FAILED)", example = "READY")
+        private String indexStatus;
+
+        @Schema(description = "색인 완료된 유효 페이지 수 (NOTE_ASSET PDF 전용)", example = "100")
+        private Integer indexedPages;
+
+        @Schema(description = "총 페이지 수 (PDF인 경우)", example = "100")
+        private Integer totalPages;
+
+        @Schema(description = "OCR 상태 (구형 호환 필드, indexStatus로 대체)", example = "COMPLETED")
         private String ocrStatus;
 
         @Schema(description = "썸네일 URL", example = "https://s3.amazonaws.com/proovy/thumbnails/asset_3.png")

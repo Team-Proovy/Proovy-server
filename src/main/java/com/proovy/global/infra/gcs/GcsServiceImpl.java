@@ -53,10 +53,13 @@ public class GcsServiceImpl implements GcsService {
         if (gcsKey == null || gcsKey.isBlank()) return;
 
         try {
-            BlobId blobId = generation != null
-                    ? BlobId.of(bucketName, gcsKey, generation)
-                    : BlobId.of(bucketName, gcsKey);
-            storage.delete(blobId);
+            if (generation != null) {
+                storage.delete(
+                        BlobId.of(bucketName, gcsKey),
+                        Storage.BlobSourceOption.generationMatch(generation));
+            } else {
+                storage.delete(BlobId.of(bucketName, gcsKey));
+            }
             log.info("[GCS] 파일 삭제 성공: {}, generation={}", gcsKey, generation);
         } catch (StorageException e) {
             if (e.getCode() == 404 || (generation != null && e.getCode() == 412)) {
@@ -68,6 +71,77 @@ public class GcsServiceImpl implements GcsService {
                     gcsKey, generation, e.getCode(), e.getMessage(), e);
             throw new BusinessException(ErrorCode.COMMON500);
         }
+    }
+
+    @Override
+    public List<ListedBlob> listObjects(String prefix) {
+        if (prefix == null || prefix.isBlank()) {
+            return List.of();
+        }
+        try {
+            List<ListedBlob> result = new ArrayList<>();
+            com.google.api.gax.paging.Page<Blob> page = storage.list(
+                    bucketName,
+                    Storage.BlobListOption.prefix(prefix));
+            if (page != null) {
+                for (Blob blob : page.iterateAll()) {
+                    ListedBlob mapped = toListedBlob(blob);
+                    if (mapped != null) {
+                        result.add(mapped);
+                    }
+                }
+            }
+            return result;
+        } catch (StorageException e) {
+            log.error("[GCS] 객체 목록 조회 실패: prefix={}, message={}", prefix, e.getMessage(), e);
+            throw new BusinessException(ErrorCode.COMMON500);
+        }
+    }
+
+    @Override
+    public ListedBlobPage listObjectsPage(String prefix, String pageToken, int pageSize) {
+        if (prefix == null || prefix.isBlank()) {
+            return new ListedBlobPage(List.of(), null);
+        }
+        int boundedPageSize = Math.max(1, Math.min(pageSize, 1000));
+        try {
+            List<Storage.BlobListOption> options = new ArrayList<>();
+            options.add(Storage.BlobListOption.prefix(prefix));
+            options.add(Storage.BlobListOption.pageSize(boundedPageSize));
+            if (pageToken != null && !pageToken.isBlank()) {
+                options.add(Storage.BlobListOption.pageToken(pageToken));
+            }
+            com.google.api.gax.paging.Page<Blob> page = storage.list(
+                    bucketName,
+                    options.toArray(Storage.BlobListOption[]::new));
+            if (page == null) {
+                return new ListedBlobPage(List.of(), null);
+            }
+            List<ListedBlob> result = new ArrayList<>();
+            for (Blob blob : page.getValues()) {
+                ListedBlob mapped = toListedBlob(blob);
+                if (mapped != null) {
+                    result.add(mapped);
+                }
+            }
+            String nextToken = page.getNextPageToken();
+            return new ListedBlobPage(result, (nextToken != null && !nextToken.isBlank()) ? nextToken : null);
+        } catch (StorageException e) {
+            log.error("[GCS] 페이지 객체 목록 조회 실패: prefix={}, message={}", prefix, e.getMessage(), e);
+            throw new BusinessException(ErrorCode.COMMON500);
+        }
+    }
+
+    private static ListedBlob toListedBlob(Blob blob) {
+        if (blob == null || blob.getName() == null || blob.isDirectory()) {
+            return null;
+        }
+        java.time.Instant updatedAt = blob.getUpdateTimeOffsetDateTime() != null
+                ? blob.getUpdateTimeOffsetDateTime().toInstant()
+                : (blob.getCreateTimeOffsetDateTime() != null
+                        ? blob.getCreateTimeOffsetDateTime().toInstant()
+                        : null);
+        return new ListedBlob(blob.getName(), blob.getGeneration(), updatedAt);
     }
 
     @Override

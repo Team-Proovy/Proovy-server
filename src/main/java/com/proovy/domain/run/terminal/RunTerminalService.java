@@ -478,7 +478,8 @@ public class RunTerminalService {
             events.add(TerminalRunEvent.pageCompleted(completed));
         }
         ObjectNode summary = TerminalReplay.completedSummary(messageId, completion.disposition(),
-                completion.clarificationReason(), completion.model(), completion.tier());
+                completion.clarificationReason(), completion.model(), completion.tier(),
+                completion.clarificationCandidates());
         events.add(eventSourceId == null ? TerminalRunEvent.runCompleted(summary)
                 : TerminalRunEvent.runCompleted(summary, eventSourceId, completion.attempt()));
         return events;

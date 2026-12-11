@@ -1,6 +1,8 @@
 package com.proovy.domain.user.service;
 
+import com.proovy.domain.asset.entity.Asset;
 import com.proovy.domain.asset.repository.AssetRepository;
+import com.proovy.domain.asset.service.StorageCleanupOutboxService;
 import com.proovy.domain.auth.repository.RefreshTokenRepository;
 import com.proovy.domain.auth.service.AccessTokenBlacklistService;
 import com.proovy.domain.credit.repository.CreditBalanceRepository;
@@ -53,6 +55,7 @@ public class UserService {
     private final GcsService s3Service;
     private final RefreshTokenRepository refreshTokenRepository;
     private final AccessTokenBlacklistService accessTokenBlacklistService;
+    private final StorageCleanupOutboxService storageCleanupOutboxService;
 
     /**
      * 내 프로필 조회
@@ -200,17 +203,17 @@ public class UserService {
     }
 
     private void deleteUserData(Long userId) {
-        // GCS 키를 먼저 수집 (원본 + 썸네일, 중복 제거)
+        // Note 행 잠금(noteId 오름차순)으로 진행 중인 confirm/썸네일 업로드와 직렬화한 뒤 최신 Asset 키를 수집한다.
+        noteRepository.findByUserIdOrderByCreatedAtDesc(userId).stream()
+                .map(com.proovy.domain.note.entity.Note::getId)
+                .sorted()
+                .forEach(noteRepository::lockByIdForNoKeyUpdate);
+
+        // GCS 키를 먼저 수집 (원본 + 썸네일 + 미정리 staging/pendingConfirmed, 중복 제거)
         // TODO(S09/S13): turn_attachments object_key·thumbnail_object_key도 수집한다 (업로드 경로 도입 시).
-        Set<String> objectKeys = new java.util.HashSet<>();
-        assetRepository.findAllByUserId(userId).forEach(asset -> {
-            if (asset.getObjectKey() != null) {
-                objectKeys.add(asset.getObjectKey());
-            }
-            if (asset.getThumbnailObjectKey() != null && !asset.getThumbnailObjectKey().equals(asset.getObjectKey())) {
-                objectKeys.add(asset.getThumbnailObjectKey());
-            }
-        });
+        List<Asset> userAssets = assetRepository.findAllByUserId(userId);
+        List<StorageCleanupOutboxService.CleanupTarget> cleanupTargets =
+                storageCleanupOutboxService.collectTargets(userAssets);
 
         // DB 데이터 삭제: Note 삭제가 메시지·run·event·asset·solution을 FK cascade로 정리한다.
         noteRepository.deleteAllByUserId(userId);
@@ -218,19 +221,8 @@ public class UserService {
         creditBalanceRepository.deleteAllByUserId(userId);
         userPlanRepository.deleteAllByUserId(userId);
 
-        // 커밋 이후 S3 삭제 (best-effort)
-        TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
-            @Override
-            public void afterCommit() {
-                objectKeys.forEach(key -> {
-                    try {
-                        s3Service.deleteFile(key);
-                    } catch (Exception e) {
-                        log.warn("GCS 파일 삭제 실패: objectKey={}", key, e);
-                    }
-                });
-            }
-        });
+        // 영속 cleanup outbox 등록 및 커밋 후 즉시 삭제 시도
+        storageCleanupOutboxService.enqueueAndScheduleAfterCommit(cleanupTargets);
     }
 
     private LocalDateTime nowInBillingZone() {

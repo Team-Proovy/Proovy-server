@@ -132,6 +132,22 @@ public record InternalRunFingerprint(String canonical, String sha256) {
             }
             document.put("viewer_context", viewerDocument);
         }
+        if (!request.activeNotePdfs().isEmpty()) {
+            document.put("active_note_pdfs", sorted(request.activeNotePdfs(), ActiveNotePdf::assetId).stream()
+                    .map(pdf -> {
+                        Map<String, Object> pdfDoc = new LinkedHashMap<>();
+                        pdfDoc.put("asset_id", pdf.assetId());
+                        pdfDoc.put("file_name", pdf.fileName());
+                        pdfDoc.put("sha256", pdf.sha256());
+                        pdfDoc.put("page_count", pdf.pageCount());
+                        pdfDoc.put("index_status", pdf.indexStatus().wireValue());
+                        if (pdf.indexJobId() != null) {
+                            pdfDoc.put("index_job_id", pdf.indexJobId());
+                        }
+                        return pdfDoc;
+                    })
+                    .toList());
+        }
         return document;
     }
 

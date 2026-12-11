@@ -15,10 +15,15 @@ import com.google.cloud.ReadChannel;
 import com.google.cloud.storage.Blob;
 import com.google.cloud.storage.BlobId;
 import com.google.cloud.storage.Storage;
+import com.proovy.domain.asset.dto.request.UploadUrlRequest;
+import com.proovy.domain.asset.dto.response.UploadPolicyResponse;
 import com.proovy.domain.asset.entity.Asset;
+import com.proovy.domain.asset.entity.AssetPurpose;
 import com.proovy.domain.asset.entity.AssetStatus;
 import com.proovy.domain.asset.repository.AssetRepository;
+import com.proovy.domain.note.entity.Note;
 import com.proovy.domain.note.repository.NoteRepository;
+import com.proovy.domain.user.entity.User;
 import com.proovy.domain.run.admission.RunAssetDeletionGuard;
 import com.proovy.domain.user.entity.PlanType;
 import com.proovy.domain.user.repository.UserPlanRepository;
@@ -37,7 +42,9 @@ import java.nio.charset.StandardCharsets;
 import java.util.Base64;
 import java.util.Optional;
 import javax.imageio.ImageIO;
+import org.apache.pdfbox.cos.COSDictionary;
 import org.apache.pdfbox.cos.COSName;
+import org.apache.pdfbox.cos.COSStream;
 import org.apache.pdfbox.pdmodel.PDDocument;
 import org.apache.pdfbox.pdmodel.PDPage;
 import org.apache.pdfbox.pdmodel.PDResources;
@@ -208,20 +215,129 @@ class AssetContentValidatorTest {
     }
 
     @Test
+    void rejectsType3FontCharProcWithOversizedInlineImageAndPreDecompressionOversizedContentStream() throws Exception {
+        byte[] type3Pdf = createPdfWithType3OversizedInlineImage(16_385, 1);
+        assertRejected(() -> validator.validate(type3Pdf, "application/pdf"), ErrorCode.ASSET4002);
+
+        byte[] hugeDeclaredStreamPdf = createPdfWithHugeDeclaredContentStreamLength(
+                AssetContentValidator.MAX_PDF_CONTENT_STREAM_BYTES + 1024L);
+        assertRejected(() -> validator.validate(hugeDeclaredStreamPdf, "application/pdf"), ErrorCode.ASSET4002);
+    }
+
+    @Test
+    void generateUploadUrlEnforcesUnifiedFormatLimitsRegardlessOfPlanAndPolicyMatches() {
+        AssetRepository assetRepo = mock(AssetRepository.class);
+        NoteRepository noteRepo = mock(NoteRepository.class);
+        GcsService gcsService = mock(GcsService.class);
+        ThumbnailService thumbnailService = mock(ThumbnailService.class);
+        RunAssetDeletionGuard deletionGuard = mock(RunAssetDeletionGuard.class);
+        StorageCleanupOutboxService outboxService = mock(StorageCleanupOutboxService.class);
+        ApplicationContext appCtx = mock(ApplicationContext.class);
+
+        AssetsServiceImpl service = new AssetsServiceImpl(
+                assetRepo, noteRepo, gcsService, thumbnailService, deletionGuard, validator, outboxService, null, appCtx);
+
+        User owner = User.builder().nickname("u").build();
+        ReflectionTestUtils.setField(owner, "id", 1L);
+        Note note = Note.builder().user(owner).title("n").build();
+        ReflectionTestUtils.setField(note, "id", 10L);
+        when(noteRepo.findById(10L)).thenReturn(Optional.of(note));
+        when(assetRepo.sumFileSizeByNoteIdAndStatus(10L, AssetStatus.ACTIVE)).thenReturn(0L);
+        when(assetRepo.sumFileSizeByNoteIdAndStatus(10L, AssetStatus.PENDING)).thenReturn(0L);
+        when(assetRepo.save(any(Asset.class))).thenAnswer(inv -> {
+            Asset a = inv.getArgument(0);
+            ReflectionTestUtils.setField(a, "id", 99L);
+            return a;
+        });
+        when(gcsService.generatePresignedUploadUrl(any(), any(), any(Integer.class)))
+                .thenReturn("https://example.test/upload");
+
+        // 16MB PDF allowed regardless of plan (even without any UserPlan)
+        var pdf16Mb = new UploadUrlRequest(10L, "lecture.pdf", "application/pdf", 16L * 1024 * 1024, AssetPurpose.NOTE_ASSET);
+        var pdfResp = service.generateUploadUrl(1L, pdf16Mb);
+        assertThat(pdfResp.getPurpose()).isEqualTo("NOTE_ASSET");
+
+        // >20MB PDF rejected
+        var pdf21Mb = new UploadUrlRequest(10L, "too-big.pdf", "application/pdf", 21L * 1024 * 1024, AssetPurpose.NOTE_ASSET);
+        assertRejected(() -> service.generateUploadUrl(1L, pdf21Mb), ErrorCode.ASSET4002);
+
+        // >15MB Image rejected (including WebP)
+        var webp16Mb = new UploadUrlRequest(10L, "too-big.webp", "image/webp", 16L * 1024 * 1024, AssetPurpose.TURN_ATTACHMENT);
+        assertRejected(() -> service.generateUploadUrl(1L, webp16Mb), ErrorCode.ASSET4002);
+
+        // Policy matches server constants
+        UploadPolicyResponse policy = UploadPolicyResponse.current();
+        assertThat(policy.getAllowedMimeTypes())
+                .containsExactlyInAnyOrder("application/pdf", "image/png", "image/jpeg", "image/webp");
+        assertThat(policy.getPdf().getMaxFileSizeBytes()).isEqualTo(AssetContentValidator.PDF_MAX_BYTES);
+        assertThat(policy.getPdf().getMaxPages()).isEqualTo(AssetContentValidator.PDF_MAX_PAGES);
+        assertThat(policy.getImage().getMaxFileSizeBytes()).isEqualTo(AssetContentValidator.IMAGE_MAX_BYTES);
+        assertThat(policy.getTurnAttachment().getMaxAttachmentsPerTurn()).isEqualTo(3);
+        assertThat(policy.getTurnAttachment().getMaxTotalSizeBytes()).isEqualTo(30L * 1024 * 1024);
+        assertThat(policy.getTurnAttachment().getMaxPdfPages()).isEqualTo(50);
+
+        // 런타임 설정 오버라이드 시에도 wire/업로드 상한(10개, 100쪽, PDF 20MB, 이미지 15MB) 내로 클램핑되고, 0 이하 설정은 기동 시 거부된다
+        var overriddenPolicy = new com.proovy.domain.run.snapshot.RunSnapshotProperties.TurnAttachmentPolicy(
+                25,
+                org.springframework.util.unit.DataSize.ofMegabytes(30),
+                org.springframework.util.unit.DataSize.ofMegabytes(50),
+                200,
+                org.springframework.util.unit.DataSize.ofMegabytes(30),
+                50_000_000L);
+        var overridden = mock(com.proovy.domain.run.snapshot.RunSnapshotProperties.class);
+        when(overridden.turnAttachments()).thenReturn(overriddenPolicy);
+        UploadPolicyResponse clamped = UploadPolicyResponse.from(overridden);
+        assertThat(clamped.getTurnAttachment().getMaxAttachmentsPerTurn()).isEqualTo(10);
+        assertThat(clamped.getTurnAttachment().getMaxPdfPages()).isEqualTo(100);
+        assertThat(clamped.getTurnAttachment().getMaxPdfSizeBytes()).isEqualTo(AssetContentValidator.PDF_MAX_BYTES);
+        assertThat(clamped.getTurnAttachment().getMaxImageSizeBytes()).isEqualTo(AssetContentValidator.IMAGE_MAX_BYTES);
+        assertThat(clamped.getTurnAttachment().getMaxImagePixels()).isEqualTo(AssetContentValidator.IMAGE_MAX_PIXELS);
+
+        assertThatThrownBy(() -> new com.proovy.domain.run.snapshot.RunSnapshotProperties.TurnAttachmentPolicy(
+                0,
+                org.springframework.util.unit.DataSize.ofMegabytes(30),
+                org.springframework.util.unit.DataSize.ofMegabytes(20),
+                50,
+                org.springframework.util.unit.DataSize.ofMegabytes(15),
+                40_000_000L))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    void rejectsPageWithMultipleContentStreamsWhoseCumulativeBytesExceedBudget() throws Exception {
+        byte[] halfPlus = new byte[(int) (AssetContentValidator.MAX_PDF_CONTENT_STREAM_BYTES / 2 + 4096)];
+        java.util.Arrays.fill(halfPlus, (byte) ' ');
+        try (PDDocument doc = new PDDocument()) {
+            PDPage page = new PDPage();
+            doc.addPage(page);
+            var s1 = new org.apache.pdfbox.pdmodel.common.PDStream(doc, new java.io.ByteArrayInputStream(halfPlus));
+            var s2 = new org.apache.pdfbox.pdmodel.common.PDStream(doc, new java.io.ByteArrayInputStream(halfPlus));
+            org.apache.pdfbox.cos.COSArray arr = new org.apache.pdfbox.cos.COSArray();
+            arr.add(s1.getCOSObject());
+            arr.add(s2.getCOSObject());
+            page.getCOSObject().setItem(COSName.CONTENTS, arr);
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            doc.save(out);
+            byte[] pdf = out.toByteArray();
+            assertRejected(() -> validator.validate(pdf, "application/pdf"), ErrorCode.ASSET4002);
+        }
+    }
+
+    @Test
     void confirmUploadRejectsOversizedOrPlanBypassedUploadBeforeDecode() {
         AssetRepository assetRepo = mock(AssetRepository.class);
         NoteRepository noteRepo = mock(NoteRepository.class);
         GcsService gcsService = mock(GcsService.class);
-        UserPlanRepository planRepo = mock(UserPlanRepository.class);
         ThumbnailService thumbnailService = mock(ThumbnailService.class);
         RunAssetDeletionGuard deletionGuard = mock(RunAssetDeletionGuard.class);
+        StorageCleanupOutboxService outboxService = mock(StorageCleanupOutboxService.class);
         ApplicationContext appCtx = mock(ApplicationContext.class);
         AssetContentValidator validatorSpy = spy(validator);
 
         AssetsServiceImpl service = new AssetsServiceImpl(
-                assetRepo, noteRepo, gcsService, planRepo, thumbnailService, deletionGuard, validatorSpy, null, appCtx);
+                assetRepo, noteRepo, gcsService, thumbnailService, deletionGuard, validatorSpy, outboxService, null, appCtx);
 
-        // Client declared 1MB on FREE plan (10MB cap), PDF global max is 20MB -> effective cap must be 10MB
+        // Client declared 1MB, PDF global max is 20MB regardless of plan
         Asset pending = Asset.builder()
                 .userId(1L)
                 .noteId(10L)
@@ -235,8 +351,7 @@ class AssetContentValidatorTest {
         ReflectionTestUtils.setField(pending, "id", 75L);
 
         when(assetRepo.findById(75L)).thenReturn(Optional.of(pending));
-        when(planRepo.findActivePlanTypeByUserId(1L)).thenReturn(Optional.of(PlanType.FREE));
-        when(gcsService.readFileBytesBoundedPinned(pending.getObjectKey(), 10L * 1024 * 1024, ErrorCode.ASSET4002))
+        when(gcsService.readFileBytesBoundedPinned(pending.getObjectKey(), AssetContentValidator.PDF_MAX_BYTES, ErrorCode.ASSET4002))
                 .thenThrow(new BusinessException(ErrorCode.ASSET4002));
 
         assertThatThrownBy(() -> service.confirmUpload(1L, 75L))
@@ -255,13 +370,13 @@ class AssetContentValidatorTest {
         AssetRepository assetRepo = mock(AssetRepository.class);
         NoteRepository noteRepo = mock(NoteRepository.class);
         GcsService gcsService = mock(GcsService.class);
-        UserPlanRepository planRepo = mock(UserPlanRepository.class);
         ThumbnailService thumbnailService = mock(ThumbnailService.class);
         RunAssetDeletionGuard deletionGuard = mock(RunAssetDeletionGuard.class);
+        StorageCleanupOutboxService outboxService = mock(StorageCleanupOutboxService.class);
         ApplicationContext appCtx = mock(ApplicationContext.class);
 
         AssetsServiceImpl service = new AssetsServiceImpl(
-                assetRepo, noteRepo, gcsService, planRepo, thumbnailService, deletionGuard, validator, null, appCtx);
+                assetRepo, noteRepo, gcsService, thumbnailService, deletionGuard, validator, outboxService, null, appCtx);
 
         Asset pending = Asset.builder()
                 .userId(1L)
@@ -276,7 +391,6 @@ class AssetContentValidatorTest {
         ReflectionTestUtils.setField(pending, "id", 76L);
 
         when(assetRepo.findById(76L)).thenReturn(Optional.of(pending));
-        when(planRepo.findActivePlanTypeByUserId(1L)).thenReturn(Optional.of(PlanType.PRO));
         when(gcsService.readFileBytesBoundedPinned(eq(pending.getObjectKey()), anyLong(), eq(ErrorCode.ASSET4002)))
                 .thenThrow(new BusinessException(ErrorCode.COMMON500));
 
@@ -295,13 +409,13 @@ class AssetContentValidatorTest {
         AssetRepository assetRepo = mock(AssetRepository.class);
         NoteRepository noteRepo = mock(NoteRepository.class);
         GcsService gcsService = mock(GcsService.class);
-        UserPlanRepository planRepo = mock(UserPlanRepository.class);
         ThumbnailService thumbnailService = mock(ThumbnailService.class);
         RunAssetDeletionGuard deletionGuard = mock(RunAssetDeletionGuard.class);
+        StorageCleanupOutboxService outboxService = mock(StorageCleanupOutboxService.class);
         ApplicationContext appCtx = mock(ApplicationContext.class);
 
         AssetsServiceImpl service = new AssetsServiceImpl(
-                assetRepo, noteRepo, gcsService, planRepo, thumbnailService, deletionGuard, validator, null, appCtx);
+                assetRepo, noteRepo, gcsService, thumbnailService, deletionGuard, validator, outboxService, null, appCtx);
 
         Asset pending = Asset.builder()
                 .userId(1L)
@@ -316,7 +430,6 @@ class AssetContentValidatorTest {
         ReflectionTestUtils.setField(pending, "id", 77L);
 
         when(assetRepo.findById(77L)).thenReturn(Optional.of(pending));
-        when(planRepo.findActivePlanTypeByUserId(1L)).thenReturn(Optional.of(PlanType.FREE));
         when(gcsService.readFileBytesBoundedPinned(eq(pending.getObjectKey()), anyLong(), eq(ErrorCode.ASSET4002)))
                 .thenReturn(new GcsService.PinnedBlobBytes(createPdf(1), 42L));
 
@@ -338,19 +451,18 @@ class AssetContentValidatorTest {
         AssetRepository assetRepo = mock(AssetRepository.class);
         NoteRepository noteRepo = mock(NoteRepository.class);
         GcsService gcsService = mock(GcsService.class);
-        UserPlanRepository planRepo = mock(UserPlanRepository.class);
         ThumbnailService thumbnailService = mock(ThumbnailService.class);
         RunAssetDeletionGuard deletionGuard = mock(RunAssetDeletionGuard.class);
+        StorageCleanupOutboxService outboxService = mock(StorageCleanupOutboxService.class);
         ApplicationContext appCtx = mock(ApplicationContext.class);
 
         AssetsServiceImpl service = new AssetsServiceImpl(
-                assetRepo, noteRepo, gcsService, planRepo, thumbnailService, deletionGuard, validator, null, appCtx);
+                assetRepo, noteRepo, gcsService, thumbnailService, deletionGuard, validator, outboxService, null, appCtx);
 
         byte[] png = encodeImage("png", 320, 240);
         String stagingKey = "users/1/notes/10/assets/uuid_ok.png";
         String expectedSha = HashUtils.sha256(png);
-        String confirmedKey = AssetsServiceImpl.buildConfirmedS3Key(stagingKey, expectedSha);
-        String thumbKey = "users/1/notes/10/thumbnails/uuid-" + expectedSha.substring(0, 16) + "_thumb.jpg";
+        String basePrefix = "users/1/notes/10/confirmed/uuid-" + expectedSha.substring(0, 16) + "-";
 
         Asset pending = Asset.builder()
                 .userId(1L)
@@ -365,28 +477,46 @@ class AssetContentValidatorTest {
         ReflectionTestUtils.setField(pending, "id", 88L);
 
         when(assetRepo.findById(88L)).thenReturn(Optional.of(pending));
-        when(planRepo.findActivePlanTypeByUserId(1L)).thenReturn(Optional.of(PlanType.FREE));
+        when(assetRepo.existsActivePromotionClaim(eq(88L), any(), any(), any())).thenReturn(true);
+        when(outboxService.deleteOutboxIfNeverClaimedInCurrentTx(any())).thenReturn(true);
+        when(assetRepo.claimPromotionIntentIfAvailable(
+                eq(88L), any(), any(), eq(stagingKey), eq(77L), any(), any(), any()))
+                .thenAnswer(inv -> {
+                    String cKey = inv.getArgument(1);
+                    String pThumb = inv.getArgument(2);
+                    String token = inv.getArgument(5);
+                    ReflectionTestUtils.setField(pending, "promotionToken", token);
+                    pending.claimPromotionIntent(cKey, stagingKey, 77L, java.time.LocalDateTime.now().plusMinutes(5), pThumb);
+                    return 1;
+                });
+        when(assetRepo.activateIfPendingAndTokenMatches(
+                eq(88L), any(), any(), any(), eq(expectedSha), eq((long) png.length), any(), eq(320), eq(240), eq(76_800L)))
+                .thenAnswer(inv -> {
+                    String cKey = inv.getArgument(3);
+                    pending.relocateObjectKey(cKey);
+                    pending.confirmMetadata(expectedSha, png.length, null, 320, 240, 76_800L);
+                    return 1;
+                });
         when(gcsService.readFileBytesBoundedPinned(eq(stagingKey), anyLong(), eq(ErrorCode.ASSET4002)))
                 .thenReturn(new GcsService.PinnedBlobBytes(png, 77L));
-        when(thumbnailService.generateThumbnailSync(png, confirmedKey, "image/png"))
-                .thenReturn(thumbKey);
-        when(gcsService.getThumbnailUrl(thumbKey))
+        when(thumbnailService.generateThumbnailSync(eq(png), any(), eq("image/png")))
+                .thenAnswer(inv -> ThumbnailService.generateTrackedThumbnailS3Key(inv.getArgument(1), null));
+        when(gcsService.getThumbnailUrl(any()))
                 .thenReturn("https://example.test/thumb.jpg");
 
         var response = service.confirmUpload(1L, 88L);
 
         assertThat(response.getAssetId()).isEqualTo(88L);
         assertThat(pending.getStatus()).isEqualTo(AssetStatus.ACTIVE);
-        assertThat(pending.getObjectKey()).isEqualTo(confirmedKey);
-        assertThat(confirmedKey).contains("/confirmed/uuid-" + expectedSha.substring(0, 16) + "_ok.png");
+        assertThat(pending.getObjectKey()).startsWith(basePrefix).endsWith("_ok.png");
         assertThat(pending.getSha256()).isEqualTo(expectedSha);
         assertThat(pending.getPixelWidth()).isEqualTo(320);
         assertThat(pending.getPixelHeight()).isEqualTo(240);
         assertThat(pending.getPixelCount()).isEqualTo(76_800L);
         assertThat(pending.getPageCount()).isNull();
         assertThat(pending.getOcrProcessedAt()).isNull();
-        verify(gcsService).uploadFile(eq(confirmedKey), any(), eq((long) png.length), eq("image/png"));
-        verify(thumbnailService).generateThumbnailSync(png, confirmedKey, "image/png");
+        verify(gcsService).uploadFile(eq(pending.getObjectKey()), any(), eq((long) png.length), eq("image/png"));
+        verify(thumbnailService).generateThumbnailSync(png, pending.getObjectKey(), "image/png");
         verify(thumbnailService, never()).generateThumbnailSync(any(), any());
         verify(gcsService).deleteFile(stagingKey, 77L);
 
@@ -609,6 +739,55 @@ class AssetContentValidatorTest {
             PDPage page = new PDPage();
             doc.addPage(page);
             var stream = new org.apache.pdfbox.pdmodel.common.PDStream(doc, new java.io.ByteArrayInputStream(contentBytes));
+            page.setContents(stream);
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            doc.save(out);
+            return out.toByteArray();
+        }
+    }
+
+    private static byte[] createPdfWithType3OversizedInlineImage(int width, int height) throws Exception {
+        try (PDDocument doc = new PDDocument()) {
+            PDPage page = new PDPage();
+            doc.addPage(page);
+            PDResources resources = new PDResources();
+            page.setResources(resources);
+
+            COSStream glyphStream = doc.getDocument().createCOSStream();
+            byte[] glyphContent = ("100 0 0 0 100 100 d1\nBI\n/W " + width + " /H " + height
+                    + " /CS /G /BPC 8\nID\n\u0000\u0000\nEI\n").getBytes(StandardCharsets.ISO_8859_1);
+            try (var out = glyphStream.createOutputStream()) {
+                out.write(glyphContent);
+            }
+
+            COSDictionary charProcs = new COSDictionary();
+            charProcs.setItem(COSName.getPDFName("a"), glyphStream);
+
+            COSDictionary fontDict = new COSDictionary();
+            fontDict.setItem(COSName.TYPE, COSName.FONT);
+            fontDict.setItem(COSName.SUBTYPE, COSName.TYPE3);
+            fontDict.setItem(COSName.CHAR_PROCS, charProcs);
+            fontDict.setItem(COSName.FONT_BBOX, new org.apache.pdfbox.cos.COSArray());
+            fontDict.setItem(COSName.FONT_MATRIX, new org.apache.pdfbox.cos.COSArray());
+
+            resources.getCOSObject().setItem(COSName.FONT, new COSDictionary());
+            ((COSDictionary) resources.getCOSObject().getDictionaryObject(COSName.FONT))
+                    .setItem(COSName.getPDFName("F1"), fontDict);
+
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            doc.save(out);
+            return out.toByteArray();
+        }
+    }
+
+    private static byte[] createPdfWithHugeDeclaredContentStreamLength(long rawStreamBytes) throws Exception {
+        try (PDDocument doc = new PDDocument()) {
+            PDPage page = new PDPage();
+            doc.addPage(page);
+            byte[] raw = new byte[(int) rawStreamBytes];
+            java.util.Arrays.fill(raw, (byte) ' ');
+            var stream = new org.apache.pdfbox.pdmodel.common.PDStream(
+                    doc, new java.io.ByteArrayInputStream(raw));
             page.setContents(stream);
             ByteArrayOutputStream out = new ByteArrayOutputStream();
             doc.save(out);

@@ -1,6 +1,7 @@
 package com.proovy.domain.run.brain;
 
 import static com.proovy.domain.run.brain.InternalRunContract.CONTRACT_VERSION;
+import static com.proovy.domain.run.brain.InternalRunContract.MAX_ACTIVE_NOTE_PDFS;
 import static com.proovy.domain.run.brain.InternalRunContract.MAX_GRANT_CHARS;
 import static com.proovy.domain.run.brain.InternalRunContract.MAX_HISTORY_MESSAGES;
 import static com.proovy.domain.run.brain.InternalRunContract.MAX_HISTORY_TOTAL_CHARS;
@@ -15,9 +16,11 @@ import static com.proovy.domain.run.brain.InternalRunContract.require;
 import static com.proovy.domain.run.brain.InternalRunContract.unique;
 import static com.proovy.domain.run.brain.InternalRunContract.violation;
 
+import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.annotation.JsonProperty;
 import com.fasterxml.jackson.annotation.JsonSetter;
 import com.fasterxml.jackson.annotation.Nulls;
+import com.fasterxml.jackson.databind.annotation.JsonDeserialize;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -53,7 +56,10 @@ public record InternalRunRequest(
         RetrievalScope retrievalScope,
         @JsonSetter(nulls = Nulls.FAIL) @JsonProperty(required = true) List<TurnAttachment> turnAttachments,
         String assetAccessGrant,
-        ExecutionOptions executionOptions) {
+        ExecutionOptions executionOptions,
+        @JsonInclude(JsonInclude.Include.NON_EMPTY)
+        @JsonDeserialize(using = ActiveNotePdfsDeserializer.class)
+        List<ActiveNotePdf> activeNotePdfs) {
 
     public InternalRunRequest {
         if (!CONTRACT_VERSION.equals(contractVersion)) {
@@ -74,6 +80,7 @@ public record InternalRunRequest(
         turnAttachments = list(turnAttachments, MAX_TURN_ATTACHMENTS, "turn_attachments");
         assetAccessGrant = optionalText(assetAccessGrant, "asset_access_grant", 1, MAX_GRANT_CHARS);
         require(executionOptions, "execution_options");
+        activeNotePdfs = list(activeNotePdfs, MAX_ACTIVE_NOTE_PDFS, "active_note_pdfs");
 
         if (!conversationId.equals(noteId)) {
             throw violation("conversation_id", "must equal note_id in v1");
@@ -95,6 +102,7 @@ public record InternalRunRequest(
         unique(verifiedSolutionRefs, VerifiedSolutionRef::solutionId, "verified_solution_refs.solution_id");
         unique(turnAttachmentRefs, TurnAttachmentRef::attachmentId, "turn_attachment_refs.attachment_id");
         unique(turnAttachments, TurnAttachment::attachmentId, "turn_attachments.attachment_id");
+        unique(activeNotePdfs, ActiveNotePdf::assetId, "active_note_pdfs.asset_id");
         Set<String> historyIds = new HashSet<>();
         history.forEach(message -> historyIds.add(message.messageId()));
         for (VerifiedSolutionRef ref : verifiedSolutionRefs) {
@@ -127,7 +135,7 @@ public record InternalRunRequest(
                 executionOptions.requestDeadlineAt(), executionOptions.limits(), accumulatedUsage);
         return new InternalRunRequest(contractVersion, requestId, runId, userId, noteId, conversationId, nextAttempt,
                 nextFenceToken, input, history, verifiedSolutionRefs, turnAttachmentRefs, viewerContext,
-                retrievalScope, turnAttachments, assetAccessGrant, options);
+                retrievalScope, turnAttachments, assetAccessGrant, options, activeNotePdfs);
     }
 
     /**
@@ -140,15 +148,27 @@ public record InternalRunRequest(
      */
     public InternalRunRequest withAssetAccess(String grant, String viewerReadUrl,
             Map<String, String> turnAttachmentReadUrls) {
+        return withAssetAccess(grant, viewerReadUrl, turnAttachmentReadUrls, null);
+    }
+
+    /**
+     * 실행 자격증명만 바꾼 사본(grant, viewer/turn attachment/active note PDF read URL 재발급).
+     */
+    public InternalRunRequest withAssetAccess(String grant, String viewerReadUrl,
+            Map<String, String> turnAttachmentReadUrls, Map<String, String> activeNotePdfReadUrls) {
         ViewerContext viewer = viewerContext == null || viewerReadUrl == null
                 ? viewerContext : viewerContext.withReadUrl(viewerReadUrl);
-        Map<String, String> urls = turnAttachmentReadUrls == null ? Map.of() : turnAttachmentReadUrls;
+        Map<String, String> attachmentUrls = turnAttachmentReadUrls == null ? Map.of() : turnAttachmentReadUrls;
         List<TurnAttachment> attachments = turnAttachments.stream()
-                .map(item -> item.withReadUrl(urls.getOrDefault(item.attachmentId(), item.readUrl())))
+                .map(item -> item.withReadUrl(attachmentUrls.getOrDefault(item.attachmentId(), item.readUrl())))
+                .toList();
+        Map<String, String> pdfUrls = activeNotePdfReadUrls == null ? Map.of() : activeNotePdfReadUrls;
+        List<ActiveNotePdf> pdfs = activeNotePdfs.stream()
+                .map(pdf -> pdf.withReadUrl(pdfUrls.getOrDefault(pdf.assetId(), pdf.readUrl())))
                 .toList();
         return new InternalRunRequest(contractVersion, requestId, runId, userId, noteId, conversationId, attempt,
                 fenceToken, input, history, verifiedSolutionRefs, turnAttachmentRefs, viewer, retrievalScope,
-                attachments, grant == null ? assetAccessGrant : grant, executionOptions);
+                attachments, grant == null ? assetAccessGrant : grant, executionOptions, pdfs);
     }
 
     @Override

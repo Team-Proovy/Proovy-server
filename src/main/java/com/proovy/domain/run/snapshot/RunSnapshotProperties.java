@@ -1,6 +1,8 @@
 package com.proovy.domain.run.snapshot;
 
+import com.proovy.domain.asset.service.AssetContentValidator;
 import com.proovy.domain.run.brain.ExecutionLimits;
+import com.proovy.domain.run.contract.BrowserRunContract;
 import java.time.Duration;
 import java.util.regex.Pattern;
 import org.springframework.boot.context.properties.ConfigurationProperties;
@@ -98,5 +100,50 @@ public record RunSnapshotProperties(
             @DefaultValue("50") int maxPdfPages,
             @DefaultValue("15MB") DataSize maxImageSize,
             @DefaultValue("40000000") long maxImagePixels) {
+
+        public TurnAttachmentPolicy {
+            if (maxCount < 1) {
+                throw new IllegalArgumentException("proovy.run.snapshot.turn-attachments.max-count must be >= 1");
+            }
+            if (maxTotalSize == null || maxTotalSize.toBytes() < 1) {
+                throw new IllegalArgumentException("proovy.run.snapshot.turn-attachments.max-total-size must be >= 1");
+            }
+            if (maxPdfSize == null || maxPdfSize.toBytes() < 1) {
+                throw new IllegalArgumentException("proovy.run.snapshot.turn-attachments.max-pdf-size must be >= 1");
+            }
+            if (maxPdfPages < 1) {
+                throw new IllegalArgumentException("proovy.run.snapshot.turn-attachments.max-pdf-pages must be >= 1");
+            }
+            if (maxImageSize == null || maxImageSize.toBytes() < 1) {
+                throw new IllegalArgumentException("proovy.run.snapshot.turn-attachments.max-image-size must be >= 1");
+            }
+            if (maxImagePixels < 1) {
+                throw new IllegalArgumentException("proovy.run.snapshot.turn-attachments.max-image-pixels must be >= 1");
+            }
+        }
+
+        public int effectiveMaxCount() {
+            return Math.min(maxCount, BrowserRunContract.TURN_ATTACHMENT_IDS_WIRE_MAX);
+        }
+
+        public long effectiveMaxTotalSizeBytes() {
+            return maxTotalSize.toBytes();
+        }
+
+        public long effectiveMaxPdfSizeBytes() {
+            return Math.min(maxPdfSize.toBytes(), AssetContentValidator.PDF_MAX_BYTES);
+        }
+
+        public int effectiveMaxPdfPages() {
+            return Math.min(maxPdfPages, AssetContentValidator.PDF_MAX_PAGES);
+        }
+
+        public long effectiveMaxImageSizeBytes() {
+            return Math.min(maxImageSize.toBytes(), AssetContentValidator.IMAGE_MAX_BYTES);
+        }
+
+        public long effectiveMaxImagePixels() {
+            return Math.min(maxImagePixels, AssetContentValidator.IMAGE_MAX_PIXELS);
+        }
     }
 }

@@ -6,11 +6,16 @@ import com.proovy.domain.run.brain.ViewerContext;
 import com.proovy.domain.run.brain.ViewerSelection;
 import com.proovy.domain.run.contract.PageSelection;
 import com.proovy.domain.run.contract.ViewerFocus;
+import java.sql.Timestamp;
+import java.time.Clock;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
 import org.springframework.stereotype.Component;
 
@@ -29,10 +34,17 @@ public class StoredRunAssetFacts implements RunAssetFacts {
 
     private final NamedParameterJdbcTemplate jdbc;
     private final RunSnapshotProperties properties;
+    private final Clock clock;
 
+    @Autowired
     public StoredRunAssetFacts(NamedParameterJdbcTemplate jdbc, RunSnapshotProperties properties) {
+        this(jdbc, properties, Clock.systemUTC());
+    }
+
+    StoredRunAssetFacts(NamedParameterJdbcTemplate jdbc, RunSnapshotProperties properties, Clock clock) {
         this.jdbc = jdbc;
         this.properties = properties;
+        this.clock = clock;
     }
 
     private record AssetRow(long id, String mimeType, long fileSize, String sha256, Integer pageCount,
@@ -46,7 +58,8 @@ public class StoredRunAssetFacts implements RunAssetFacts {
                         SELECT id, mime_type, file_size, sha256, page_count,
                                pixel_width, pixel_height, pixel_count, content_version
                         FROM assets
-                        WHERE id = :assetId AND note_id = :noteId AND user_id = :userId AND status = 'ACTIVE'
+                        WHERE id = :assetId AND note_id = :noteId AND user_id = :userId
+                          AND status = 'ACTIVE' AND purpose = 'NOTE_ASSET'
                         """, Map.of("assetId", assetId, "noteId", noteId, "userId", userId),
                 (rs, i) -> new AssetRow(
                         rs.getLong("id"),
@@ -100,7 +113,56 @@ public class StoredRunAssetFacts implements RunAssetFacts {
         if (attachmentIds.isEmpty()) {
             return List.of();
         }
-        throw RunSnapshotRejectedException.referenceUnavailable();
+        Timestamp now = Timestamp.from(clock.instant());
+        List<CurrentAttachment> rows = jdbc.query("""
+                SELECT s.attachment_id, s.sha256, s.mime_type, s.byte_size, s.page_count,
+                       s.pixel_width, s.pixel_height, s.pixel_count,
+                       s.upload_policy_version, s.page_understanding_version, s.image_normalization_version
+                FROM turn_attachment_staging s
+                JOIN assets a ON a.id = s.asset_id
+                WHERE s.attachment_id IN (:attachmentIds)
+                  AND s.user_id = :userId
+                  AND s.note_id = :noteId
+                  AND s.bound_run_id IS NULL
+                  AND s.bound_at IS NULL
+                  AND s.expires_at > :now
+                  AND a.user_id = :userId
+                  AND a.note_id = :noteId
+                  AND a.status = 'ACTIVE'
+                  AND a.purpose = 'TURN_ATTACHMENT'
+                """,
+                Map.of("attachmentIds", attachmentIds, "userId", userId, "noteId", noteId, "now", now),
+                (rs, i) -> {
+                    AssetMime mime = mime(rs.getString("mime_type"))
+                            .orElseThrow(RunSnapshotRejectedException::referenceUnavailable);
+                    long rawPixelCount = rs.getLong("pixel_count");
+                    Long pixelCount = rs.wasNull() ? null : rawPixelCount;
+                    return new CurrentAttachment(
+                            rs.getObject("attachment_id", UUID.class),
+                            rs.getString("sha256"),
+                            mime,
+                            rs.getLong("byte_size"),
+                            (Integer) rs.getObject("page_count"),
+                            (Integer) rs.getObject("pixel_width"),
+                            (Integer) rs.getObject("pixel_height"),
+                            pixelCount,
+                            rs.getString("upload_policy_version"),
+                            rs.getString("page_understanding_version"),
+                            rs.getString("image_normalization_version"));
+                });
+        Map<UUID, CurrentAttachment> byId = new LinkedHashMap<>();
+        for (CurrentAttachment row : rows) {
+            byId.put(row.attachmentId(), row);
+        }
+        List<CurrentAttachment> ordered = new ArrayList<>(attachmentIds.size());
+        for (UUID id : attachmentIds) {
+            CurrentAttachment resolved = byId.get(id);
+            if (resolved == null) {
+                throw RunSnapshotRejectedException.referenceUnavailable();
+            }
+            ordered.add(resolved);
+        }
+        return ordered;
     }
 
     static ViewerSelection selection(PageSelection selection) {

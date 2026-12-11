@@ -164,7 +164,7 @@ class ThumbnailServiceTest {
         String thumbKey = thumbnailService.generateThumbnailSync(
                 verifiedBytes, "users/1/notes/10/confirmed/uuid-abcd1234_board.png", "image/png");
 
-        assertThat(thumbKey).isEqualTo("users/1/notes/10/thumbnails/uuid-abcd1234_thumb.jpg");
+        assertThat(thumbKey).isEqualTo("users/1/notes/10/thumbnails/uuid-abcd1234_t2_thumb.jpg");
         verify(gcsService, never()).readFileBytes(anyString());
         verify(gcsService, never()).readFileBytesBounded(anyString(), anyLong(), any());
         verify(gcsService, never()).readFileBytesBoundedPinned(anyString(), anyLong(), any());

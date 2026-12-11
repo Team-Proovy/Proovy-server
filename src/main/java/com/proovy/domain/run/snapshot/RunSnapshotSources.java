@@ -29,6 +29,11 @@ public interface RunSnapshotSources {
     /** Note의 ACTIVE asset(Note Corpus 구성원). */
     List<CorpusAsset> activeAssets(long noteId);
 
+    /** Note의 활성 NOTE_ASSET PDF 목록(상한 가드 포함). */
+    default List<ActiveNotePdfRow> activeNotePdfs(long noteId, int limit) {
+        return List.of();
+    }
+
     record CompletedTurn(UUID userMessageId, String userText, UUID assistantMessageId, String assistantText) {
     }
 
@@ -58,5 +63,24 @@ public interface RunSnapshotSources {
     }
 
     record CorpusAsset(long assetId, int contentVersion) {
+    }
+
+    record ActiveNotePdfRow(
+            long assetId,
+            String fileName,
+            String sha256,
+            Integer pageCount,
+            String ocrStatus,
+            String indexJobStatus,
+            UUID indexJobId) {
+
+        public ActiveNotePdfRow(long assetId, String fileName, String sha256, Integer pageCount, String ocrStatus) {
+            this(assetId, fileName, sha256, pageCount, ocrStatus, null, null);
+        }
+
+        public ActiveNotePdfRow(
+                long assetId, String fileName, String sha256, Integer pageCount, String ocrStatus, String indexJobStatus) {
+            this(assetId, fileName, sha256, pageCount, ocrStatus, indexJobStatus, null);
+        }
     }
 }

@@ -1,0 +1,83 @@
+{
+  "rationale": "[v1.3] clarificationCandidates는 빈 배열을 허용하지 않는다(없으면 생략).",
+  "violates": "S7",
+  "schema_rejects": true,
+  "frames": [
+    {
+      "contractVersion": "brain-source-v1",
+      "runId": "5eaf2d8b-b80d-5793-90d3-2edc751ba478",
+      "seq": 1,
+      "occurredAt": "2026-10-17T09:00:00Z",
+      "type": "run.created",
+      "payload": {
+        "requestId": "a359683d-6d48-5588-871c-2cadcb1d5d63",
+        "noteId": "123",
+        "userMessageId": "7ecf4b94-aad1-5f2c-a70f-6dbba4aa7a7f",
+        "assistantMessageId": "d823930c-8342-582f-abf0-df9a0e3179dc",
+        "status": "PENDING",
+        "requestedTasks": [],
+        "requestedOutputs": [
+          "text"
+        ]
+      }
+    },
+    {
+      "contractVersion": "brain-source-v1",
+      "runId": "5eaf2d8b-b80d-5793-90d3-2edc751ba478",
+      "seq": 2,
+      "occurredAt": "2026-10-17T09:00:01Z",
+      "type": "response.page.started",
+      "payload": {
+        "assistantMessageId": "d823930c-8342-582f-abf0-df9a0e3179dc",
+        "responsePageId": "page-1",
+        "presentation": "main",
+        "pageIndex": 0
+      }
+    },
+    {
+      "contractVersion": "brain-source-v1",
+      "runId": "5eaf2d8b-b80d-5793-90d3-2edc751ba478",
+      "seq": 3,
+      "occurredAt": "2026-10-17T09:00:02Z",
+      "type": "response.page.completed",
+      "payload": {
+        "assistantMessageId": "d823930c-8342-582f-abf0-df9a0e3179dc",
+        "responsePageId": "page-1",
+        "pageIndex": 0
+      }
+    },
+    {
+      "contractVersion": "brain-source-v1",
+      "runId": "5eaf2d8b-b80d-5793-90d3-2edc751ba478",
+      "seq": 4,
+      "occurredAt": "2026-10-17T09:00:03Z",
+      "type": "run.completed",
+      "payload": {
+        "responseDisposition": "clarification_only",
+        "clarificationReason": "ambiguous_target",
+        "assistantResponse": {
+          "responsePages": [
+            {
+              "responsePageId": "page-1",
+              "presentation": "main",
+              "resultBlocks": [
+                {
+                  "blockId": "block-1",
+                  "body": "어떤 문제의 풀이를 원하는지 알려 주세요.",
+                  "kind": "rich_text"
+                }
+              ]
+            }
+          ],
+          "sourceReferences": [],
+          "plainText": "어떤 문제의 풀이를 원하는지 알려 주세요."
+        },
+        "model": "fake/main-model",
+        "tier": "main",
+        "verificationSummary": [],
+        "clarificationCandidates": [],
+        "assistantMessageId": "d823930c-8342-582f-abf0-df9a0e3179dc"
+      }
+    }
+  ]
+}
