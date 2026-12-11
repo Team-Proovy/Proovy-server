@@ -224,7 +224,11 @@ public class MaintenanceJobRunner implements ApplicationRunner, ExitCodeGenerato
                 try {
                     AssetIndexWorker.BoundedIndexDrainResult res =
                             assetIndexWorker.drainDueIndexBatchesBounded(
-                                    properties.getAssetIndexMaxBatches(), indexBudget, nanoTimeSupplier);
+                                    properties.getAssetIndexMaxBatches(),
+                                    indexBudget,
+                                    properties.getAssetIndexMinBatchStartBudgetMs(),
+                                    properties.getAssetIndexCommitReserveMs(),
+                                    nanoTimeSupplier);
                     assetIndexBatchesProcessed = res != null ? res.batchesProcessed() : 0;
                     completedSteps.add("asset-index-jobs");
                     boolean overBudget = isStageOverBudget("asset-index-jobs", stageStart, indexBudget);

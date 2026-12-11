@@ -3,6 +3,7 @@ package com.proovy.domain.asset.index;
 import com.proovy.global.infra.brain.BrainIndexCallException;
 import com.proovy.global.infra.brain.BrainIndexClient;
 import com.proovy.global.infra.brain.BrainIndexWire;
+import com.proovy.global.maintenance.DbDeadlineSupport;
 import java.time.Duration;
 import java.util.Objects;
 import java.util.Optional;
@@ -264,7 +265,11 @@ public class AssetIndexWorker implements SmartLifecycle {
         }
     }
 
-    public record BatchStepResult(AssetIndexJob nextJob, int nextBatchSize, boolean fencedOut) {
+    public record BatchStepResult(
+            AssetIndexJob nextJob, int nextBatchSize, boolean fencedOut, boolean deferredDueToBudget) {
+        public BatchStepResult(AssetIndexJob nextJob, int nextBatchSize, boolean fencedOut) {
+            this(nextJob, nextBatchSize, fencedOut, false);
+        }
     }
 
     public record BoundedIndexDrainResult(int batchesProcessed, int jobsClaimed, boolean deferred) {
@@ -273,62 +278,135 @@ public class AssetIndexWorker implements SmartLifecycle {
     /**
      * 유지보수 Job 등 유한 예산 호출자용: 만기된 PENDING/stale RUNNING 색인 job을
      * {@code maxBatches}와 절대 시간 예산({@code timeBudgetMs}) 내에서 펜싱 처리한다.
-     * 예산 또는 배치 상한에 도달해 작업이 남으면 현재 lease를 펜스 검증 아래 반납(PENDING)해
-     * 다음 유지보수 실행이나 기동된 서비스 워커가 즉시 이어받을 수 있게 한다.
      */
     public BoundedIndexDrainResult drainDueIndexBatchesBounded(
             int maxBatches, long timeBudgetMs, LongSupplier nanoTimeSupplier) {
+        long defaultCommitReserveMs = Math.min(5_000L, Math.max(0L, timeBudgetMs / 10L));
+        return drainDueIndexBatchesBounded(maxBatches, timeBudgetMs, 0L, defaultCommitReserveMs, nanoTimeSupplier);
+    }
+
+    /**
+     * 유지보수 Job 등 유한 예산 호출자용:
+     * <ul>
+     *   <li>단일 절대 {@code deadlineNanos}를 claim·grant(DB+GCS)·auth·HTTP·progress/release DB까지 일관 전파한다.</li>
+     *   <li>남은 예산이 {@code minBatchStartBudgetMs}(또는 {@code commitReserveMs} 초과) 미만이면 새 배치를 시작하지 않고
+     *       재시도 횟수({@code batch_retry_count})를 소모하지 않은 채 안전하게 이월({@code deferred=true})한다.</li>
+     *   <li>배치 호출 전 {@code commitReserveMs}를 유보해 Brain 응답 직후 진행 기록 또는 lease 반납을 예산 내에서 완료한다.</li>
+     *   <li>로컬 유지보수 예산 단축으로 인해 호출이 마감된 경우 fault retry로 취급하지 않고 lease를 반납(PENDING)한다.</li>
+     * </ul>
+     */
+    public BoundedIndexDrainResult drainDueIndexBatchesBounded(
+            int maxBatches,
+            long timeBudgetMs,
+            long minBatchStartBudgetMs,
+            long commitReserveMs,
+            LongSupplier nanoTimeSupplier) {
         if (brainIndexClientProvider.getIfAvailable() == null || maxBatches <= 0) {
             return new BoundedIndexDrainResult(0, 0, false);
         }
         LongSupplier clock = nanoTimeSupplier != null ? nanoTimeSupplier : System::nanoTime;
-        long deadlineNanos = clock.getAsLong() + TimeUnit.MILLISECONDS.toNanos(Math.max(1L, timeBudgetMs));
+        long totalBudgetMs = Math.max(1L, timeBudgetMs);
+        long deadlineNanos = clock.getAsLong() + TimeUnit.MILLISECONDS.toNanos(totalBudgetMs);
+        long effectiveCommitReserveMs = Math.max(0L, Math.min(commitReserveMs, Math.max(0L, totalBudgetMs - 1L)));
+        long commitReserveNanos = TimeUnit.MILLISECONDS.toNanos(effectiveCommitReserveMs);
+        long minStartNanos = TimeUnit.MILLISECONDS.toNanos(Math.max(0L, minBatchStartBudgetMs));
 
         int batchesProcessed = 0;
         int jobsClaimed = 0;
         boolean deferred = false;
 
-        while (batchesProcessed < maxBatches) {
-            if (clock.getAsLong() >= deadlineNanos) {
-                deferred = true;
-                break;
-            }
-            Optional<AssetIndexJob> claimedOpt = claimNext();
-            if (claimedOpt.isEmpty()) {
-                break;
-            }
-            jobsClaimed++;
-            AssetIndexJob current = claimedOpt.get();
-            int batchSize = Math.min(properties.scanBatchSize(), properties.textBatchSize());
+        try {
+            while (batchesProcessed < maxBatches) {
+                long remainingBeforeClaim = deadlineNanos - clock.getAsLong();
+                if (remainingBeforeClaim <= commitReserveNanos || remainingBeforeClaim < minStartNanos) {
+                    if (hasClaimableWorkSafely(deadlineNanos, clock)) {
+                        deferred = true;
+                    }
+                    break;
+                }
+                Optional<AssetIndexJob> claimedOpt = claimNextBounded(deadlineNanos, clock);
+                if (claimedOpt.isEmpty()) {
+                    break;
+                }
+                jobsClaimed++;
+                AssetIndexJob current = claimedOpt.get();
+                int batchSize = Math.min(properties.scanBatchSize(), properties.textBatchSize());
 
-            while (current != null && current.nextPage() <= current.totalPages() && batchesProcessed < maxBatches) {
-                long remainingNanos = deadlineNanos - clock.getAsLong();
-                if (remainingNanos <= 0L) {
+                while (current != null && current.nextPage() <= current.totalPages() && batchesProcessed < maxBatches) {
+                    long remainingNanos = deadlineNanos - clock.getAsLong();
+                    if (remainingNanos <= commitReserveNanos || remainingNanos < minStartNanos) {
+                        deferred = true;
+                        break;
+                    }
+                    long workDeadlineNanos = deadlineNanos - commitReserveNanos;
+                    BatchStepResult step = executeSingleBatchBounded(
+                            current, batchSize, workDeadlineNanos, deadlineNanos, clock);
+                    if (step.deferredDueToBudget()) {
+                        deferred = true;
+                        current = null;
+                        break;
+                    }
+                    batchesProcessed++;
+                    if (step.nextJob() == null) {
+                        current = null;
+                        break;
+                    }
+                    current = step.nextJob();
+                    batchSize = step.nextBatchSize();
+                }
+
+                if (current != null && current.nextPage() <= current.totalPages()) {
+                    releaseLeaseForContinuationSafely(current, deadlineNanos, clock);
                     deferred = true;
                     break;
                 }
-                Duration timeoutOverride = Duration.ofNanos(Math.max(1_000_000L, remainingNanos));
-                BatchStepResult step = executeSingleBatch(current, batchSize, timeoutOverride);
-                batchesProcessed++;
-                if (step.nextJob() == null) {
-                    current = null;
+                if (deferred) {
                     break;
                 }
-                current = step.nextJob();
-                batchSize = step.nextBatchSize();
             }
 
-            if (current != null && current.nextPage() <= current.totalPages()) {
-                jobStore.releaseLeaseForContinuation(current.jobId(), current.fenceToken(), current.leaseOwner());
+            if (!deferred && batchesProcessed >= maxBatches && hasClaimableWorkSafely(deadlineNanos, clock)) {
                 deferred = true;
-                break;
             }
-        }
-
-        if (!deferred && batchesProcessed >= maxBatches && jobStore.hasClaimableWork()) {
+        } catch (RuntimeException failure) {
+            if (!DbDeadlineSupport.isBudgetExhaustion(failure, deadlineNanos, clock)) {
+                throw failure;
+            }
             deferred = true;
         }
         return new BoundedIndexDrainResult(batchesProcessed, jobsClaimed, deferred);
+    }
+
+    private Optional<AssetIndexJob> claimNextBounded(long deadlineNanos, LongSupplier clock) {
+        String fenceToken = UUID.randomUUID().toString();
+        return jobStore.claimNext(workerOwner, fenceToken, properties.leaseTtl(), deadlineNanos, clock);
+    }
+
+    private boolean hasClaimableWorkSafely(long deadlineNanos, LongSupplier clock) {
+        if (DbDeadlineSupport.isExpired(deadlineNanos, clock)) {
+            return true;
+        }
+        try {
+            return jobStore.hasClaimableWork(deadlineNanos, clock);
+        } catch (RuntimeException failure) {
+            if (DbDeadlineSupport.isBudgetExhaustion(failure, deadlineNanos, clock)) {
+                return true;
+            }
+            throw failure;
+        }
+    }
+
+    private void releaseLeaseForContinuationSafely(AssetIndexJob job, long deadlineNanos, LongSupplier clock) {
+        try {
+            jobStore.releaseLeaseForContinuation(
+                    job.jobId(), job.fenceToken(), job.leaseOwner(), deadlineNanos, clock);
+        } catch (RuntimeException failure) {
+            if (!DbDeadlineSupport.isBudgetExhaustion(failure, deadlineNanos, clock)) {
+                throw failure;
+            }
+            log.warn("[AssetIndexWorker] 예산 소진으로 continuation lease 반납 생략(lease 만료 시 안전 takeover) - jobId: {}",
+                    job.jobId());
+        }
     }
 
     /**
@@ -336,30 +414,56 @@ public class AssetIndexWorker implements SmartLifecycle {
      * 배치 실행 중에는 lease heartbeat를 주기적으로 갱신해 장시간 스캔 배치의 조기 takeover를 막는다.
      */
     public BatchStepResult executeSingleBatch(AssetIndexJob current, int requestedBatchSize) {
-        return executeSingleBatch(current, requestedBatchSize, null);
+        return executeSingleBatchBounded(current, requestedBatchSize, Long.MAX_VALUE, Long.MAX_VALUE, null);
     }
 
     public BatchStepResult executeSingleBatch(
             AssetIndexJob current, int requestedBatchSize, Duration callTimeoutOverride) {
+        if (callTimeoutOverride == null) {
+            return executeSingleBatchBounded(current, requestedBatchSize, Long.MAX_VALUE, Long.MAX_VALUE, null);
+        }
+        LongSupplier clock = System::nanoTime;
+        long workDeadlineNanos = clock.getAsLong() + Math.max(1_000_000L, callTimeoutOverride.toNanos());
+        return executeSingleBatchBounded(current, requestedBatchSize, workDeadlineNanos, Long.MAX_VALUE, clock);
+    }
+
+    BatchStepResult executeSingleBatchBounded(
+            AssetIndexJob current,
+            int requestedBatchSize,
+            long workDeadlineNanos,
+            long dbDeadlineNanos,
+            LongSupplier nanoTimeSupplier) {
         BrainIndexClient client = brainIndexClientProvider.getIfAvailable();
         if (client == null) {
             log.warn("[AssetIndexWorker] BrainIndexClient 없음 - jobId: {}", current.jobId());
             return new BatchStepResult(null, requestedBatchSize, false);
         }
         int effectiveBatchSize = Math.max(1, Math.min(BrainIndexWire.MAX_BATCH_PAGES, requestedBatchSize));
+        LongSupplier clock = nanoTimeSupplier != null ? nanoTimeSupplier : System::nanoTime;
+        boolean boundedWork = DbDeadlineSupport.isBounded(workDeadlineNanos);
 
         // 1. 자산 ACTIVE + job RUNNING/유효 lease 확인 후 job 전용 단기 서명 URL 발급.
         //    - LeaseLost(만료/재선점): DB를 건드리지 않고 fenced-out 종료(takeover 보존).
         //    - AssetUnavailable(유효 lease 아래 자산/노트 삭제): job 취소.
+        //    - 유지보수 예산 소진: 재시도 횟수를 소모하지 않고 lease만 반납(PENDING) 후 이월.
         //    - 발급 예외(GCS 서명/스토리지 장애): fenced retry로 흡수해 무한 RUNNING 고착 차단.
         AssetIndexGrantProvider.GrantOutcome grantOutcome;
         try {
-            grantOutcome = grantProvider.resolveGrantFor(current);
+            grantOutcome = boundedWork
+                    ? grantProvider.resolveGrantFor(current, workDeadlineNanos, clock)
+                    : grantProvider.resolveGrantFor(current);
         } catch (RuntimeException e) {
+            if (boundedWork && DbDeadlineSupport.isBudgetExhaustion(e, workDeadlineNanos, clock)) {
+                releaseLeaseForContinuationSafely(current, dbDeadlineNanos, clock);
+                log.info("[AssetIndexWorker] 유지보수 예산 소진(grant 단계)으로 재시도 소모 없이 이월 - jobId: {}",
+                        current.jobId());
+                return new BatchStepResult(null, effectiveBatchSize, false, true);
+            }
             Duration backoff = AssetIndexCoordinationService.computeBackoff(
                     properties.retryBackoff(), current.batchRetryCount());
             jobStore.recordRetryableFailure(
-                    current.jobId(), current.fenceToken(), current.leaseOwner(), "GRANT_ISSUANCE_FAILED", backoff);
+                    current.jobId(), current.fenceToken(), current.leaseOwner(),
+                    "GRANT_ISSUANCE_FAILED", backoff, dbDeadlineNanos, clock);
             log.warn("[AssetIndexWorker] job grant 발급 실패로 백오프 재시도 예약 - jobId: {}, assetId: {}, retry: {}",
                     current.jobId(), current.assetId(), current.batchRetryCount() + 1);
             return new BatchStepResult(null, effectiveBatchSize, false);
@@ -371,7 +475,8 @@ public class AssetIndexWorker implements SmartLifecycle {
         }
         if (grantOutcome instanceof AssetIndexGrantProvider.GrantOutcome.AssetUnavailable) {
             jobStore.markCanceledIfOwned(
-                    current.jobId(), current.fenceToken(), current.leaseOwner(), "asset_unavailable");
+                    current.jobId(), current.fenceToken(), current.leaseOwner(),
+                    "asset_unavailable", dbDeadlineNanos, clock);
             log.info("[AssetIndexWorker] 자산 비활성으로 색인 취소 - jobId: {}, assetId: {}",
                     current.jobId(), current.assetId());
             return new BatchStepResult(null, effectiveBatchSize, true);
@@ -380,6 +485,17 @@ public class AssetIndexWorker implements SmartLifecycle {
                 ((AssetIndexGrantProvider.GrantOutcome.Issued) grantOutcome).grant();
         int startPage = current.nextPage();
         int endPage = Math.min(current.totalPages(), startPage + effectiveBatchSize - 1);
+
+        Duration callTimeoutOverride = null;
+        if (boundedWork) {
+            long remWorkNanos = workDeadlineNanos - clock.getAsLong();
+            if (remWorkNanos <= 0L) {
+                releaseLeaseForContinuationSafely(current, dbDeadlineNanos, clock);
+                log.info("[AssetIndexWorker] grant 발급 후 남은 작업 예산 부족으로 이월 - jobId: {}", current.jobId());
+                return new BatchStepResult(null, effectiveBatchSize, false, true);
+            }
+            callTimeoutOverride = Duration.ofNanos(Math.max(1_000_000L, remWorkNanos));
+        }
 
         BrainIndexWire.BatchRequest request = new BrainIndexWire.BatchRequest(
                 BrainIndexWire.CONTRACT_VERSION,
@@ -428,13 +544,23 @@ public class AssetIndexWorker implements SmartLifecycle {
                         current.jobId(), current.attempt());
                 return new BatchStepResult(null, effectiveBatchSize, true);
             }
-            handleCallException(current, e);
+            if (boundedWork
+                    && e.kind() == BrainIndexCallException.Kind.TIMEOUT
+                    && callTimeoutOverride.compareTo(properties.batchTimeout()) < 0) {
+                // 로컬 유지보수 예산 단축에 의한 마감: Brain 장애가 아니므로 retry 횟수를 소모하지 않고 lease를 반납한다.
+                releaseLeaseForContinuationSafely(current, dbDeadlineNanos, clock);
+                log.info("[AssetIndexWorker] 유지보수 예산 마감(timeout={})으로 재시도 소모 없이 이월 - jobId: {}, pages: {}..{}",
+                        callTimeoutOverride, current.jobId(), startPage, endPage);
+                return new BatchStepResult(null, effectiveBatchSize, false, true);
+            }
+            handleCallException(current, e, dbDeadlineNanos, clock);
             return new BatchStepResult(null, effectiveBatchSize, false);
         } catch (RuntimeException e) {
             Duration backoff = AssetIndexCoordinationService.computeBackoff(
                     properties.retryBackoff(), current.batchRetryCount());
             jobStore.recordRetryableFailure(
-                    current.jobId(), current.fenceToken(), current.leaseOwner(), "UNEXPECTED_ERROR", backoff);
+                    current.jobId(), current.fenceToken(), current.leaseOwner(),
+                    "UNEXPECTED_ERROR", backoff, dbDeadlineNanos, clock);
             log.warn("[AssetIndexWorker] 배치 호출 예기치 못한 오류 - jobId: {}, pages: {}..{}",
                     current.jobId(), startPage, endPage);
             return new BatchStepResult(null, effectiveBatchSize, false);
@@ -460,7 +586,7 @@ public class AssetIndexWorker implements SmartLifecycle {
         try {
             nextStatus = resolveNextStatus(current.totalPages(), endPage, response);
         } catch (BrainIndexCallException e) {
-            handleCallException(current, e);
+            handleCallException(current, e, dbDeadlineNanos, clock);
             return new BatchStepResult(null, effectiveBatchSize, false);
         }
 
@@ -476,7 +602,9 @@ public class AssetIndexWorker implements SmartLifecycle {
                 limitedPages,
                 failedPages,
                 nextStatus,
-                properties.leaseTtl());
+                properties.leaseTtl(),
+                dbDeadlineNanos,
+                clock);
         if (!updated) {
             log.info("[AssetIndexWorker] 펜스 상실 또는 취소로 배치 결과 폐기 - jobId: {}, assetId: {}, pages: {}..{}",
                     current.jobId(), current.assetId(), startPage, endPage);
@@ -528,10 +656,12 @@ public class AssetIndexWorker implements SmartLifecycle {
         }
     }
 
-    private void handleCallException(AssetIndexJob current, BrainIndexCallException e) {
+    private void handleCallException(
+            AssetIndexJob current, BrainIndexCallException e, long dbDeadlineNanos, LongSupplier clock) {
         if (e.kind() == BrainIndexCallException.Kind.REVOKED) {
             jobStore.markCanceledIfOwned(
-                    current.jobId(), current.fenceToken(), current.leaseOwner(), e.safeErrorCode());
+                    current.jobId(), current.fenceToken(), current.leaseOwner(),
+                    e.safeErrorCode(), dbDeadlineNanos, clock);
             log.info("[AssetIndexWorker] Brain revoke(409) 수신으로 색인 중단 - jobId: {}, assetId: {}",
                     current.jobId(), current.assetId());
             return;
@@ -540,13 +670,15 @@ public class AssetIndexWorker implements SmartLifecycle {
             Duration backoff = AssetIndexCoordinationService.computeBackoff(
                     properties.retryBackoff(), current.batchRetryCount());
             jobStore.recordRetryableFailure(
-                    current.jobId(), current.fenceToken(), current.leaseOwner(), e.safeErrorCode(), backoff);
+                    current.jobId(), current.fenceToken(), current.leaseOwner(),
+                    e.safeErrorCode(), backoff, dbDeadlineNanos, clock);
             log.warn("[AssetIndexWorker] 재시도 가능 오류로 백오프 예약 - jobId: {}, error: {}",
                     current.jobId(), e.safeErrorCode());
             return;
         }
         jobStore.markTerminalFailure(
-                current.jobId(), current.fenceToken(), current.leaseOwner(), e.safeErrorCode());
+                current.jobId(), current.fenceToken(), current.leaseOwner(),
+                e.safeErrorCode(), dbDeadlineNanos, clock);
         log.warn("[AssetIndexWorker] 비재시도 오류로 색인 실패 처리 - jobId: {}, error: {}",
                 current.jobId(), e.safeErrorCode());
     }

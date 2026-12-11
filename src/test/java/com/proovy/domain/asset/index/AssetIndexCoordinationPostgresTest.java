@@ -3,6 +3,7 @@ package com.proovy.domain.asset.index;
 import static com.proovy.support.db.ProductRows.ALICE;
 import static com.proovy.support.db.ProductRows.ALICE_NOTE;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
@@ -743,6 +744,244 @@ class AssetIndexCoordinationPostgresTest {
             assertThat(rev2.deferred()).isFalse();
         } finally {
             maintenanceWorker.stop();
+        }
+    }
+
+    @Test
+    void slowHealthyBatchDefersWithoutConsumingRetryBudgetAndCompletesWithinAgreedBudget() throws Exception {
+        AssetDetailResponse pdf = confirmAsset(ALICE, ALICE_NOTE, "slow-healthy-batch.pdf", "application/pdf",
+                AssetPurpose.NOTE_ASSET, createPdf(10));
+        UUID jobId = jdbc.queryForObject(
+                "SELECT job_id FROM asset_index_jobs WHERE asset_id = ?", UUID.class, pdf.getAssetId());
+
+        // Real loopback delayed Brain HTTP server: each batch takes ~300ms (simulating a healthy slow 90s-120s scan batch).
+        com.fasterxml.jackson.databind.ObjectMapper mapper = new com.fasterxml.jackson.databind.ObjectMapper();
+        com.sun.net.httpserver.HttpServer delayedBrain =
+                com.sun.net.httpserver.HttpServer.create(new java.net.InetSocketAddress("127.0.0.1", 0), 0);
+        java.util.concurrent.atomic.AtomicInteger httpCalls = new java.util.concurrent.atomic.AtomicInteger();
+        delayedBrain.createContext("/internal/v1/index/batches", exchange -> {
+            try {
+                byte[] reqBytes = exchange.getRequestBody().readAllBytes();
+                var node = mapper.readTree(reqBytes);
+                httpCalls.incrementAndGet();
+                Thread.sleep(400);
+                int startPage = node.get("start_page").asInt();
+                int endPage = node.get("end_page").asInt();
+                int totalPages = node.get("total_pages").asInt();
+                String indexStatus = endPage >= totalPages ? "READY" : "INDEXING";
+                String respJson = """
+                        {
+                          "contract_version": "internal-index-v1",
+                          "job_id": "%s",
+                          "note_id": "%s",
+                          "asset_id": "%s",
+                          "sha256": "%s",
+                          "extraction_version": "%s",
+                          "start_page": %d,
+                          "end_page": %d,
+                          "total_pages": %d,
+                          "batch_status": "SUCCEEDED",
+                          "index_status": "%s",
+                          "processed_pages": %d,
+                          "indexed_pages": %d,
+                          "succeeded_pages": %d,
+                          "limited_pages": 0,
+                          "failed_pages": 0,
+                          "vlm_calls": %d,
+                          "pages": []
+                        }
+                        """.formatted(
+                        node.get("job_id").asText(),
+                        node.get("note_id").asText(),
+                        node.get("asset_id").asText(),
+                        node.get("sha256").asText(),
+                        node.get("extraction_version").asText(),
+                        startPage, endPage, totalPages, indexStatus,
+                        endPage, endPage, endPage, (endPage - startPage + 1));
+                byte[] out = respJson.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                exchange.getResponseHeaders().add("Content-Type", "application/json");
+                exchange.sendResponseHeaders(200, out.length);
+                exchange.getResponseBody().write(out);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            } finally {
+                exchange.close();
+            }
+        });
+        delayedBrain.start();
+
+        try {
+            var brainProps = new com.proovy.global.infra.brain.BrainClientProperties(
+                    java.net.URI.create("http://127.0.0.1:" + delayedBrain.getAddress().getPort()),
+                    new com.proovy.global.infra.brain.BrainClientProperties.Auth(
+                            com.proovy.global.infra.brain.BrainClientProperties.AuthMode.SHARED_TOKEN, null, "test-token"),
+                    java.time.Duration.ofSeconds(2),
+                    java.time.Duration.ofSeconds(5),
+                    java.time.Duration.ofSeconds(15),
+                    java.time.Duration.ofSeconds(15),
+                    java.time.Duration.ofSeconds(15),
+                    java.time.Duration.ofSeconds(30),
+                    org.springframework.util.unit.DataSize.ofMegabytes(2));
+            com.proovy.global.infra.brain.BrainIndexClient realClient =
+                    new com.proovy.global.infra.brain.HttpBrainIndexClient(
+                            brainProps,
+                            new com.proovy.global.infra.brain.SharedTokenCredentials("test-token"),
+                            java.time.Duration.ofSeconds(180));
+            org.springframework.beans.factory.ObjectProvider<com.proovy.global.infra.brain.BrainIndexClient> realProvider =
+                    new org.springframework.beans.factory.ObjectProvider<>() {
+                        @Override
+                        public com.proovy.global.infra.brain.BrainIndexClient getIfAvailable() {
+                            return realClient;
+                        }
+
+                        @Override
+                        public com.proovy.global.infra.brain.BrainIndexClient getObject() {
+                            return realClient;
+                        }
+
+                        @Override
+                        public com.proovy.global.infra.brain.BrainIndexClient getObject(Object... args) {
+                            return realClient;
+                        }
+
+                        @Override
+                        public com.proovy.global.infra.brain.BrainIndexClient getIfUnique() {
+                            return realClient;
+                        }
+                    };
+            AssetIndexProperties maintProps = new AssetIndexProperties(
+                    "pdf-index-v1", false, 1, 20, 5,
+                    java.time.Duration.ofSeconds(90), java.time.Duration.ofSeconds(180),
+                    java.time.Duration.ofSeconds(2), 5, 3, java.time.Duration.ofSeconds(1),
+                    10, java.time.Duration.ofSeconds(5), java.time.Duration.ofMinutes(5),
+                    java.time.Duration.ofSeconds(45), java.time.Duration.ofSeconds(5),
+                    false);
+            AssetIndexWorker worker = new AssetIndexWorker(
+                    jobStore, grantProvider, coordinationService, realProvider, maintProps, "maint-slow-batch");
+
+            // 1. Repeated short passes (< minBatchStartBudgetMs=450ms) defer BEFORE claiming and never burn retry budget.
+            for (int i = 0; i < 5; i++) {
+                var shortRes = worker.drainDueIndexBatchesBounded(4, 250L, 450L, 80L, System::nanoTime);
+                assertThat(shortRes.batchesProcessed()).isZero();
+                assertThat(shortRes.jobsClaimed()).isZero();
+                assertThat(shortRes.deferred()).isTrue();
+            }
+            assertThat(httpCalls.get()).isZero();
+            AssetIndexJob afterShortPasses = jobStore.findById(jobId).orElseThrow();
+            assertThat(afterShortPasses.status()).isEqualTo(AssetIndexJobStatus.PENDING);
+            assertThat(afterShortPasses.batchRetryCount()).isZero();
+
+            // 2. Tight pass that admits a batch but hits local maintenance budget timeout (~150ms < 400ms)
+            //    releases lease back to PENDING (with 1000ms commit reserve) without consuming fault retry budget.
+            var tightRes = worker.drainDueIndexBatchesBounded(4, 1_150L, 100L, 1_000L, System::nanoTime);
+            assertThat(tightRes.batchesProcessed()).isZero();
+            assertThat(tightRes.deferred()).isTrue();
+            AssetIndexJob afterTightPass = jobStore.findById(jobId).orElseThrow();
+            assertThat(afterTightPass.status()).isEqualTo(AssetIndexJobStatus.PENDING);
+            assertThat(afterTightPass.batchRetryCount()).isZero();
+            assertThat(afterTightPass.leaseOwner()).isNull();
+
+            // 3. Pass with agreed budget (2200ms total, 1900ms min start, 300ms commit reserve):
+            //    admits batch 1 (1..5, ~400ms), commits next_page=6, then defers batch 2 cleanly (remaining < 1900ms).
+            var pass1 = worker.drainDueIndexBatchesBounded(4, 2_200L, 1_900L, 300L, System::nanoTime);
+            assertThat(pass1.batchesProcessed()).isEqualTo(1);
+            assertThat(pass1.deferred()).isTrue();
+            AssetIndexJob afterPass1 = jobStore.findById(jobId).orElseThrow();
+            assertThat(afterPass1.status()).isEqualTo(AssetIndexJobStatus.PENDING);
+            assertThat(afterPass1.nextPage()).isEqualTo(6);
+            assertThat(afterPass1.batchRetryCount()).isZero();
+            assertThat(afterPass1.leaseOwner()).isNull();
+
+            // 4. Next maintenance pass resumes from next_page=6 and completes to READY with 0 fault retries.
+            var pass2 = worker.drainDueIndexBatchesBounded(4, 2_500L, 1_900L, 300L, System::nanoTime);
+            assertThat(pass2.batchesProcessed()).isEqualTo(1);
+            assertThat(pass2.deferred()).isFalse();
+            AssetIndexJob completed = jobStore.findById(jobId).orElseThrow();
+            assertThat(completed.status()).isEqualTo(AssetIndexJobStatus.READY);
+            assertThat(completed.batchRetryCount()).isZero();
+            assertPublicIndexStatus(pdf.getAssetId(), "READY", 10, 10);
+        } finally {
+            delayedBrain.stop(0);
+        }
+    }
+
+    @Test
+    void blockedDbMutationRespectsRemainingStageDeadlineForIndexAndRevoke() throws Exception {
+        AssetDetailResponse pdf = confirmAsset(ALICE, ALICE_NOTE, "blocked-db.pdf", "application/pdf",
+                AssetPurpose.NOTE_ASSET, createPdf(5));
+        AssetIndexJob claimedJob = jobStore.claimNext("owner-x", "fence-x", java.time.Duration.ofSeconds(90))
+                .orElseThrow();
+        UUID jobId = claimedJob.jobId();
+        long outboxId = revokeOutboxStore.enqueueInCurrentTx(ALICE_NOTE, 99123L, null, "asset_deleted");
+        var claimedRevokes = revokeOutboxStore.claimPendingByIds(
+                List.of(outboxId), "owner-x", java.time.Duration.ofSeconds(45));
+        assertThat(claimedRevokes).hasSize(1);
+
+        var lockExecutor = java.util.concurrent.Executors.newSingleThreadExecutor();
+        try {
+            // 1. Hold FOR UPDATE lock on asset_index_jobs row for 1,200ms; bounded progress update with 180ms deadline must fail fast.
+            java.util.concurrent.CountDownLatch jobLockHeld = new java.util.concurrent.CountDownLatch(1);
+            var jobBlocker = lockExecutor.submit(() -> {
+                try (java.sql.Connection conn = java.sql.DriverManager.getConnection(
+                        db.jdbcUrl(), PostgresTestDatabase.adminUser(), PostgresTestDatabase.adminPassword())) {
+                    conn.setAutoCommit(false);
+                    try (java.sql.PreparedStatement ps = conn.prepareStatement(
+                            "SELECT job_id FROM asset_index_jobs WHERE job_id = ? FOR UPDATE")) {
+                        ps.setObject(1, jobId);
+                        ps.executeQuery().next();
+                    }
+                    jobLockHeld.countDown();
+                    Thread.sleep(1_200);
+                    conn.rollback();
+                } catch (Exception ignored) {
+                }
+            });
+            assertThat(jobLockHeld.await(5, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+
+            long jobDeadline = System.nanoTime() + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(180L);
+            long t0 = System.nanoTime();
+            assertThatThrownBy(() -> jobStore.recordBatchProgress(
+                    jobId, "fence-x", "owner-x", 6, 5, 5, 5, 0, 0,
+                    AssetIndexJobStatus.READY, java.time.Duration.ofSeconds(90), jobDeadline, System::nanoTime))
+                    .satisfies(ex -> assertThat(
+                            com.proovy.global.maintenance.DbDeadlineSupport.isPostgresTimeout(ex)
+                                    || ex instanceof com.proovy.global.maintenance.DbDeadlineSupport.DeadlineExceededException)
+                            .isTrue());
+            long jobElapsedMs = java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - t0);
+            assertThat(jobElapsedMs).isLessThan(900L);
+            jobBlocker.get(5, java.util.concurrent.TimeUnit.SECONDS);
+
+            // 2. Hold FOR UPDATE lock on asset_index_revoke_outbox row for 1,200ms; bounded markCompleted with 180ms deadline must fail fast.
+            java.util.concurrent.CountDownLatch revokeLockHeld = new java.util.concurrent.CountDownLatch(1);
+            var revokeBlocker = lockExecutor.submit(() -> {
+                try (java.sql.Connection conn = java.sql.DriverManager.getConnection(
+                        db.jdbcUrl(), PostgresTestDatabase.adminUser(), PostgresTestDatabase.adminPassword())) {
+                    conn.setAutoCommit(false);
+                    try (java.sql.PreparedStatement ps = conn.prepareStatement(
+                            "SELECT id FROM asset_index_revoke_outbox WHERE id = ? FOR UPDATE")) {
+                        ps.setLong(1, outboxId);
+                        ps.executeQuery().next();
+                    }
+                    revokeLockHeld.countDown();
+                    Thread.sleep(1_200);
+                    conn.rollback();
+                } catch (Exception ignored) {
+                }
+            });
+            assertThat(revokeLockHeld.await(5, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+
+            long revokeDeadline = System.nanoTime() + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(180L);
+            long t1 = System.nanoTime();
+            assertThatThrownBy(() -> revokeOutboxStore.markCompleted(outboxId, "owner-x", revokeDeadline, System::nanoTime))
+                    .satisfies(ex -> assertThat(
+                            com.proovy.global.maintenance.DbDeadlineSupport.isPostgresTimeout(ex)
+                                    || ex instanceof com.proovy.global.maintenance.DbDeadlineSupport.DeadlineExceededException)
+                            .isTrue());
+            long revokeElapsedMs = java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - t1);
+            assertThat(revokeElapsedMs).isLessThan(900L);
+            revokeBlocker.get(5, java.util.concurrent.TimeUnit.SECONDS);
+        } finally {
+            lockExecutor.shutdownNow();
         }
     }
 

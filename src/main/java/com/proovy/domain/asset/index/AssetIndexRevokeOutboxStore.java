@@ -1,5 +1,6 @@
 package com.proovy.domain.asset.index;
 
+import com.proovy.global.maintenance.DbDeadlineSupport;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.time.Duration;
@@ -9,9 +10,16 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Objects;
 import java.util.UUID;
+import java.util.function.LongSupplier;
+import java.util.function.Supplier;
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.core.RowMapper;
 import org.springframework.stereotype.Repository;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionDefinition;
+import org.springframework.transaction.support.TransactionTemplate;
 
 /**
  * 삭제된 Note Asset PDF에 대한 Brain {@code POST /internal/v1/index/revoke} 멱등 전달용 영속 outbox.
@@ -58,9 +66,43 @@ public class AssetIndexRevokeOutboxStore {
     private static final RowMapper<RevokeOutboxEntry> ROW_MAPPER = AssetIndexRevokeOutboxStore::mapRow;
 
     private final JdbcTemplate jdbc;
+    private final TransactionTemplate boundedTx;
 
     public AssetIndexRevokeOutboxStore(JdbcTemplate jdbc) {
+        this(jdbc, (PlatformTransactionManager) null);
+    }
+
+    @Autowired
+    public AssetIndexRevokeOutboxStore(JdbcTemplate jdbc, ObjectProvider<PlatformTransactionManager> txManagerProvider) {
+        this(jdbc, txManagerProvider != null ? txManagerProvider.getIfAvailable() : null);
+    }
+
+    AssetIndexRevokeOutboxStore(JdbcTemplate jdbc, PlatformTransactionManager transactionManager) {
         this.jdbc = Objects.requireNonNull(jdbc, "jdbc");
+        if (transactionManager != null) {
+            TransactionTemplate tx = new TransactionTemplate(transactionManager);
+            tx.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+            this.boundedTx = tx;
+        } else {
+            this.boundedTx = null;
+        }
+    }
+
+    private <T> T executeBounded(long deadlineNanos, LongSupplier clock, Supplier<T> action) {
+        if (!DbDeadlineSupport.isBounded(deadlineNanos)) {
+            return action.get();
+        }
+        LongSupplier effectiveClock = clock != null ? clock : System::nanoTime;
+        DbDeadlineSupport.requireRemainingMs(
+                deadlineNanos, effectiveClock, DbDeadlineSupport.MAX_SINGLE_STATEMENT_TIMEOUT_MS);
+        if (boundedTx == null) {
+            return action.get();
+        }
+        return boundedTx.execute(status -> {
+            DbDeadlineSupport.applyToJdbc(
+                    jdbc, deadlineNanos, effectiveClock, DbDeadlineSupport.MAX_SINGLE_STATEMENT_TIMEOUT_MS);
+            return action.get();
+        });
     }
 
     public long enqueueInCurrentTx(long noteId, long assetId, UUID jobId, String reason) {
@@ -75,11 +117,17 @@ public class AssetIndexRevokeOutboxStore {
 
     /** 만기된 PENDING 항목 중 미선점/lease 만료 항목만 SKIP LOCKED로 선점한다. */
     public List<RevokeOutboxEntry> claimDuePending(String owner, Duration leaseTtl, int limit) {
+        return claimDuePending(owner, leaseTtl, limit, Long.MAX_VALUE, null);
+    }
+
+    public List<RevokeOutboxEntry> claimDuePending(
+            String owner, Duration leaseTtl, int limit, long deadlineNanos, LongSupplier clock) {
         if (limit <= 0) {
             return List.of();
         }
         Objects.requireNonNull(owner, "owner");
-        return jdbc.query(CLAIM_DUE_SQL, ROW_MAPPER, limit, owner, seconds(leaseTtl));
+        return executeBounded(deadlineNanos, clock,
+                () -> jdbc.query(CLAIM_DUE_SQL, ROW_MAPPER, limit, owner, seconds(leaseTtl)));
     }
 
     /** 커밋 직후 즉시 전달 대상 ID 중 아직 미선점인 PENDING 항목만 선점한다. */
@@ -115,7 +163,11 @@ public class AssetIndexRevokeOutboxStore {
     }
 
     public boolean markCompleted(long id, String owner) {
-        return jdbc.update("""
+        return markCompleted(id, owner, Long.MAX_VALUE, null);
+    }
+
+    public boolean markCompleted(long id, String owner, long deadlineNanos, LongSupplier clock) {
+        return Boolean.TRUE.equals(executeBounded(deadlineNanos, clock, () -> jdbc.update("""
                 UPDATE asset_index_revoke_outbox
                 SET status = 'COMPLETED',
                     completed_at = now(),
@@ -126,11 +178,15 @@ public class AssetIndexRevokeOutboxStore {
                 WHERE id = ?
                   AND status = 'PENDING'
                   AND lease_owner = ?
-                """, id, owner) == 1;
+                """, id, owner) == 1));
     }
 
     /** 유한 예산 소진으로 미처리된 선점 행의 lease를 즉시 반납한다(본인 owner일 때만). */
     public int releaseLeases(Collection<Long> ids, String owner) {
+        return releaseLeases(ids, owner, Long.MAX_VALUE, null);
+    }
+
+    public int releaseLeases(Collection<Long> ids, String owner, long deadlineNanos, LongSupplier clock) {
         if (ids == null || ids.isEmpty() || owner == null || owner.isBlank()) {
             return 0;
         }
@@ -147,12 +203,17 @@ public class AssetIndexRevokeOutboxStore {
         List<Object> params = new ArrayList<>(ids.size() + 1);
         params.addAll(ids);
         params.add(owner);
-        return jdbc.update(sql, params.toArray());
+        Integer updated = executeBounded(deadlineNanos, clock, () -> jdbc.update(sql, params.toArray()));
+        return updated != null ? updated : 0;
     }
 
     /** 현재 즉시 선점 가능한 만기 PENDING revoke 항목이 남아 있는지 확인한다. */
     public boolean hasDuePending() {
-        Boolean exists = jdbc.queryForObject("""
+        return hasDuePending(Long.MAX_VALUE, null);
+    }
+
+    public boolean hasDuePending(long deadlineNanos, LongSupplier clock) {
+        return Boolean.TRUE.equals(executeBounded(deadlineNanos, clock, () -> jdbc.queryForObject("""
                 SELECT EXISTS (
                     SELECT 1
                     FROM asset_index_revoke_outbox
@@ -160,8 +221,7 @@ public class AssetIndexRevokeOutboxStore {
                       AND next_attempt_at <= now()
                       AND (lease_expires_at IS NULL OR lease_expires_at <= now())
                 )
-                """, Boolean.class);
-        return Boolean.TRUE.equals(exists);
+                """, Boolean.class)));
     }
 
     /**
@@ -169,7 +229,12 @@ public class AssetIndexRevokeOutboxStore {
      * {@code FAILED}로 고착시키지 않고 상한 백오프 뒤 계속 재시도 가능({@code PENDING})하게 유지한다.
      */
     public boolean recordTransientFailure(long id, String owner, String errorCode, Duration backoff) {
-        return jdbc.update("""
+        return recordTransientFailure(id, owner, errorCode, backoff, Long.MAX_VALUE, null);
+    }
+
+    public boolean recordTransientFailure(
+            long id, String owner, String errorCode, Duration backoff, long deadlineNanos, LongSupplier clock) {
+        return Boolean.TRUE.equals(executeBounded(deadlineNanos, clock, () -> jdbc.update("""
                 UPDATE asset_index_revoke_outbox
                 SET attempt_count = attempt_count + 1,
                     next_attempt_at = now() + make_interval(secs => ?),
@@ -184,7 +249,7 @@ public class AssetIndexRevokeOutboxStore {
                 seconds(backoff),
                 truncateError(errorCode),
                 id,
-                owner) == 1;
+                owner) == 1));
     }
 
     /**
@@ -192,7 +257,13 @@ public class AssetIndexRevokeOutboxStore {
      * 제한 횟수 소진 시 {@code FAILED}로 전이해 관측 가능하게 남기며, {@link #requeueFailed(long)}로 재실행할 수 있다.
      */
     public boolean recordPermanentFailure(long id, String owner, String errorCode, Duration backoff, int maxAttempts) {
-        return jdbc.update("""
+        return recordPermanentFailure(id, owner, errorCode, backoff, maxAttempts, Long.MAX_VALUE, null);
+    }
+
+    public boolean recordPermanentFailure(
+            long id, String owner, String errorCode, Duration backoff, int maxAttempts,
+            long deadlineNanos, LongSupplier clock) {
+        return Boolean.TRUE.equals(executeBounded(deadlineNanos, clock, () -> jdbc.update("""
                 UPDATE asset_index_revoke_outbox
                 SET status = CASE WHEN attempt_count + 1 >= ? THEN 'FAILED' ELSE 'PENDING' END,
                     attempt_count = attempt_count + 1,
@@ -209,7 +280,7 @@ public class AssetIndexRevokeOutboxStore {
                 seconds(backoff),
                 truncateError(errorCode),
                 id,
-                owner) == 1;
+                owner) == 1));
     }
 
     /** 운영 복구용: FAILED로 남긴 revoke 항목을 즉시 재시도 가능(PENDING) 상태로 되돌린다. */

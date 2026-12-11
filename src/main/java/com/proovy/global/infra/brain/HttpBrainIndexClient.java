@@ -210,19 +210,30 @@ public class HttpBrainIndexClient implements BrainIndexClient {
         } catch (IOException e) {
             throw BrainIndexCallException.of(BrainIndexCallException.Kind.INVALID_REQUEST);
         }
+        Duration effectiveTotal = (timeout == null || timeout.isNegative() || timeout.isZero())
+                ? Duration.ofMillis(1)
+                : timeout;
+        long deadlineNanos = System.nanoTime() + effectiveTotal.toNanos();
         try {
             return bearer()
-                    .flatMap(token -> webClient.post()
-                            .uri(path)
-                            .headers(headers -> {
-                                headers.setBearerAuth(token);
-                                headers.setAccept(List.of(MediaType.APPLICATION_JSON));
-                            })
-                            .contentType(MediaType.APPLICATION_JSON)
-                            .bodyValue(body)
-                            .exchangeToMono(response -> parseResponse(response, responseType))
-                            .timeout(timeout)
-                            .onErrorMap(this::mapError))
+                    .flatMap(token -> {
+                        long remainingNanos = deadlineNanos - System.nanoTime();
+                        if (remainingNanos <= 0L) {
+                            return Mono.error(BrainIndexCallException.of(BrainIndexCallException.Kind.TIMEOUT));
+                        }
+                        return webClient.post()
+                                .uri(path)
+                                .headers(headers -> {
+                                    headers.setBearerAuth(token);
+                                    headers.setAccept(List.of(MediaType.APPLICATION_JSON));
+                                })
+                                .contentType(MediaType.APPLICATION_JSON)
+                                .bodyValue(body)
+                                .exchangeToMono(response -> parseResponse(response, responseType))
+                                .timeout(Duration.ofNanos(Math.max(1_000_000L, remainingNanos)))
+                                .onErrorMap(this::mapError);
+                    })
+                    .timeout(effectiveTotal)
                     .block();
         } catch (BrainIndexCallException e) {
             throw e;

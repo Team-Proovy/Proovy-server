@@ -14,8 +14,8 @@ public class MaintenanceJobProperties {
 
     private boolean enabled = false;
 
-    /** 단일 유지보수 Job 실행의 전체 상한 시간 예산(ms). */
-    private long totalTimeBudgetMs = 120_000L;
+    /** 단일 유지보수 Job 실행의 전체 상한 시간 예산(ms). Cloud Run Job 300s 상한 내 안전 여유 확보. */
+    private long totalTimeBudgetMs = 240_000L;
 
     private int runtimeCleanupBatchSize = 100;
     private long runtimeCleanupTimeBudgetMs = 30_000L;
@@ -29,8 +29,14 @@ public class MaintenanceJobProperties {
     /** Note Asset PDF 색인 배치 1회 실행당 최대 배치 처리 수(zero-scale 영속 폴백). */
     private int assetIndexMaxBatches = 4;
 
-    /** Note Asset PDF 색인 배치 단계 시간 예산(ms). */
-    private long assetIndexTimeBudgetMs = 30_000L;
+    /** Note Asset PDF 색인 배치 단계 시간 예산(ms). Brain 90s 기본/120s 상한 배치 1건 이상 + 커밋 여유. */
+    private long assetIndexTimeBudgetMs = 135_000L;
+
+    /** 새 색인 배치를 시작하기 위한 최소 잔여 예산(ms). 미만이면 재시도 횟수 소모 없이 이월한다. */
+    private long assetIndexMinBatchStartBudgetMs = 125_000L;
+
+    /** Brain 배치 응답 직후 DB 진행 기록·lease 반납을 위해 단계 마감 전 유보하는 시간(ms). */
+    private long assetIndexCommitReserveMs = 5_000L;
 
     /** 스토리지 하위 정리(만료 PENDING·FAILED·staging·outbox) 배치당 최대 행 수. */
     private int storageBatchSize = 100;
