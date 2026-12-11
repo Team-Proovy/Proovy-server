@@ -104,7 +104,7 @@ class BrainServiceAuthenticationTest {
                 .run(app -> {
                     BrainClientProperties props = app.getBean(BrainClientProperties.class);
                     assertThat(props.connectTimeout()).isEqualTo(Duration.ofSeconds(5));
-                    assertThat(props.requestTimeout()).isEqualTo(Duration.ofSeconds(10));
+                    assertThat(props.requestTimeout()).isEqualTo(Duration.ofSeconds(25));
                     assertThat(props.firstStatusTimeout()).isEqualTo(Duration.ofSeconds(45));
                     assertThat(props.streamFirstFrameTimeout()).isEqualTo(Duration.ofSeconds(45));
                     assertThat(props.streamIdleTimeout()).isEqualTo(Duration.ofSeconds(30));
@@ -117,7 +117,7 @@ class BrainServiceAuthenticationTest {
                         "proovy.brain.stream-first-frame-timeout=50s")
                 .run(app -> {
                     BrainClientProperties props = app.getBean(BrainClientProperties.class);
-                    assertThat(props.requestTimeout()).isEqualTo(Duration.ofSeconds(10));
+                    assertThat(props.requestTimeout()).isEqualTo(Duration.ofSeconds(25));
                     assertThat(props.streamIdleTimeout()).isEqualTo(Duration.ofSeconds(30));
                     assertThat(props.firstStatusTimeout()).isEqualTo(Duration.ofSeconds(25));
                     assertThat(props.streamFirstFrameTimeout()).isEqualTo(Duration.ofSeconds(50));
