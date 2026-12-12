@@ -366,6 +366,21 @@ public class AssetIndexCoordinationService implements DisposableBean {
                             entry.id(), entry.assetId());
                 }
             } catch (BrainIndexCallException e) {
+                if (bounded
+                        && clock != null
+                        && e.kind() == BrainIndexCallException.Kind.TIMEOUT
+                        && (clock.getAsLong() >= (deadlineNanos - commitReserveNanos)
+                            || (timeoutOverride != null && timeoutOverride.compareTo(Duration.ofSeconds(25)) < 0))) {
+                    List<Long> unprocessedIds = entries.subList(i, entries.size()).stream()
+                            .filter(it -> claimToken.equals(it.leaseOwner()))
+                            .map(AssetIndexRevokeOutboxStore.RevokeOutboxEntry::id)
+                            .toList();
+                    releaseRevokeLeasesSafely(unprocessedIds, claimToken, deadlineNanos, clock);
+                    log.info("[AssetIndex] 유지보수 revoke 예산 마감으로 원격 오류 기록 없이 이월 - outboxId: {}, remaining: {}",
+                            entry.id(), unprocessedIds.size());
+                    deferred = true;
+                    break;
+                }
                 Duration backoff = computeBackoff(
                         properties.revokeRetryBackoff(), entry.attemptCount(), properties.revokeMaxBackoff());
                 if (e.isRetryable()) {

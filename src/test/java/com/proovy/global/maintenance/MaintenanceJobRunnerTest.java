@@ -241,7 +241,7 @@ class MaintenanceJobRunnerTest {
                 .thenReturn(new ThumbnailService.ThumbnailBatchResult(0, 0, false));
         when(indexCoord.drainDueRevokesBounded(anyInt(), anyLong(), any()))
                 .thenReturn(new AssetIndexCoordinationService.BoundedRevokeDrainResult(2, true));
-        when(indexWorker.drainDueIndexBatchesBounded(anyInt(), anyLong(), anyLong(), anyLong(), any()))
+        when(indexWorker.drainDueIndexBatchesBounded(anyInt(), anyLong(), anyLong(), anyLong(), anyLong(), any()))
                 .thenReturn(new AssetIndexWorker.BoundedIndexDrainResult(3, 2, true));
         when(assets.cleanupFailedUploadAssetsBounded(anyInt(), anyInt(), anyLong(), any()))
                 .thenReturn(new AssetsService.BoundedMaintenanceResult(0, false));
@@ -258,7 +258,7 @@ class MaintenanceJobRunnerTest {
         var report = runner.executeMaintenancePass();
 
         verify(indexCoord).drainDueRevokesBounded(eq(7), eq(25L), any());
-        verify(indexWorker).drainDueIndexBatchesBounded(eq(3), eq(40L), eq(30L), eq(5L), any());
+        verify(indexWorker).drainDueIndexBatchesBounded(eq(3), eq(40L), eq(30L), eq(5L), eq(60_000L), any());
         assertThat(report.exitCode()).isZero();
         assertThat(report.assetIndexRevokesCompleted()).isEqualTo(2);
         assertThat(report.assetIndexBatchesProcessed()).isEqualTo(3);
@@ -294,7 +294,22 @@ class MaintenanceJobRunnerTest {
         assertThat(report.exitCode()).isZero();
         assertThat(report.skippedSteps()).contains("asset-index-revokes", "asset-index-jobs");
         verify(indexCoord, never()).drainDueRevokesBounded(anyInt(), anyLong(), any());
-        verify(indexWorker, never()).drainDueIndexBatchesBounded(anyInt(), anyLong(), anyLong(), anyLong(), any());
+        verify(indexWorker, never()).drainDueIndexBatchesBounded(anyInt(), anyLong(), anyLong(), anyLong(), anyLong(), any());
+    }
+
+    @Test
+    void runnerRejectsInconsistentAssetIndexBudgetConfiguration() {
+        var properties = new MaintenanceJobProperties();
+        properties.setAssetIndexTimeBudgetMs(100_000L);
+        properties.setAssetIndexMinBatchStartBudgetMs(125_000L);
+
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> new MaintenanceJobRunner(
+                mock(AssetsService.class), mock(ThumbnailService.class),
+                mock(SubscriptionService.class), mock(CreditBalanceService.class),
+                mock(RunDispatchReservationRetentionService.class), runtimeCleanup,
+                properties, wallClock, () -> 0L))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("asset-index-time-budget-ms");
     }
 
 }

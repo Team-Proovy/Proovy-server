@@ -6,6 +6,7 @@ import com.google.cloud.http.HttpTransportOptions;
 import com.google.cloud.storage.*;
 import com.proovy.global.config.GcsProperties;
 import com.proovy.global.exception.BusinessException;
+import com.proovy.global.maintenance.DbDeadlineSupport;
 import com.proovy.global.response.ErrorCode;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -21,7 +22,12 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.stream.Collectors;
 
 @Slf4j
@@ -46,6 +52,7 @@ public class GcsServiceImpl implements GcsService {
     }
 
     private static final long MAX_SCOPED_RPC_TIMEOUT_MS = 30_000L;
+    private static final ExecutorService BOUNDED_SIGN_EXECUTOR = Executors.newVirtualThreadPerTaskExecutor();
 
     /**
      * 활성 {@link GcsDeadlineContext}가 있으면 호출 직전 만료 여부를 검사하고,
@@ -471,20 +478,59 @@ public class GcsServiceImpl implements GcsService {
 
         try {
             BlobInfo blobInfo = BlobInfo.newBuilder(bucketName, gcsKey).build();
-            URL signedUrl = signUrl(
+            URL signedUrl = signUrlBounded(
                     blobInfo,
                     durationMinutes,
                     List.of(Storage.SignUrlOption.httpMethod(HttpMethod.GET))
             );
             log.debug("[GCS] Read Signed URL 생성 성공: {}", gcsKey);
             return signedUrl.toString();
+        } catch (BusinessException e) {
+            throw e;
         } catch (IllegalStateException | StorageException e) {
             log.error("[GCS] Read Signed URL 생성 실패: {}, message={}", gcsKey, e.getMessage(), e);
             throw new BusinessException(ErrorCode.COMMON500);
         }
     }
 
+    private URL signUrlBounded(BlobInfo blobInfo, int durationMinutes, List<Storage.SignUrlOption> extraOptions) {
+        Long remainingMs = GcsDeadlineContext.requireRemainingBudgetMsOrNull();
+        if (remainingMs == null) {
+            return signUrl(storage, blobInfo, durationMinutes, extraOptions);
+        }
+        Long remainingNanos = GcsDeadlineContext.remainingNanosOrNull();
+        long childDeadlineNanos = System.nanoTime() + Math.max(1_000_000L, remainingNanos != null ? remainingNanos : TimeUnit.MILLISECONDS.toNanos(remainingMs));
+        Storage scopedClient = clientForRemainingBudget();
+        CompletableFuture<URL> future = CompletableFuture.supplyAsync(() -> {
+            try (GcsDeadlineContext.Scope ignored = GcsDeadlineContext.scope(childDeadlineNanos, System::nanoTime)) {
+                return signUrl(scopedClient, blobInfo, durationMinutes, extraOptions);
+            }
+        }, BOUNDED_SIGN_EXECUTOR);
+        try {
+            URL signedUrl = future.get(remainingMs, TimeUnit.MILLISECONDS);
+            GcsDeadlineContext.requireRemainingBudgetMsOrNull();
+            return signedUrl;
+        } catch (TimeoutException e) {
+            future.cancel(true);
+            throw DbDeadlineSupport.deadlineExceeded();
+        } catch (InterruptedException e) {
+            future.cancel(true);
+            Thread.currentThread().interrupt();
+            throw DbDeadlineSupport.deadlineExceeded();
+        } catch (ExecutionException e) {
+            Throwable cause = e.getCause();
+            if (cause instanceof RuntimeException runtime) {
+                throw runtime;
+            }
+            throw new BusinessException(ErrorCode.COMMON500);
+        }
+    }
+
     private URL signUrl(BlobInfo blobInfo, int durationMinutes, List<Storage.SignUrlOption> extraOptions) {
+        return signUrl(storage, blobInfo, durationMinutes, extraOptions);
+    }
+
+    private URL signUrl(Storage client, BlobInfo blobInfo, int durationMinutes, List<Storage.SignUrlOption> extraOptions) {
         List<Storage.SignUrlOption> options = new ArrayList<>(extraOptions);
         options.add(Storage.SignUrlOption.withV4Signature());
         if (localSigning.isEnabled()) {
@@ -492,7 +538,7 @@ public class GcsServiceImpl implements GcsService {
             options.add(Storage.SignUrlOption.withHostName(localSigning.publicBaseUrl()));
             options.add(Storage.SignUrlOption.withPathStyle());
         }
-        return storage.signUrl(
+        return client.signUrl(
                 blobInfo,
                 durationMinutes,
                 TimeUnit.MINUTES,

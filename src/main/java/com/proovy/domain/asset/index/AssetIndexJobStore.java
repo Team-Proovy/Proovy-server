@@ -62,7 +62,7 @@ public class AssetIndexJobStore {
                 FROM asset_index_jobs
                 WHERE (status = 'PENDING' AND next_attempt_at <= now())
                    OR (status = 'RUNNING' AND lease_expires_at <= now())
-                ORDER BY created_at, job_id
+                ORDER BY COALESCE(next_attempt_at, created_at), created_at, job_id
                 LIMIT 1
                 FOR UPDATE SKIP LOCKED
             )
@@ -402,23 +402,36 @@ public class AssetIndexJobStore {
      * 이미 취소되거나 다른 워커가 takeover한 경우 0 rows로 무시된다.
      */
     public boolean releaseLeaseForContinuation(UUID jobId, String fenceToken, String owner) {
-        return releaseLeaseForContinuation(jobId, fenceToken, owner, Long.MAX_VALUE, null);
+        return releaseLeaseForContinuation(jobId, fenceToken, owner, Duration.ZERO, Long.MAX_VALUE, null);
     }
 
     public boolean releaseLeaseForContinuation(
             UUID jobId, String fenceToken, String owner, long deadlineNanos, LongSupplier clock) {
+        return releaseLeaseForContinuation(jobId, fenceToken, owner, Duration.ZERO, deadlineNanos, clock);
+    }
+
+    /**
+     * 유한 예산에서 lease를 반납하고 {@code PENDING}으로 되돌린다.
+     * {@code deferDelay > 0}이면 {@code next_attempt_at}을 뒤로 미뤄 반복 지연 job이 후속 job을 굶기지 않게 한다.
+     * {@code batch_retry_count}는 증가시키지 않는다.
+     */
+    public boolean releaseLeaseForContinuation(
+            UUID jobId, String fenceToken, String owner, Duration deferDelay, long deadlineNanos, LongSupplier clock) {
+        double deferSecs = (deferDelay != null && !deferDelay.isNegative() && !deferDelay.isZero())
+                ? seconds(deferDelay)
+                : 0.0d;
         return Boolean.TRUE.equals(executeBounded(deadlineNanos, clock, () -> jdbc.update("""
                 UPDATE asset_index_jobs
                 SET status = 'PENDING',
                     lease_owner = NULL,
                     lease_expires_at = NULL,
-                    next_attempt_at = now(),
+                    next_attempt_at = now() + make_interval(secs => ?),
                     updated_at = now()
                 WHERE job_id = ?
                   AND status = 'RUNNING'
                   AND fence_token = ?
                   AND lease_owner = ?
-                """, jobId, fenceToken, owner) == 1));
+                """, deferSecs, jobId, fenceToken, owner) == 1));
     }
 
     /** 현재 즉시 선점 가능한(PENDING 만기 또는 lease 만료 RUNNING) job이 남아 있는지 확인한다. */

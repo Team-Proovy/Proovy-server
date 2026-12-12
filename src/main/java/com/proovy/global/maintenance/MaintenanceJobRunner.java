@@ -115,6 +115,9 @@ public class MaintenanceJobRunner implements ApplicationRunner, ExitCodeGenerato
         this.assetIndexCoordinationService = assetIndexCoordinationService;
         this.assetIndexWorker = assetIndexWorker;
         this.properties = properties;
+        if (properties != null) {
+            properties.validateAssetIndexBudgets();
+        }
         this.clock = clock;
         this.nanoTimeSupplier = nanoTimeSupplier != null ? nanoTimeSupplier : System::nanoTime;
     }
@@ -228,6 +231,7 @@ public class MaintenanceJobRunner implements ApplicationRunner, ExitCodeGenerato
                                     indexBudget,
                                     properties.getAssetIndexMinBatchStartBudgetMs(),
                                     properties.getAssetIndexCommitReserveMs(),
+                                    properties.getAssetIndexBudgetDeferDelayMs(),
                                     nanoTimeSupplier);
                     assetIndexBatchesProcessed = res != null ? res.batchesProcessed() : 0;
                     completedSteps.add("asset-index-jobs");

@@ -54,9 +54,10 @@ proovy:
       asset-index-revoke-batch-size: ${MAINTENANCE_ASSET_INDEX_REVOKE_BATCH_SIZE:20}
       asset-index-revoke-time-budget-ms: ${MAINTENANCE_ASSET_INDEX_REVOKE_TIME_BUDGET_MS:15000}
       asset-index-max-batches: ${MAINTENANCE_ASSET_INDEX_MAX_BATCHES:4}
-      asset-index-time-budget-ms: ${MAINTENANCE_ASSET_INDEX_TIME_BUDGET_MS:135000}
-      asset-index-min-batch-start-budget-ms: ${MAINTENANCE_ASSET_INDEX_MIN_BATCH_START_BUDGET_MS:125000}
+      asset-index-time-budget-ms: ${MAINTENANCE_ASSET_INDEX_TIME_BUDGET_MS:150000}
+      asset-index-min-batch-start-budget-ms: ${MAINTENANCE_ASSET_INDEX_MIN_BATCH_START_BUDGET_MS:145000}
       asset-index-commit-reserve-ms: ${MAINTENANCE_ASSET_INDEX_COMMIT_RESERVE_MS:5000}
+      asset-index-budget-defer-delay-ms: ${MAINTENANCE_ASSET_INDEX_BUDGET_DEFER_DELAY_MS:60000}
       storage-batch-size: ${MAINTENANCE_STORAGE_BATCH_SIZE:100}
       reconcile-max-pages: ${MAINTENANCE_RECONCILE_MAX_PAGES:10}
       reconcile-time-budget-ms: ${MAINTENANCE_RECONCILE_TIME_BUDGET_MS:30000}

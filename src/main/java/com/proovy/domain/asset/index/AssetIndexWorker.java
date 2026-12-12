@@ -301,6 +301,17 @@ public class AssetIndexWorker implements SmartLifecycle {
             long minBatchStartBudgetMs,
             long commitReserveMs,
             LongSupplier nanoTimeSupplier) {
+        return drainDueIndexBatchesBounded(
+                maxBatches, timeBudgetMs, minBatchStartBudgetMs, commitReserveMs, 60_000L, nanoTimeSupplier);
+    }
+
+    public BoundedIndexDrainResult drainDueIndexBatchesBounded(
+            int maxBatches,
+            long timeBudgetMs,
+            long minBatchStartBudgetMs,
+            long commitReserveMs,
+            long budgetDeferDelayMs,
+            LongSupplier nanoTimeSupplier) {
         if (brainIndexClientProvider.getIfAvailable() == null || maxBatches <= 0) {
             return new BoundedIndexDrainResult(0, 0, false);
         }
@@ -310,6 +321,7 @@ public class AssetIndexWorker implements SmartLifecycle {
         long effectiveCommitReserveMs = Math.max(0L, Math.min(commitReserveMs, Math.max(0L, totalBudgetMs - 1L)));
         long commitReserveNanos = TimeUnit.MILLISECONDS.toNanos(effectiveCommitReserveMs);
         long minStartNanos = TimeUnit.MILLISECONDS.toNanos(Math.max(0L, minBatchStartBudgetMs));
+        Duration budgetDeferDelay = Duration.ofMillis(Math.max(0L, budgetDeferDelayMs));
 
         int batchesProcessed = 0;
         int jobsClaimed = 0;
@@ -331,6 +343,7 @@ public class AssetIndexWorker implements SmartLifecycle {
                 jobsClaimed++;
                 AssetIndexJob current = claimedOpt.get();
                 int batchSize = Math.min(properties.scanBatchSize(), properties.textBatchSize());
+                boolean deferredInJob = false;
 
                 while (current != null && current.nextPage() <= current.totalPages() && batchesProcessed < maxBatches) {
                     long remainingNanos = deadlineNanos - clock.getAsLong();
@@ -340,9 +353,10 @@ public class AssetIndexWorker implements SmartLifecycle {
                     }
                     long workDeadlineNanos = deadlineNanos - commitReserveNanos;
                     BatchStepResult step = executeSingleBatchBounded(
-                            current, batchSize, workDeadlineNanos, deadlineNanos, clock);
+                            current, batchSize, workDeadlineNanos, deadlineNanos, budgetDeferDelay, clock);
                     if (step.deferredDueToBudget()) {
                         deferred = true;
+                        deferredInJob = true;
                         current = null;
                         break;
                     }
@@ -356,9 +370,16 @@ public class AssetIndexWorker implements SmartLifecycle {
                 }
 
                 if (current != null && current.nextPage() <= current.totalPages()) {
-                    releaseLeaseForContinuationSafely(current, deadlineNanos, clock);
+                    releaseLeaseForContinuationSafely(current, Duration.ZERO, deadlineNanos, clock);
                     deferred = true;
                     break;
+                }
+                if (deferredInJob) {
+                    long remainingAfterDefer = deadlineNanos - clock.getAsLong();
+                    if (remainingAfterDefer <= commitReserveNanos || remainingAfterDefer < minStartNanos) {
+                        break;
+                    }
+                    continue;
                 }
                 if (deferred) {
                     break;
@@ -396,10 +417,11 @@ public class AssetIndexWorker implements SmartLifecycle {
         }
     }
 
-    private void releaseLeaseForContinuationSafely(AssetIndexJob job, long deadlineNanos, LongSupplier clock) {
+    private void releaseLeaseForContinuationSafely(
+            AssetIndexJob job, Duration deferDelay, long deadlineNanos, LongSupplier clock) {
         try {
             jobStore.releaseLeaseForContinuation(
-                    job.jobId(), job.fenceToken(), job.leaseOwner(), deadlineNanos, clock);
+                    job.jobId(), job.fenceToken(), job.leaseOwner(), deferDelay, deadlineNanos, clock);
         } catch (RuntimeException failure) {
             if (!DbDeadlineSupport.isBudgetExhaustion(failure, deadlineNanos, clock)) {
                 throw failure;
@@ -414,17 +436,17 @@ public class AssetIndexWorker implements SmartLifecycle {
      * 배치 실행 중에는 lease heartbeat를 주기적으로 갱신해 장시간 스캔 배치의 조기 takeover를 막는다.
      */
     public BatchStepResult executeSingleBatch(AssetIndexJob current, int requestedBatchSize) {
-        return executeSingleBatchBounded(current, requestedBatchSize, Long.MAX_VALUE, Long.MAX_VALUE, null);
+        return executeSingleBatchBounded(current, requestedBatchSize, Long.MAX_VALUE, Long.MAX_VALUE, Duration.ZERO, null);
     }
 
     public BatchStepResult executeSingleBatch(
             AssetIndexJob current, int requestedBatchSize, Duration callTimeoutOverride) {
         if (callTimeoutOverride == null) {
-            return executeSingleBatchBounded(current, requestedBatchSize, Long.MAX_VALUE, Long.MAX_VALUE, null);
+            return executeSingleBatchBounded(current, requestedBatchSize, Long.MAX_VALUE, Long.MAX_VALUE, Duration.ZERO, null);
         }
         LongSupplier clock = System::nanoTime;
         long workDeadlineNanos = clock.getAsLong() + Math.max(1_000_000L, callTimeoutOverride.toNanos());
-        return executeSingleBatchBounded(current, requestedBatchSize, workDeadlineNanos, Long.MAX_VALUE, clock);
+        return executeSingleBatchBounded(current, requestedBatchSize, workDeadlineNanos, Long.MAX_VALUE, Duration.ZERO, clock);
     }
 
     BatchStepResult executeSingleBatchBounded(
@@ -432,6 +454,7 @@ public class AssetIndexWorker implements SmartLifecycle {
             int requestedBatchSize,
             long workDeadlineNanos,
             long dbDeadlineNanos,
+            Duration budgetDeferDelay,
             LongSupplier nanoTimeSupplier) {
         BrainIndexClient client = brainIndexClientProvider.getIfAvailable();
         if (client == null) {
@@ -454,7 +477,7 @@ public class AssetIndexWorker implements SmartLifecycle {
                     : grantProvider.resolveGrantFor(current);
         } catch (RuntimeException e) {
             if (boundedWork && DbDeadlineSupport.isBudgetExhaustion(e, workDeadlineNanos, clock)) {
-                releaseLeaseForContinuationSafely(current, dbDeadlineNanos, clock);
+                releaseLeaseForContinuationSafely(current, budgetDeferDelay, dbDeadlineNanos, clock);
                 log.info("[AssetIndexWorker] 유지보수 예산 소진(grant 단계)으로 재시도 소모 없이 이월 - jobId: {}",
                         current.jobId());
                 return new BatchStepResult(null, effectiveBatchSize, false, true);
@@ -490,7 +513,7 @@ public class AssetIndexWorker implements SmartLifecycle {
         if (boundedWork) {
             long remWorkNanos = workDeadlineNanos - clock.getAsLong();
             if (remWorkNanos <= 0L) {
-                releaseLeaseForContinuationSafely(current, dbDeadlineNanos, clock);
+                releaseLeaseForContinuationSafely(current, budgetDeferDelay, dbDeadlineNanos, clock);
                 log.info("[AssetIndexWorker] grant 발급 후 남은 작업 예산 부족으로 이월 - jobId: {}", current.jobId());
                 return new BatchStepResult(null, effectiveBatchSize, false, true);
             }
@@ -547,10 +570,10 @@ public class AssetIndexWorker implements SmartLifecycle {
             if (boundedWork
                     && e.kind() == BrainIndexCallException.Kind.TIMEOUT
                     && callTimeoutOverride.compareTo(properties.batchTimeout()) < 0) {
-                // 로컬 유지보수 예산 단축에 의한 마감: Brain 장애가 아니므로 retry 횟수를 소모하지 않고 lease를 반납한다.
-                releaseLeaseForContinuationSafely(current, dbDeadlineNanos, clock);
-                log.info("[AssetIndexWorker] 유지보수 예산 마감(timeout={})으로 재시도 소모 없이 이월 - jobId: {}, pages: {}..{}",
-                        callTimeoutOverride, current.jobId(), startPage, endPage);
+                // 로컬 유지보수 예산 단축에 의한 마감: Brain 장애가 아니므로 retry 횟수를 소모하지 않고 deferDelay로 이월한다.
+                releaseLeaseForContinuationSafely(current, budgetDeferDelay, dbDeadlineNanos, clock);
+                log.info("[AssetIndexWorker] 유지보수 예산 마감(timeout={})으로 재시도 소모 없이 이월(defer={}) - jobId: {}, pages: {}..{}",
+                        callTimeoutOverride, budgetDeferDelay, current.jobId(), startPage, endPage);
                 return new BatchStepResult(null, effectiveBatchSize, false, true);
             }
             handleCallException(current, e, dbDeadlineNanos, clock);

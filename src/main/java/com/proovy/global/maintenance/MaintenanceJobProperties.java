@@ -29,14 +29,34 @@ public class MaintenanceJobProperties {
     /** Note Asset PDF 색인 배치 1회 실행당 최대 배치 처리 수(zero-scale 영속 폴백). */
     private int assetIndexMaxBatches = 4;
 
-    /** Note Asset PDF 색인 배치 단계 시간 예산(ms). Brain 90s 기본/120s 상한 배치 1건 이상 + 커밋 여유. */
-    private long assetIndexTimeBudgetMs = 135_000L;
+    /** Note Asset PDF 색인 배치 단계 시간 예산(ms). Brain 90s 기본/120s 상한 + cold/auth/grant + 커밋 여유. */
+    private long assetIndexTimeBudgetMs = 150_000L;
 
     /** 새 색인 배치를 시작하기 위한 최소 잔여 예산(ms). 미만이면 재시도 횟수 소모 없이 이월한다. */
-    private long assetIndexMinBatchStartBudgetMs = 125_000L;
+    private long assetIndexMinBatchStartBudgetMs = 145_000L;
 
     /** Brain 배치 응답 직후 DB 진행 기록·lease 반납을 위해 단계 마감 전 유보하는 시간(ms). */
     private long assetIndexCommitReserveMs = 5_000L;
+
+    /** 유지보수 예산 마감으로 이월된 색인 job의 라운드로빈 지연 시간(ms). 후속 job 굶주림을 방지한다. */
+    private long assetIndexBudgetDeferDelayMs = 60_000L;
+
+    /** 색인 단계 예산 불변식을 검증한다(최소 시작 예산 <= 단계 예산, 커밋 유보 < 최소 시작 예산). */
+    public void validateAssetIndexBudgets() {
+        if (assetIndexMinBatchStartBudgetMs > 0L && assetIndexTimeBudgetMs < assetIndexMinBatchStartBudgetMs) {
+            throw new IllegalArgumentException(
+                    "proovy.maintenance.job.asset-index-time-budget-ms (" + assetIndexTimeBudgetMs
+                            + ") must be >= asset-index-min-batch-start-budget-ms (" + assetIndexMinBatchStartBudgetMs + ")");
+        }
+        if (assetIndexMinBatchStartBudgetMs > 0L && assetIndexCommitReserveMs >= assetIndexMinBatchStartBudgetMs) {
+            throw new IllegalArgumentException(
+                    "proovy.maintenance.job.asset-index-commit-reserve-ms (" + assetIndexCommitReserveMs
+                            + ") must be < asset-index-min-batch-start-budget-ms (" + assetIndexMinBatchStartBudgetMs + ")");
+        }
+        if (assetIndexBudgetDeferDelayMs < 0L) {
+            throw new IllegalArgumentException("proovy.maintenance.job.asset-index-budget-defer-delay-ms must be >= 0");
+        }
+    }
 
     /** 스토리지 하위 정리(만료 PENDING·FAILED·staging·outbox) 배치당 최대 행 수. */
     private int storageBatchSize = 100;

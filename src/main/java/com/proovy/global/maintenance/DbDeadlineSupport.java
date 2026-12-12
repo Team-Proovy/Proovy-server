@@ -26,6 +26,10 @@ public final class DbDeadlineSupport {
         }
     }
 
+    public static DeadlineExceededException deadlineExceeded() {
+        return new DeadlineExceededException();
+    }
+
     private DbDeadlineSupport() {
     }
 
