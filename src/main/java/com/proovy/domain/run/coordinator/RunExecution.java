@@ -36,6 +36,7 @@ import org.springframework.dao.RecoverableDataAccessException;
 import org.springframework.dao.TransientDataAccessException;
 import org.springframework.transaction.CannotCreateTransactionException;
 import reactor.core.publisher.Mono;
+import reactor.core.publisher.Signal;
 import reactor.core.publisher.Sinks;
 
 /**
@@ -289,14 +290,31 @@ final class RunExecution implements Runnable {
     /**
      * stream 하나를 끝까지 소비한다. terminal을 처리하면 그 결과, 멈추면 STOPPED, stream이 쓸모없어지면 OBSOLETE.
      * transport 실패는 {@link BrainCallException}으로 던진다(terminal 없는 종료 포함).
+     *
+     * <p>Reactor {@code Flux.toStream(prefetch)}의 {@code BlockingIterable}은 내부 큐에 남은 {@code onNext}보다
+     * {@code onError}를 먼저 던질 수 있어, {@code activity.canceled} 직후 EOF({@code STREAM_ENDED_WITHOUT_TERMINAL})가
+     * 도착할 때 마지막 Activity가 유실될 수 있다. {@link reactor.core.publisher.Flux#materialize()}로 신호 순서를
+     * FIFO로 고정해 앞선 Activity를 모두 영속 반영한 뒤에만 EOF/오류를 전파한다.
      */
-    private Result consume(InternalRunRequest request) {
-        try (Stream<SourceEvent> stream = deps.brain().stream(request)
+    Result consume(InternalRunRequest request) {
+        try (Stream<Signal<SourceEvent>> stream = deps.brain().stream(request)
                 .takeUntilOther(stopSink.asMono())
+                .materialize()
                 .toStream(STREAM_PREFETCH)) {
-            Iterator<SourceEvent> events = stream.iterator();
-            while (events.hasNext()) {
-                SourceEvent event = events.next();
+            Iterator<Signal<SourceEvent>> signals = stream.iterator();
+            while (signals.hasNext()) {
+                Signal<SourceEvent> signal = signals.next();
+                if (signal.isOnError()) {
+                    Throwable error = signal.getThrowable();
+                    if (error instanceof RuntimeException runtime) {
+                        throw runtime;
+                    }
+                    throw new IllegalStateException("unexpected brain stream error", error);
+                }
+                if (!signal.isOnNext()) {
+                    continue;
+                }
+                SourceEvent event = signal.get();
                 brainSeen = true;
                 if (retrying) {
                     retrying = false;
