@@ -568,8 +568,9 @@ public class AssetIndexWorker implements SmartLifecycle {
                 return new BatchStepResult(null, effectiveBatchSize, true);
             }
             if (boundedWork
-                    && e.kind() == BrainIndexCallException.Kind.TIMEOUT
-                    && callTimeoutOverride.compareTo(properties.batchTimeout()) < 0) {
+                    && (e.kind() == BrainIndexCallException.Kind.CALLER_BUDGET_EXCEEDED
+                        || (e.kind() == BrainIndexCallException.Kind.TIMEOUT
+                            && callTimeoutOverride.compareTo(properties.batchTimeout()) < 0))) {
                 // 로컬 유지보수 예산 단축에 의한 마감: Brain 장애가 아니므로 retry 횟수를 소모하지 않고 deferDelay로 이월한다.
                 releaseLeaseForContinuationSafely(current, budgetDeferDelay, dbDeadlineNanos, clock);
                 log.info("[AssetIndexWorker] 유지보수 예산 마감(timeout={})으로 재시도 소모 없이 이월(defer={}) - jobId: {}, pages: {}..{}",

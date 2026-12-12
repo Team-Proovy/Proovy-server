@@ -99,9 +99,10 @@ public class HttpBrainIndexClient implements BrainIndexClient {
     @Override
     public BrainIndexWire.BatchResponse indexBatch(BrainIndexWire.BatchRequest request, Duration timeoutOverride) {
         Objects.requireNonNull(request, "request");
+        boolean callerBounded = isCallerBounded(batchTimeout, timeoutOverride);
         Duration effectiveTimeout = clampTimeout(batchTimeout, timeoutOverride);
         BrainIndexWire.BatchResponse response = postJson(
-                BATCHES_PATH, request, BrainIndexWire.BatchResponse.class, effectiveTimeout);
+                BATCHES_PATH, request, BrainIndexWire.BatchResponse.class, effectiveTimeout, callerBounded);
         validateBatchResponse(request, response);
         return response;
     }
@@ -114,11 +115,20 @@ public class HttpBrainIndexClient implements BrainIndexClient {
     @Override
     public BrainIndexWire.RevokeResponse revoke(BrainIndexWire.RevokeRequest request, Duration timeoutOverride) {
         Objects.requireNonNull(request, "request");
+        boolean callerBounded = isCallerBounded(requestTimeout, timeoutOverride);
         Duration effectiveTimeout = clampTimeout(requestTimeout, timeoutOverride);
         BrainIndexWire.RevokeResponse response = postJson(
-                REVOKE_PATH, request, BrainIndexWire.RevokeResponse.class, effectiveTimeout);
+                REVOKE_PATH, request, BrainIndexWire.RevokeResponse.class, effectiveTimeout, callerBounded);
         validateRevokeResponse(request, response);
         return response;
+    }
+
+    private static boolean isCallerBounded(Duration configured, Duration override) {
+        if (override == null) {
+            return false;
+        }
+        Duration bounded = override.isNegative() || override.isZero() ? Duration.ofMillis(1) : override;
+        return bounded.compareTo(configured) < 0;
     }
 
     private static Duration clampTimeout(Duration configured, Duration override) {
@@ -203,7 +213,7 @@ public class HttpBrainIndexClient implements BrainIndexClient {
         }
     }
 
-    private <T> T postJson(String path, Object payload, Class<T> responseType, Duration timeout) {
+    private <T> T postJson(String path, Object payload, Class<T> responseType, Duration timeout, boolean callerBounded) {
         byte[] body;
         try {
             body = MAPPER.writeValueAsBytes(payload);
@@ -214,12 +224,15 @@ public class HttpBrainIndexClient implements BrainIndexClient {
                 ? Duration.ofMillis(1)
                 : timeout;
         long deadlineNanos = System.nanoTime() + effectiveTotal.toNanos();
+        BrainIndexCallException.Kind timeoutKind = callerBounded
+                ? BrainIndexCallException.Kind.CALLER_BUDGET_EXCEEDED
+                : BrainIndexCallException.Kind.TIMEOUT;
         try {
             return bearer()
                     .flatMap(token -> {
                         long remainingNanos = deadlineNanos - System.nanoTime();
                         if (remainingNanos <= 0L) {
-                            return Mono.error(BrainIndexCallException.of(BrainIndexCallException.Kind.TIMEOUT));
+                            return Mono.error(BrainIndexCallException.of(timeoutKind));
                         }
                         return webClient.post()
                                 .uri(path)
@@ -231,14 +244,14 @@ public class HttpBrainIndexClient implements BrainIndexClient {
                                 .bodyValue(body)
                                 .exchangeToMono(response -> parseResponse(response, responseType))
                                 .timeout(Duration.ofNanos(Math.max(1_000_000L, remainingNanos)))
-                                .onErrorMap(this::mapError);
+                                .onErrorMap(err -> mapError(err, timeoutKind));
                     })
                     .timeout(effectiveTotal)
                     .block();
         } catch (BrainIndexCallException e) {
             throw e;
         } catch (RuntimeException e) {
-            Throwable mapped = mapError(e);
+            Throwable mapped = mapError(e, timeoutKind);
             if (mapped instanceof BrainIndexCallException bce) {
                 throw bce;
             }
@@ -310,12 +323,12 @@ public class HttpBrainIndexClient implements BrainIndexClient {
         };
     }
 
-    private Throwable mapError(Throwable error) {
+    private Throwable mapError(Throwable error, BrainIndexCallException.Kind timeoutKind) {
         if (error instanceof BrainIndexCallException) {
             return error;
         }
         if (error instanceof TimeoutException || error.getCause() instanceof TimeoutException) {
-            return BrainIndexCallException.of(BrainIndexCallException.Kind.TIMEOUT);
+            return BrainIndexCallException.of(timeoutKind);
         }
         if (error instanceof DataBufferLimitException || error.getCause() instanceof DataBufferLimitException) {
             return BrainIndexCallException.of(BrainIndexCallException.Kind.MALFORMED_RESPONSE);

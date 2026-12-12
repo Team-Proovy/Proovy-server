@@ -2,11 +2,13 @@ package com.proovy.global.config;
 
 import com.google.api.gax.retrying.RetrySettings;
 import com.google.auth.ServiceAccountSigner;
+import com.google.auth.oauth2.GoogleCredentials;
 import com.google.auth.oauth2.ServiceAccountCredentials;
 import com.google.cloud.NoCredentials;
 import com.google.cloud.http.HttpTransportOptions;
 import com.google.cloud.storage.Storage;
 import com.google.cloud.storage.StorageOptions;
+import com.proovy.global.infra.gcs.DeadlineAwareHttpTransport;
 import com.proovy.global.infra.gcs.GcsLocalSigning;
 import java.io.IOException;
 import java.net.URI;
@@ -70,9 +72,12 @@ public class GcsConfig {
         }
 
         // Cloud Run에서는 연결된 서비스 계정의 ADC(Application Default Credentials)를 사용한다.
+        // ADC transport에도 DeadlineAwareHttpTransport를 주입해 IAM signBlob 서명 호출이 GcsDeadlineContext를 준수하게 한다.
         String endpoint = properties.endpoint();
         if (endpoint != null && !endpoint.isBlank()) {
             builder.setHost(endpoint);
+        } else {
+            builder.setCredentials(GoogleCredentials.getApplicationDefault(DeadlineAwareHttpTransport::new));
         }
 
         return builder.build().getService();

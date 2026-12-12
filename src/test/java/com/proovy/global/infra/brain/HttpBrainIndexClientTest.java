@@ -267,9 +267,45 @@ class HttpBrainIndexClientTest {
         assertThatThrownBy(() -> client.indexBatch(batchReq, Duration.ofMillis(120)))
                 .isInstanceOf(BrainIndexCallException.class)
                 .extracting(e -> ((BrainIndexCallException) e).kind())
-                .isEqualTo(BrainIndexCallException.Kind.TIMEOUT);
+                .isEqualTo(BrainIndexCallException.Kind.CALLER_BUDGET_EXCEEDED);
 
         assertThatThrownBy(() -> client.revoke(revokeReq, Duration.ofMillis(120)))
+                .isInstanceOf(BrainIndexCallException.class)
+                .extracting(e -> ((BrainIndexCallException) e).kind())
+                .isEqualTo(BrainIndexCallException.Kind.CALLER_BUDGET_EXCEEDED);
+    }
+
+    @Test
+    void configuredRequestTimeoutShorterThanCallerBudgetProducesRemoteTimeout() throws Exception {
+        server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/internal/v1/index/revoke", exchange -> {
+            try {
+                Thread.sleep(600);
+            } catch (InterruptedException ignored) {
+                Thread.currentThread().interrupt();
+            }
+            exchange.sendResponseHeaders(200, -1);
+            exchange.close();
+        });
+        server.start();
+
+        BrainClientProperties shortRequestProps = new BrainClientProperties(
+                URI.create("http://127.0.0.1:" + server.getAddress().getPort()),
+                new BrainClientProperties.Auth(BrainClientProperties.AuthMode.SHARED_TOKEN, null, "test-shared-token"),
+                Duration.ofSeconds(2),
+                Duration.ofMillis(150),
+                Duration.ofSeconds(15),
+                Duration.ofSeconds(15),
+                Duration.ofSeconds(15),
+                Duration.ofSeconds(30),
+                DataSize.ofMegabytes(2));
+        HttpBrainIndexClient client = new HttpBrainIndexClient(
+                shortRequestProps, new SharedTokenCredentials("test-shared-token"), Duration.ofSeconds(5));
+        BrainIndexWire.RevokeRequest revokeReq = new BrainIndexWire.RevokeRequest(
+                BrainIndexWire.CONTRACT_VERSION, "10", "20", null, "asset_deleted");
+
+        // Configured requestTimeout (150ms) is shorter than caller stage budget (2000ms) -> real remote TIMEOUT.
+        assertThatThrownBy(() -> client.revoke(revokeReq, Duration.ofSeconds(2)))
                 .isInstanceOf(BrainIndexCallException.class)
                 .extracting(e -> ((BrainIndexCallException) e).kind())
                 .isEqualTo(BrainIndexCallException.Kind.TIMEOUT);
@@ -331,7 +367,7 @@ class HttpBrainIndexClientTest {
         assertThatThrownBy(() -> slowAuthClient.indexBatch(batchReq, Duration.ofMillis(150)))
                 .isInstanceOf(BrainIndexCallException.class)
                 .extracting(e -> ((BrainIndexCallException) e).kind())
-                .isEqualTo(BrainIndexCallException.Kind.TIMEOUT);
+                .isEqualTo(BrainIndexCallException.Kind.CALLER_BUDGET_EXCEEDED);
         long elapsedAuthBatchMs = java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - t0);
         assertThat(elapsedAuthBatchMs).isLessThan(550L);
 
@@ -339,7 +375,7 @@ class HttpBrainIndexClientTest {
         assertThatThrownBy(() -> slowAuthClient.revoke(revokeReq, Duration.ofMillis(150)))
                 .isInstanceOf(BrainIndexCallException.class)
                 .extracting(e -> ((BrainIndexCallException) e).kind())
-                .isEqualTo(BrainIndexCallException.Kind.TIMEOUT);
+                .isEqualTo(BrainIndexCallException.Kind.CALLER_BUDGET_EXCEEDED);
         long elapsedAuthRevokeMs = java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - t1);
         assertThat(elapsedAuthRevokeMs).isLessThan(550L);
 
@@ -358,7 +394,7 @@ class HttpBrainIndexClientTest {
         assertThatThrownBy(() -> sharedBudgetClient.indexBatch(batchReq, Duration.ofMillis(220)))
                 .isInstanceOf(BrainIndexCallException.class)
                 .extracting(e -> ((BrainIndexCallException) e).kind())
-                .isEqualTo(BrainIndexCallException.Kind.TIMEOUT);
+                .isEqualTo(BrainIndexCallException.Kind.CALLER_BUDGET_EXCEEDED);
         long elapsedCombinedMs = java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - t2);
         assertThat(elapsedCombinedMs).isLessThan(450L);
     }

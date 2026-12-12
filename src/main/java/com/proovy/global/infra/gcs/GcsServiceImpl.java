@@ -1,6 +1,9 @@
 package com.proovy.global.infra.gcs;
 
 import com.google.api.gax.retrying.RetrySettings;
+import com.google.auth.Credentials;
+import com.google.auth.oauth2.ComputeEngineCredentials;
+import com.google.auth.oauth2.ImpersonatedCredentials;
 import com.google.cloud.ReadChannel;
 import com.google.cloud.http.HttpTransportOptions;
 import com.google.cloud.storage.*;
@@ -22,12 +25,14 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
-import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Collectors;
 
 @Slf4j
@@ -52,6 +57,8 @@ public class GcsServiceImpl implements GcsService {
     }
 
     private static final long MAX_SCOPED_RPC_TIMEOUT_MS = 30_000L;
+    private static final int MAX_CONCURRENT_BOUNDED_SIGNS = 4;
+    private static final Semaphore BOUNDED_SIGN_PERMITS = new Semaphore(MAX_CONCURRENT_BOUNDED_SIGNS);
     private static final ExecutorService BOUNDED_SIGN_EXECUTOR = Executors.newVirtualThreadPerTaskExecutor();
 
     /**
@@ -87,11 +94,28 @@ public class GcsServiceImpl implements GcsService {
                 .setRetryDelayMultiplier(1.0)
                 .setMaxAttempts(timeoutMs < 500 ? 1 : 2)
                 .build();
-        return baseOptions.toBuilder()
+        StorageOptions.Builder builder = baseOptions.toBuilder()
                 .setTransportOptions(transportOptions)
-                .setRetrySettings(retrySettings)
-                .build()
-                .getService();
+                .setRetrySettings(retrySettings);
+        Credentials boundedCreds = bindDeadlineTransport(baseOptions.getCredentials());
+        if (boundedCreds != null) {
+            builder.setCredentials(boundedCreds);
+        }
+        return builder.build().getService();
+    }
+
+    public static Credentials bindDeadlineTransport(Credentials credentials) {
+        if (credentials instanceof ComputeEngineCredentials cec) {
+            return cec.toBuilder()
+                    .setHttpTransportFactory(DeadlineAwareHttpTransport::new)
+                    .build();
+        }
+        if (credentials instanceof ImpersonatedCredentials ic) {
+            return ic.toBuilder()
+                    .setHttpTransportFactory(DeadlineAwareHttpTransport::new)
+                    .build();
+        }
+        return credentials;
     }
 
     @Override
@@ -488,42 +512,115 @@ public class GcsServiceImpl implements GcsService {
         } catch (BusinessException e) {
             throw e;
         } catch (IllegalStateException | StorageException e) {
+            if (GcsDeadlineContext.isExpired()) {
+                throw DbDeadlineSupport.deadlineExceeded();
+            }
             log.error("[GCS] Read Signed URL 생성 실패: {}, message={}", gcsKey, e.getMessage(), e);
             throw new BusinessException(ErrorCode.COMMON500);
         }
     }
 
     private URL signUrlBounded(BlobInfo blobInfo, int durationMinutes, List<Storage.SignUrlOption> extraOptions) {
-        Long remainingMs = GcsDeadlineContext.requireRemainingBudgetMsOrNull();
-        if (remainingMs == null) {
+        Long initialRemainingNanos = GcsDeadlineContext.remainingNanosOrNull();
+        if (initialRemainingNanos == null) {
             return signUrl(storage, blobInfo, durationMinutes, extraOptions);
         }
-        Long remainingNanos = GcsDeadlineContext.remainingNanosOrNull();
-        long childDeadlineNanos = System.nanoTime() + Math.max(1_000_000L, remainingNanos != null ? remainingNanos : TimeUnit.MILLISECONDS.toNanos(remainingMs));
+        if (initialRemainingNanos <= 0L) {
+            throw DbDeadlineSupport.deadlineExceeded();
+        }
+        long deadlineNanos = System.nanoTime() + initialRemainingNanos;
         Storage scopedClient = clientForRemainingBudget();
-        CompletableFuture<URL> future = CompletableFuture.supplyAsync(() -> {
-            try (GcsDeadlineContext.Scope ignored = GcsDeadlineContext.scope(childDeadlineNanos, System::nanoTime)) {
-                return signUrl(scopedClient, blobInfo, durationMinutes, extraOptions);
-            }
-        }, BOUNDED_SIGN_EXECUTOR);
+
+        long acquireWaitNanos = deadlineNanos - System.nanoTime();
+        if (acquireWaitNanos <= 0L) {
+            throw DbDeadlineSupport.deadlineExceeded();
+        }
+        boolean acquired;
         try {
-            URL signedUrl = future.get(remainingMs, TimeUnit.MILLISECONDS);
+            acquired = BOUNDED_SIGN_PERMITS.tryAcquire(acquireWaitNanos, TimeUnit.NANOSECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw DbDeadlineSupport.deadlineExceeded();
+        }
+        if (!acquired) {
+            throw DbDeadlineSupport.deadlineExceeded();
+        }
+
+        long preSubmitRemainingNanos = deadlineNanos - System.nanoTime();
+        if (preSubmitRemainingNanos <= 0L) {
+            BOUNDED_SIGN_PERMITS.release();
+            throw DbDeadlineSupport.deadlineExceeded();
+        }
+
+        // Do not call future.cancel(true): cancelling an unstarted FutureTask prevents its finally block
+        // from releasing BOUNDED_SIGN_PERMITS. Instead leave the task scheduled so it checks the absolute
+        // deadline before signing and always releases the permit on actual exit, while interrupting only
+        // an actively executing worker thread.
+        AtomicReference<Thread> runningWorker = new AtomicReference<>();
+        Future<URL> future;
+        try {
+            future = BOUNDED_SIGN_EXECUTOR.submit(() -> {
+                runningWorker.set(Thread.currentThread());
+                try {
+                    if (deadlineNanos - System.nanoTime() <= 0L) {
+                        throw DbDeadlineSupport.deadlineExceeded();
+                    }
+                    try (GcsDeadlineContext.Scope ignored = GcsDeadlineContext.scope(deadlineNanos, System::nanoTime)) {
+                        return signUrl(scopedClient, blobInfo, durationMinutes, extraOptions);
+                    }
+                } finally {
+                    runningWorker.set(null);
+                    Thread.interrupted();
+                    BOUNDED_SIGN_PERMITS.release();
+                }
+            });
+        } catch (RuntimeException submitFailure) {
+            BOUNDED_SIGN_PERMITS.release();
+            throw submitFailure;
+        }
+
+        long waitNanos = deadlineNanos - System.nanoTime();
+        if (waitNanos <= 0L) {
+            Thread active = runningWorker.get();
+            if (active != null) {
+                active.interrupt();
+            }
+            throw DbDeadlineSupport.deadlineExceeded();
+        }
+        try {
+            URL signedUrl = future.get(waitNanos, TimeUnit.NANOSECONDS);
+            if (deadlineNanos - System.nanoTime() <= 0L) {
+                throw DbDeadlineSupport.deadlineExceeded();
+            }
             GcsDeadlineContext.requireRemainingBudgetMsOrNull();
             return signedUrl;
         } catch (TimeoutException e) {
-            future.cancel(true);
+            Thread active = runningWorker.get();
+            if (active != null) {
+                active.interrupt();
+            }
             throw DbDeadlineSupport.deadlineExceeded();
         } catch (InterruptedException e) {
-            future.cancel(true);
+            Thread active = runningWorker.get();
+            if (active != null) {
+                active.interrupt();
+            }
             Thread.currentThread().interrupt();
             throw DbDeadlineSupport.deadlineExceeded();
         } catch (ExecutionException e) {
+            if (deadlineNanos - System.nanoTime() <= 0L || GcsDeadlineContext.isExpired()) {
+                throw DbDeadlineSupport.deadlineExceeded();
+            }
             Throwable cause = e.getCause();
             if (cause instanceof RuntimeException runtime) {
                 throw runtime;
             }
             throw new BusinessException(ErrorCode.COMMON500);
         }
+    }
+
+    static int availableBoundedSignPermitsForTest() {
+        return BOUNDED_SIGN_PERMITS.availablePermits();
     }
 
     private URL signUrl(BlobInfo blobInfo, int durationMinutes, List<Storage.SignUrlOption> extraOptions) {

@@ -1053,12 +1053,32 @@ class AssetIndexCoordinationPostgresTest {
 
     @Test
     void productionSigningHonorsGcsDeadlineContextAndExhaustedRevokeDefersWithoutRemoteFailure() throws Exception {
-        // 1. Real GcsServiceImpl.generatePresignedReadUrl under active GcsDeadlineContext must abort slow Storage.signUrl.
+        // 1a. Production Cloud Run ADC ComputeEngineCredentials transport is bound to DeadlineAwareHttpTransport
+        //     so IAM signBlob RPCs honor GcsDeadlineContext at the network transport layer.
+        com.google.auth.oauth2.ComputeEngineCredentials rawCec = com.google.auth.oauth2.ComputeEngineCredentials.create();
+        com.google.auth.Credentials boundCreds = com.proovy.global.infra.gcs.GcsServiceImpl.bindDeadlineTransport(rawCec);
+        assertThat(boundCreds).isInstanceOf(com.google.auth.oauth2.ComputeEngineCredentials.class);
+        var boundCec = (com.google.auth.oauth2.ComputeEngineCredentials) boundCreds;
+        assertThat(boundCec.toBuilder().getHttpTransportFactory().create())
+                .isInstanceOf(com.proovy.global.infra.gcs.DeadlineAwareHttpTransport.class);
+
+        // 1b. Real GcsServiceImpl.generatePresignedReadUrl under active GcsDeadlineContext must abort AND actually
+        //     interrupt the signing worker thread (not leave an orphaned CompletableFuture supplier running).
+        java.util.concurrent.atomic.AtomicBoolean workerInterrupted = new java.util.concurrent.atomic.AtomicBoolean();
+        java.util.concurrent.CountDownLatch workerExited = new java.util.concurrent.CountDownLatch(1);
         com.google.cloud.storage.Storage slowStorage = org.mockito.Mockito.mock(com.google.cloud.storage.Storage.class);
         when(slowStorage.getOptions()).thenReturn(null);
         when(slowStorage.signUrl(any(), anyLong(), any(), any(com.google.cloud.storage.Storage.SignUrlOption[].class)))
                 .thenAnswer(inv -> {
-                    Thread.sleep(600);
+                    try {
+                        Thread.sleep(2_000);
+                    } catch (InterruptedException ie) {
+                        workerInterrupted.set(true);
+                        Thread.currentThread().interrupt();
+                        throw new IllegalStateException("interrupted", ie);
+                    } finally {
+                        workerExited.countDown();
+                    }
                     return java.net.URI.create("https://storage.googleapis.com/late-url").toURL();
                 });
         var realGcsService = new com.proovy.global.infra.gcs.GcsServiceImpl(
@@ -1071,23 +1091,74 @@ class AssetIndexCoordinationPostgresTest {
         }
         long signElapsedMs = java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - t0);
         assertThat(signElapsedMs).isLessThan(500L);
+        assertThat(workerExited.await(1, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+        assertThat(workerInterrupted.get()).isTrue();
 
-        // 2. Shortened revoke budget TIMEOUT releases lease cleanly without recording a remote failure or attempt_count++.
-        long outboxId = revokeOutboxStore.enqueueInCurrentTx(ALICE_NOTE, 99888L, null, "asset_deleted");
+        // 1c. SDK wrapping an IAM timeout into StorageException once the deadline has expired maps to
+        //     typed DeadlineExceededException (fault-free deferral) and never leaks a signing permit.
+        com.google.cloud.storage.Storage wrappedTimeoutStorage =
+                org.mockito.Mockito.mock(com.google.cloud.storage.Storage.class);
+        when(wrappedTimeoutStorage.getOptions()).thenReturn(null);
+        when(wrappedTimeoutStorage.signUrl(any(), anyLong(), any(),
+                any(com.google.cloud.storage.Storage.SignUrlOption[].class)))
+                .thenAnswer(inv -> {
+                    Thread.sleep(160);
+                    throw new com.google.cloud.storage.StorageException(
+                            0, "IAM signBlob timed out", new java.net.SocketTimeoutException("deadline"));
+                });
+        var wrappedTimeoutGcs = new com.proovy.global.infra.gcs.GcsServiceImpl(
+                wrappedTimeoutStorage, "proovy-test-bucket", "", com.proovy.global.infra.gcs.GcsLocalSigning.disabled());
+        try (var ignored = com.proovy.global.infra.gcs.GcsDeadlineContext.scopeBudgetMs(120L)) {
+            assertThatThrownBy(() -> wrappedTimeoutGcs.generatePresignedReadUrl("users/1/wrapped.pdf", 5))
+                    .isInstanceOf(com.proovy.global.maintenance.DbDeadlineSupport.DeadlineExceededException.class);
+        }
+        // Subsequent bounded signing still acquires a permit (no leaked permits across timeouts).
+        com.google.cloud.storage.Storage fastStorage = org.mockito.Mockito.mock(com.google.cloud.storage.Storage.class);
+        when(fastStorage.getOptions()).thenReturn(null);
+        when(fastStorage.signUrl(any(), anyLong(), any(), any(com.google.cloud.storage.Storage.SignUrlOption[].class)))
+                .thenReturn(java.net.URI.create("https://storage.googleapis.com/ok-url").toURL());
+        var fastGcs = new com.proovy.global.infra.gcs.GcsServiceImpl(
+                fastStorage, "proovy-test-bucket", "", com.proovy.global.infra.gcs.GcsLocalSigning.disabled());
+        for (int i = 0; i < 6; i++) {
+            try (var ignored = com.proovy.global.infra.gcs.GcsDeadlineContext.scopeBudgetMs(1_000L)) {
+                assertThat(fastGcs.generatePresignedReadUrl("users/1/ok.pdf", 5))
+                        .isEqualTo("https://storage.googleapis.com/ok-url");
+            }
+        }
+
+        // 2a. Configured remote transport TIMEOUT (with stage budget still remaining) increments durable retry/backoff.
+        long remoteTimeoutOutboxId = revokeOutboxStore.enqueueInCurrentTx(ALICE_NOTE, 99887L, null, "asset_deleted");
         org.mockito.Mockito.doThrow(BrainIndexCallException.of(BrainIndexCallException.Kind.TIMEOUT))
                 .when(brainIndexClient).revoke(any(), any());
 
-        var revokeRes = coordinationService.drainDueRevokesBounded(5, 500L, System::nanoTime);
+        var remoteTimeoutRes = coordinationService.drainDueRevokesBounded(5, 10_000L, System::nanoTime);
+        assertThat(remoteTimeoutRes.completed()).isZero();
+        assertThat(remoteTimeoutRes.deferred()).isFalse();
+
+        var remoteRow = jdbc.queryForMap(
+                "SELECT status, attempt_count, lease_owner, last_error FROM asset_index_revoke_outbox WHERE id = ?",
+                remoteTimeoutOutboxId);
+        assertThat(remoteRow.get("status")).isEqualTo("PENDING");
+        assertThat(remoteRow.get("attempt_count")).isEqualTo(1);
+        assertThat(remoteRow.get("lease_owner")).isNull();
+        assertThat(remoteRow.get("last_error")).isEqualTo("TIMEOUT");
+
+        // 2b. Typed CALLER_BUDGET_EXCEEDED releases lease cleanly without recording a remote failure or attempt_count++.
+        long budgetOutboxId = revokeOutboxStore.enqueueInCurrentTx(ALICE_NOTE, 99888L, null, "asset_deleted");
+        org.mockito.Mockito.doThrow(BrainIndexCallException.of(BrainIndexCallException.Kind.CALLER_BUDGET_EXCEEDED))
+                .when(brainIndexClient).revoke(any(), any());
+
+        var revokeRes = coordinationService.drainDueRevokesBounded(5, 10_000L, System::nanoTime);
         assertThat(revokeRes.completed()).isZero();
         assertThat(revokeRes.deferred()).isTrue();
 
-        var row = jdbc.queryForMap(
+        var budgetRow = jdbc.queryForMap(
                 "SELECT status, attempt_count, lease_owner, last_error FROM asset_index_revoke_outbox WHERE id = ?",
-                outboxId);
-        assertThat(row.get("status")).isEqualTo("PENDING");
-        assertThat(row.get("attempt_count")).isEqualTo(0);
-        assertThat(row.get("lease_owner")).isNull();
-        assertThat(row.get("last_error")).isNull();
+                budgetOutboxId);
+        assertThat(budgetRow.get("status")).isEqualTo("PENDING");
+        assertThat(budgetRow.get("attempt_count")).isEqualTo(0);
+        assertThat(budgetRow.get("lease_owner")).isNull();
+        assertThat(budgetRow.get("last_error")).isNull();
     }
 
     @Test
