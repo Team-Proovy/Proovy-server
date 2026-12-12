@@ -1,12 +1,15 @@
 package com.proovy.global.config;
 
+import com.google.api.gax.retrying.RetrySettings;
 import com.google.auth.ServiceAccountSigner;
+import com.google.auth.oauth2.GoogleCredentials;
 import com.google.auth.oauth2.ServiceAccountCredentials;
 import com.google.cloud.NoCredentials;
+import com.google.cloud.http.HttpTransportOptions;
 import com.google.cloud.storage.Storage;
 import com.google.cloud.storage.StorageOptions;
+import com.proovy.global.infra.gcs.DeadlineAwareHttpTransport;
 import com.proovy.global.infra.gcs.GcsLocalSigning;
-import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
@@ -34,10 +37,32 @@ public class GcsConfig {
     private static final Pattern DNS_LABEL = Pattern.compile("^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$");
     private static final Pattern UNSAFE_BUCKET_CHARS = Pattern.compile("[/?#\\s]");
 
+    private static final int DEFAULT_CONNECT_TIMEOUT_MS = 10_000;
+    private static final int DEFAULT_READ_TIMEOUT_MS = 30_000;
+    private static final int DEFAULT_MAX_RETRY_ATTEMPTS = 3;
+
     @Bean
     public Storage gcsStorage(GcsProperties properties) throws IOException {
+        // Public transfers use the SDK transport's socket inactivity timeout.
+        HttpTransportOptions transportOptions = HttpTransportOptions.newBuilder()
+                .setConnectTimeout(DEFAULT_CONNECT_TIMEOUT_MS)
+                .setReadTimeout(DEFAULT_READ_TIMEOUT_MS)
+                .build();
+        RetrySettings retrySettings = RetrySettings.newBuilder()
+                .setTotalTimeout(org.threeten.bp.Duration.ofMillis(DEFAULT_READ_TIMEOUT_MS))
+                .setInitialRpcTimeout(org.threeten.bp.Duration.ofMillis(DEFAULT_CONNECT_TIMEOUT_MS))
+                .setMaxRpcTimeout(org.threeten.bp.Duration.ofMillis(DEFAULT_READ_TIMEOUT_MS))
+                .setRpcTimeoutMultiplier(1.5)
+                .setInitialRetryDelay(org.threeten.bp.Duration.ofMillis(200L))
+                .setMaxRetryDelay(org.threeten.bp.Duration.ofMillis(1_000L))
+                .setRetryDelayMultiplier(2.0)
+                .setMaxAttempts(DEFAULT_MAX_RETRY_ATTEMPTS)
+                .build();
+
         StorageOptions.Builder builder = StorageOptions.newBuilder()
-                .setProjectId(properties.projectId());
+                .setProjectId(properties.projectId())
+                .setTransportOptions(transportOptions)
+                .setRetrySettings(retrySettings);
 
         if (properties.localEmulator().enabled()) {
             validateLocalEmulatorConfig(properties);
@@ -46,19 +71,13 @@ public class GcsConfig {
             return builder.build().getService();
         }
 
-        String credentialsJson = properties.credentialsJson();
-        if (credentialsJson != null && !credentialsJson.isBlank()) {
-            ServiceAccountCredentials credentials = ServiceAccountCredentials
-                    .fromStream(new ByteArrayInputStream(
-                            credentialsJson.getBytes(StandardCharsets.UTF_8)));
-            builder.setCredentials(credentials);
-        }
-        // credentialsJson 미설정 시 ADC(Application Default Credentials) 사용
-        // Cloud Run에서는 서비스 계정이 자동 적용됨
-
+        // Cloud Run에서는 연결된 서비스 계정의 ADC(Application Default Credentials)를 사용한다.
+        // ADC transport에도 DeadlineAwareHttpTransport를 주입해 IAM signBlob 서명 호출이 GcsDeadlineContext를 준수하게 한다.
         String endpoint = properties.endpoint();
         if (endpoint != null && !endpoint.isBlank()) {
             builder.setHost(endpoint);
+        } else {
+            builder.setCredentials(GoogleCredentials.getApplicationDefault(DeadlineAwareHttpTransport::new));
         }
 
         return builder.build().getService();
@@ -80,10 +99,6 @@ public class GcsConfig {
     }
 
     static String validateLocalEmulatorConfig(GcsProperties properties) {
-        if (properties.credentialsJson() != null && !properties.credentialsJson().isBlank()) {
-            throw new IllegalStateException(
-                    "gcs.credentials-json must not be set when gcs.local-emulator.enabled=true");
-        }
         String endpoint = properties.endpoint();
         if (endpoint == null || endpoint.isBlank()) {
             throw new IllegalStateException(

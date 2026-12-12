@@ -6,6 +6,7 @@ import com.proovy.domain.asset.entity.AssetStatus;
 import com.proovy.domain.asset.repository.AssetRepository;
 import com.proovy.domain.run.snapshot.RunSnapshotProperties;
 import com.proovy.global.exception.BusinessException;
+import com.proovy.global.maintenance.DbDeadlineSupport;
 import com.proovy.global.response.ErrorCode;
 import jakarta.persistence.EntityManager;
 import jakarta.persistence.PersistenceContext;
@@ -16,6 +17,7 @@ import java.time.Instant;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.function.LongSupplier;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -136,6 +138,38 @@ public class TurnAttachmentStagingService {
     }
 
     /**
+     * 사전 커밋 wake 예약 전(큐 호출 전) 읽기 전용 첨부 귀속 가능 여부 검사.
+     * {@link #bindToRun}과 동일한 소유자·노트·미귀속·미만료·ACTIVE TURN_ATTACHMENT 조건을 검사해 부적격 요청의 큐 생성을 막는다.
+     */
+    public void requireBindableReadOnly(long userId, long noteId, List<UUID> attachmentIds) {
+        if (attachmentIds == null || attachmentIds.isEmpty()) {
+            return;
+        }
+        for (UUID attachmentId : attachmentIds) {
+            Boolean bindable = jdbc.queryForObject("""
+                    SELECT EXISTS (
+                        SELECT 1
+                        FROM turn_attachment_staging s
+                        JOIN assets a ON s.asset_id = a.id
+                        WHERE s.attachment_id = ?
+                          AND s.user_id = ?
+                          AND s.note_id = ?
+                          AND s.bound_run_id IS NULL
+                          AND s.bound_at IS NULL
+                          AND s.expires_at > clock_timestamp()
+                          AND a.user_id = ?
+                          AND a.note_id = ?
+                          AND a.status = 'ACTIVE'
+                          AND a.purpose = 'TURN_ATTACHMENT'
+                    )
+                    """, Boolean.class, attachmentId, userId, noteId, userId, noteId);
+            if (!Boolean.TRUE.equals(bindable)) {
+                throw new BusinessException(ErrorCode.RUN4221);
+            }
+        }
+    }
+
+    /**
      * 같은 접수 트랜잭션 안에서 미귀속·미만료 {@code TURN_ATTACHMENT}들을 현재 run/userMessage에 원자적으로 귀속시킨다.
      */
     public void bindToRun(
@@ -208,13 +242,74 @@ public class TurnAttachmentStagingService {
         }
     }
 
+    public record ExpiredCleanupResult(int cleaned, boolean deferred) {
+    }
+
     /**
      * 24시간 TTL이 지난 미귀속 {@code turn_attachment_staging}을 Note 잠금으로 직렬화해 정리하고
      * 자산 삭제와 영속 cleanup outbox 등록을 한 트랜잭션에서 수행한다. 이미 귀속된 건은 제외한다.
      */
     public int cleanupExpiredUnboundAttachments(StorageCleanupOutboxService outboxService) {
+        return cleanupExpiredUnboundAttachmentsBounded(
+                outboxService, CLEANUP_BATCH_SIZE, Long.MAX_VALUE, null).cleaned();
+    }
+
+    public ExpiredCleanupResult cleanupExpiredUnboundAttachmentsBounded(
+            StorageCleanupOutboxService outboxService,
+            int batchSize,
+            long deadlineNanos,
+            LongSupplier nanoTimeSupplier) {
+        int boundedBatch = Math.max(1, batchSize);
+        if (DbDeadlineSupport.isExpired(deadlineNanos, nanoTimeSupplier)) {
+            return new ExpiredCleanupResult(0, true);
+        }
         Timestamp cutoff = Timestamp.from(clock.instant());
-        List<ExpiredCandidate> candidates = jdbc.query("""
+        TransactionTemplate template = new TransactionTemplate(transactionManager);
+        template.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+        List<ExpiredCandidate> candidates;
+        try {
+            candidates = DbDeadlineSupport.isBounded(deadlineNanos)
+                    ? template.execute(status -> {
+                        applyCleanupDeadline(deadlineNanos, nanoTimeSupplier);
+                        return findExpiredCandidates(cutoff, boundedBatch + 1);
+                    })
+                    : findExpiredCandidates(cutoff, boundedBatch + 1);
+        } catch (RuntimeException failure) {
+            if (DbDeadlineSupport.isBudgetExhaustion(failure, deadlineNanos, nanoTimeSupplier)) {
+                return new ExpiredCleanupResult(0, true);
+            }
+            throw failure;
+        }
+        if (candidates.isEmpty()) {
+            return new ExpiredCleanupResult(0, false);
+        }
+        boolean hasMore = candidates.size() > boundedBatch;
+        List<ExpiredCandidate> slice = hasMore ? candidates.subList(0, boundedBatch) : candidates;
+        int cleaned = 0;
+        boolean deferred = hasMore;
+        for (ExpiredCandidate candidate : slice) {
+            if (DbDeadlineSupport.isExpired(deadlineNanos, nanoTimeSupplier)) {
+                deferred = true;
+                break;
+            }
+            try {
+                if (cleanupOneExpiredCandidate(candidate, cutoff, outboxService, template, deadlineNanos, nanoTimeSupplier)) {
+                    cleaned++;
+                }
+            } catch (RuntimeException e) {
+                if (DbDeadlineSupport.isBudgetExhaustion(e, deadlineNanos, nanoTimeSupplier)) {
+                    deferred = true;
+                    break;
+                }
+                log.warn("[Asset] 만료 미귀속 TURN_ATTACHMENT 정리 실패 - assetId: {}, error: {}",
+                        candidate.assetId(), e.getMessage());
+            }
+        }
+        return new ExpiredCleanupResult(cleaned, deferred || DbDeadlineSupport.isExpired(deadlineNanos, nanoTimeSupplier));
+    }
+
+    private List<ExpiredCandidate> findExpiredCandidates(Timestamp cutoff, int limit) {
+        return jdbc.query("""
                 SELECT attachment_id, asset_id, note_id
                 FROM turn_attachment_staging
                 WHERE bound_run_id IS NULL
@@ -227,30 +322,21 @@ public class TurnAttachmentStagingService {
                         rs.getObject("attachment_id", UUID.class),
                         rs.getLong("asset_id"),
                         rs.getLong("note_id")),
-                cutoff, CLEANUP_BATCH_SIZE);
-        if (candidates.isEmpty()) {
-            return 0;
+                cutoff, limit);
+    }
+
+    private void applyCleanupDeadline(long deadlineNanos, LongSupplier clock) {
+        if (DbDeadlineSupport.isBounded(deadlineNanos)) {
+            DbDeadlineSupport.applyToJdbc(jdbc, deadlineNanos, clock, DbDeadlineSupport.MAX_SINGLE_STATEMENT_TIMEOUT_MS);
         }
-        int cleaned = 0;
-        for (ExpiredCandidate candidate : candidates) {
-            try {
-                if (cleanupOneExpiredCandidate(candidate, cutoff, outboxService)) {
-                    cleaned++;
-                }
-            } catch (Exception e) {
-                log.warn("[Asset] 만료 미귀속 TURN_ATTACHMENT 정리 실패 - assetId: {}, error: {}",
-                        candidate.assetId(), e.getMessage());
-            }
-        }
-        return cleaned;
     }
 
     private boolean cleanupOneExpiredCandidate(
-            ExpiredCandidate candidate, Timestamp cutoff, StorageCleanupOutboxService outboxService) {
-        TransactionTemplate template = new TransactionTemplate(transactionManager);
-        template.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+            ExpiredCandidate candidate, Timestamp cutoff, StorageCleanupOutboxService outboxService,
+            TransactionTemplate template, long deadlineNanos, LongSupplier clock) {
         Boolean deleted = template.execute(status -> {
             // 접수·삭제와 같은 Note 잠금 순서로 직렬화한다.
+            applyCleanupDeadline(deadlineNanos, clock);
             List<Long> locked = jdbc.query(
                     "SELECT note_id FROM notes WHERE note_id = ? FOR NO KEY UPDATE",
                     (rs, rowNum) -> rs.getLong(1),
@@ -258,12 +344,14 @@ public class TurnAttachmentStagingService {
             if (locked.isEmpty()) {
                 return false;
             }
+            applyCleanupDeadline(deadlineNanos, clock);
             Boolean hasDep = jdbc.queryForObject(
                     "SELECT EXISTS (SELECT 1 FROM run_asset_dependencies WHERE asset_id = ?)",
                     Boolean.class, candidate.assetId());
             if (Boolean.TRUE.equals(hasDep)) {
                 return false;
             }
+            applyCleanupDeadline(deadlineNanos, clock);
             List<Long> removedAssetIds = jdbc.query("""
                     DELETE FROM turn_attachment_staging
                     WHERE attachment_id = ?
@@ -280,14 +368,21 @@ public class TurnAttachmentStagingService {
             if (entityManager != null) {
                 entityManager.clear();
             }
+            applyCleanupDeadline(deadlineNanos, clock);
             Optional<Asset> assetOpt = assetRepository.findById(candidate.assetId());
             if (assetOpt.isEmpty()) {
                 return true;
             }
             Asset asset = assetOpt.get();
             List<StorageCleanupOutboxService.CleanupTarget> targets = outboxService.collectTargets(List.of(asset));
+            applyCleanupDeadline(deadlineNanos, clock);
             assetRepository.delete(asset);
-            outboxService.enqueueAndScheduleAfterCommit(targets);
+            if (DbDeadlineSupport.isBounded(deadlineNanos)) {
+                assetRepository.flush();
+                outboxService.enqueueInCurrentTxUntil(targets, deadlineNanos, clock);
+            } else {
+                outboxService.enqueueAndScheduleAfterCommit(targets);
+            }
             return true;
         });
         return Boolean.TRUE.equals(deleted);

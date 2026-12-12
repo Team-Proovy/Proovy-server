@@ -10,6 +10,15 @@ spring:
     username: ${DB_USERNAME:proovy}
     password: ${DB_PASSWORD:proovy123}
     driver-class-name: org.postgresql.Driver
+    hikari:
+      minimum-idle: ${DB_HIKARI_MINIMUM_IDLE:1}
+      maximum-pool-size: ${DB_HIKARI_MAXIMUM_POOL_SIZE:5}
+      connection-timeout: ${DB_HIKARI_CONNECTION_TIMEOUT:1500}
+      validation-timeout: ${DB_HIKARI_VALIDATION_TIMEOUT:1000}
+      data-source-properties:
+        connectTimeout: ${DB_PG_CONNECT_TIMEOUT_SECONDS:2}
+        socketTimeout: ${DB_PG_SOCKET_TIMEOUT_SECONDS:5}
+        cancelSignalTimeout: ${DB_PG_CANCEL_SIGNAL_TIMEOUT_SECONDS:1}
 
   jpa:
     open-in-view: false
@@ -31,12 +40,19 @@ spring:
       password: ${REDIS_PASSWORD:}
       ssl:
         enabled: ${REDIS_SSL_ENABLED:false}
-      timeout: 5000ms
+      timeout: ${REDIS_TIMEOUT:1500ms}
       lettuce:
+        shutdown-timeout: ${REDIS_LETTUCE_SHUTDOWN_TIMEOUT:500ms}
         pool:
           max-active: 8
           max-idle: 8
-          min-idle: 2
+          min-idle: ${REDIS_POOL_MIN_IDLE:0}
+          max-wait: ${REDIS_POOL_MAX_WAIT:1000ms}
+
+  # Cloud Run 10초 SIGTERM 유예 안에 단계별 합계가 8.5s 이하로 끝나도록 정렬한다(S13/Rev 2):
+  # Tomcat graceful(2.5s) + RunCoordinator(3.0s) + RunCancelFinalizer(1.5s) + @Async(1.5s) = 8.5s (+ pool close 1.5s)
+  lifecycle:
+    timeout-per-shutdown-phase: 2500ms
 
   mvc:
     async:
@@ -44,6 +60,10 @@ spring:
       request-timeout: -1
 
   task:
+    execution:
+      shutdown:
+        await-termination: true
+        await-termination-period: 1500ms
     scheduling:
       time-zone: Asia/Seoul
       pool:
@@ -58,6 +78,7 @@ springdoc:
 
 server:
   port: 8080
+  shutdown: graceful
   forward-headers-strategy: framework
 
 # ===============================
@@ -66,9 +87,7 @@ server:
 gcs:
   project-id: ${GCS_PROJECT_ID}
   bucket: ${GCS_BUCKET:proovy-assets-dev}
-  # 서비스 계정 JSON 키 (문자열 전체). 미설정 시 ADC 사용 (Cloud Run 권장)
-  credentials-json: ${GCS_CREDENTIALS_JSON:}
-  # 로컬 GCS 에뮬레이터 endpoint. 미설정 시 실제 GCS 사용
+  # 로컬 GCS 에뮬레이터 endpoint. 미설정 시 실제 GCS(ADC) 사용
   endpoint: ${GCS_ENDPOINT:}
   read-url-ttl-minutes: ${GCS_READ_URL_TTL_MINUTES:15}
   # 로컬 Docker stack 사진 저장 opt-in 전용. 기본 false에서는 운영 GCS/ADC 경로가 그대로 유지된다.
@@ -96,8 +115,9 @@ oauth:
     token-info-uri: https://kapi.kakao.com/v1/user/access_token_info
 
   naver:
-    client-id: ${NAVER_CLIENT_ID}
-    client-secret: ${NAVER_CLIENT_SECRET}
+    enabled: ${OAUTH_NAVER_ENABLED:true}
+    client-id: ${NAVER_CLIENT_ID:}
+    client-secret: ${NAVER_CLIENT_SECRET:}
     # redirectUri는 서버에서 고정 (보안상 Request Body에서 받지 않음)
     redirect-uri: ${NAVER_REDIRECT_URI:http://localhost:5173/oauth/naver/callback}
     # 네이버 API 엔드포인트
@@ -120,9 +140,9 @@ jwt:
 proovy:
   api:
     public-base-url: ${PROOVY_API_BASE_URL:}
-  # 브라우저 CORS 허용 origin. 기본·운영은 서비스 도메인만 허용한다(local profile만 개발 Front origin 추가).
+  # 브라우저 CORS 허용 origin. 기본·운영은 CORS_ALLOWED_ORIGIN 환경 값(미설정 시 https://proovy.ai.kr)만 허용한다(local profile만 개발 Front origin 추가).
   cors:
-    allowed-origin-patterns: https://proovy.ai.kr
+    allowed-origin-patterns: ${CORS_ALLOWED_ORIGIN:https://proovy.ai.kr}
   # Brain 내부 실행 API client (task 1.76). base-url이 비어 있으면 client bean을 만들지 않는다.
   # 인증은 한 모드만: production은 id-token(고정 audience), local/test는 shared-token.
   brain:
@@ -134,6 +154,16 @@ proovy:
   # 브라우저 독립 run coordinator (task 1.83). 켜면 Brain client가 필요하다. 다중 인스턴스에서도
   # DB coordinator lease 보유자 하나만 claim한다. 전역 슬롯은 brain-capacity(인스턴스 × 인스턴스당 상한)를 넘을 수 없다.
   run:
+    dispatch:
+      mode: ${RUN_DISPATCH_MODE:local-poll}
+      queue-path: ${CLOUD_TASKS_RUN_QUEUE_PATH:}
+      worker-target-url: ${RUN_WORKER_TARGET_URL:}
+      worker-audience: ${RUN_WORKER_AUDIENCE:}
+      allowed-service-account-email: ${PROOVY_TASKS_SA_EMAIL:}
+      repair-allowed-service-account-email: ${PROOVY_REPAIR_SA_EMAIL:}
+      auth-mode: ${RUN_WORKER_AUTH_MODE:oidc}
+      shared-token: ${RUN_WORKER_SHARED_TOKEN:}
+      repair-shared-token: ${RUN_WORKER_REPAIR_SHARED_TOKEN:}
     coordinator:
       enabled: ${RUN_COORDINATOR_ENABLED:false}
       max-concurrent-runs: ${RUN_COORDINATOR_MAX_CONCURRENT_RUNS:4}
@@ -196,6 +226,10 @@ spring:
     activate:
       on-profile: prod
 
+  datasource:
+    # Supabase Session Pooler(IPv4) TLS 연결. 인증서 검증이 구성되면 DB_SSL_MODE=verify-full 사용.
+    url: jdbc:postgresql://${DB_HOST:localhost}:${DB_PORT:5432}/${DB_NAME:proovy}?sslmode=${DB_SSL_MODE:require}
+
   jpa:
     hibernate:
       ddl-auto: validate
@@ -204,13 +238,18 @@ spring:
   data:
     redis:
       ssl:
-        enabled: true
+        enabled: ${REDIS_SSL_ENABLED:true}
 
 proovy:
   api:
-    public-base-url: ${PROOVY_API_BASE_URL:https://api.proovy.ai.kr}
+    public-base-url: ${PROOVY_API_BASE_URL:}
   brain:
     auth:
       mode: id-token
   index:
     worker-enabled: ${INDEX_WORKER_ENABLED:true}
+  run:
+    dispatch:
+      auth-mode: oidc
+    coordinator:
+      enabled: ${RUN_COORDINATOR_ENABLED:true}

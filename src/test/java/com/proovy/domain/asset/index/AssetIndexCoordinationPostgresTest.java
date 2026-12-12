@@ -3,6 +3,7 @@ package com.proovy.domain.asset.index;
 import static com.proovy.support.db.ProductRows.ALICE;
 import static com.proovy.support.db.ProductRows.ALICE_NOTE;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
@@ -421,7 +422,7 @@ class AssetIndexCoordinationPostgresTest {
                 java.time.Duration.ofSeconds(30), java.time.Duration.ofSeconds(60),
                 java.time.Duration.ofMillis(100), 5, 3, java.time.Duration.ofSeconds(1),
                 10, java.time.Duration.ofSeconds(1), java.time.Duration.ofSeconds(10),
-                java.time.Duration.ofSeconds(45), java.time.Duration.ofMillis(100));
+                java.time.Duration.ofSeconds(45), java.time.Duration.ofMillis(100), true);
         AssetIndexWorker worker = new AssetIndexWorker(
                 jobStore, grantProvider, coordinationService, brainIndexClientProvider, disabledBatchProps, "worker-revoke-only");
         worker.start();
@@ -538,7 +539,7 @@ class AssetIndexCoordinationPostgresTest {
                 java.time.Duration.ofMillis(1500), java.time.Duration.ofSeconds(30),
                 java.time.Duration.ofSeconds(5), 5, 3, java.time.Duration.ofSeconds(1),
                 10, java.time.Duration.ofSeconds(5), java.time.Duration.ofSeconds(30),
-                java.time.Duration.ofSeconds(30), java.time.Duration.ofSeconds(5));
+                java.time.Duration.ofSeconds(30), java.time.Duration.ofSeconds(5), true);
         AssetIndexWorker worker = new AssetIndexWorker(
                 jobStore, grantProvider, coordinationService, brainIndexClientProvider, shortLeaseProps, "worker-hb");
 
@@ -627,6 +628,574 @@ class AssetIndexCoordinationPostgresTest {
         assertThat(revokeOutboxStore.markCompleted(outboxId, token2)).isTrue();
         assertThat(jdbc.queryForObject("SELECT status FROM asset_index_revoke_outbox WHERE id = ?", String.class, outboxId))
                 .isEqualTo("COMPLETED");
+    }
+
+    @Test
+    void maintenanceFallbackResumesRetriesAndCompletesAtZeroServiceWorkersWithoutBackgroundPoller() throws Exception {
+        // 1. 서비스 워커가 0개인 zero-scale 구간 시뮬레이션: workerEnabled=false, revokeRecoveryEnabled=false
+        AssetDetailResponse pdf = confirmAsset(ALICE, ALICE_NOTE, "zero-scale-fallback.pdf", "application/pdf",
+                AssetPurpose.NOTE_ASSET, createPdf(12));
+        UUID jobId = jdbc.queryForObject(
+                "SELECT job_id FROM asset_index_jobs WHERE asset_id = ?", UUID.class, pdf.getAssetId());
+
+        AssetIndexProperties maintenanceOnlyProps = new AssetIndexProperties(
+                "pdf-index-v1", false, 1, 20, 5,
+                java.time.Duration.ofSeconds(90), java.time.Duration.ofSeconds(180),
+                java.time.Duration.ofSeconds(2), 5, 3, java.time.Duration.ofSeconds(1),
+                10, java.time.Duration.ofSeconds(5), java.time.Duration.ofMinutes(5),
+                java.time.Duration.ofSeconds(45), java.time.Duration.ofSeconds(5),
+                false);
+        AssetIndexWorker maintenanceWorker = new AssetIndexWorker(
+                jobStore, grantProvider, coordinationService, brainIndexClientProvider,
+                maintenanceOnlyProps, "maintenance-job-worker");
+        maintenanceWorker.start();
+        try {
+            // P2 검증: 유지보수 프로파일 설정에서는 백그라운드 배치/revoke 폴러가 절대 기동되지 않는다.
+            assertThat(maintenanceWorker.isRunning()).isFalse();
+            assertThat(maintenanceWorker.isBatchPollingActive()).isFalse();
+            assertThat(maintenanceWorker.isRevokeRecoveryActive()).isFalse();
+
+            // 2. 유지보수 1차 실행(maxBatches=1): 첫 배치(1..5)만 처리하고 펜스 유지 하에 lease를 반납(PENDING)
+            List<BrainIndexWire.BatchRequest> recordedCalls = new java.util.ArrayList<>();
+            doAnswer(inv -> {
+                BrainIndexWire.BatchRequest req = inv.getArgument(0);
+                recordedCalls.add(req);
+                int processed = req.endPage();
+                String status = processed >= req.totalPages() ? "READY" : "INDEXING";
+                return new BrainIndexWire.BatchResponse(
+                        BrainIndexWire.CONTRACT_VERSION, req.jobId(), req.noteId(), req.assetId(), req.sha256(),
+                        req.extractionVersion(), req.startPage(), req.endPage(), req.totalPages(),
+                        "SUCCEEDED", status, processed, processed, processed, 0, 0,
+                        req.endPage() - req.startPage() + 1, List.of());
+            }).when(brainIndexClient).indexBatch(any(), any());
+
+            AssetIndexWorker.BoundedIndexDrainResult pass1 =
+                    maintenanceWorker.drainDueIndexBatchesBounded(1, 30_000L, System::nanoTime);
+            assertThat(pass1.batchesProcessed()).isEqualTo(1);
+            assertThat(pass1.jobsClaimed()).isEqualTo(1);
+            assertThat(pass1.deferred()).isTrue();
+            assertThat(recordedCalls).hasSize(1);
+            assertThat(recordedCalls.get(0).startPage()).isEqualTo(1);
+            assertThat(recordedCalls.get(0).endPage()).isEqualTo(5);
+            String firstFence = recordedCalls.get(0).fenceToken();
+
+            AssetIndexJob afterPass1 = jobStore.findById(jobId).orElseThrow();
+            assertThat(afterPass1.status()).isEqualTo(AssetIndexJobStatus.PENDING);
+            assertThat(afterPass1.nextPage()).isEqualTo(6);
+            assertThat(afterPass1.leaseOwner()).isNull();
+            assertThat(afterPass1.leaseExpiresAt()).isNull();
+            // 구 펜스로 임의 기록 시도는 거부된다
+            assertThat(jobStore.recordBatchProgress(
+                    jobId, "stale-fence", "maintenance-job-worker", 12, 12, 12, 12, 0, 0,
+                    AssetIndexJobStatus.READY, java.time.Duration.ofSeconds(90))).isFalse();
+
+            // 3. 유지보수 2차 실행: Brain 일시 장애(503) -> 백오프 재시도 예약(PENDING, batch_retry_count=1)
+            org.mockito.Mockito.doThrow(BrainIndexCallException.of(BrainIndexCallException.Kind.UNAVAILABLE, 503, null))
+                    .when(brainIndexClient).indexBatch(any(), any());
+            AssetIndexWorker.BoundedIndexDrainResult pass2 =
+                    maintenanceWorker.drainDueIndexBatchesBounded(2, 30_000L, System::nanoTime);
+            assertThat(pass2.batchesProcessed()).isEqualTo(1);
+            AssetIndexJob afterPass2 = jobStore.findById(jobId).orElseThrow();
+            assertThat(afterPass2.status()).isEqualTo(AssetIndexJobStatus.PENDING);
+            assertThat(afterPass2.batchRetryCount()).isEqualTo(1);
+            assertThat(afterPass2.nextPage()).isEqualTo(6);
+
+            // 4. 백오프 만기 후 유지보수 3차 실행: 새 attempt/fence로 6..12를 이어서 완료(READY)
+            jdbc.update("UPDATE asset_index_jobs SET next_attempt_at = now() - interval '1 second' WHERE job_id = ?", jobId);
+            doAnswer(inv -> {
+                BrainIndexWire.BatchRequest req = inv.getArgument(0);
+                recordedCalls.add(req);
+                int processed = req.endPage();
+                String status = processed >= req.totalPages() ? "READY" : "INDEXING";
+                return new BrainIndexWire.BatchResponse(
+                        BrainIndexWire.CONTRACT_VERSION, req.jobId(), req.noteId(), req.assetId(), req.sha256(),
+                        req.extractionVersion(), req.startPage(), req.endPage(), req.totalPages(),
+                        "SUCCEEDED", status, processed, processed, processed, 0, 0,
+                        req.endPage() - req.startPage() + 1, List.of());
+            }).when(brainIndexClient).indexBatch(any(), any());
+
+            AssetIndexWorker.BoundedIndexDrainResult pass3 =
+                    maintenanceWorker.drainDueIndexBatchesBounded(4, 30_000L, System::nanoTime);
+            assertThat(pass3.batchesProcessed()).isEqualTo(2);
+            assertThat(pass3.deferred()).isFalse();
+            assertThat(recordedCalls.get(1).startPage()).isEqualTo(6);
+            assertThat(recordedCalls.get(1).attempt()).isEqualTo(3);
+            assertThat(recordedCalls.get(1).fenceToken()).isNotEqualTo(firstFence);
+            assertPublicIndexStatus(pdf.getAssetId(), "READY", 12, 12);
+
+            // 5. 명시적 유한 revoke 드레인 검증(batchLimit=1 -> deferred=true, 2차 실행 -> 완료)
+            revokeOutboxStore.enqueueInCurrentTx(ALICE_NOTE, 91001L, null, "asset_deleted");
+            revokeOutboxStore.enqueueInCurrentTx(ALICE_NOTE, 91002L, null, "asset_deleted");
+            doAnswer(inv -> {
+                BrainIndexWire.RevokeRequest req = inv.getArgument(0);
+                return new BrainIndexWire.RevokeResponse(
+                        BrainIndexWire.CONTRACT_VERSION, req.noteId(), req.assetId(), req.jobId(),
+                        "asset", "REVOKED", false, 1);
+            }).when(brainIndexClient).revoke(any(), any());
+
+            AssetIndexCoordinationService.BoundedRevokeDrainResult rev1 =
+                    coordinationService.drainDueRevokesBounded(1, 15_000L, System::nanoTime);
+            assertThat(rev1.completed()).isEqualTo(1);
+            assertThat(rev1.deferred()).isTrue();
+
+            AssetIndexCoordinationService.BoundedRevokeDrainResult rev2 =
+                    coordinationService.drainDueRevokesBounded(5, 15_000L, System::nanoTime);
+            assertThat(rev2.completed()).isEqualTo(1);
+            assertThat(rev2.deferred()).isFalse();
+        } finally {
+            maintenanceWorker.stop();
+        }
+    }
+
+    @Test
+    void slowHealthyBatchDefersWithoutConsumingRetryBudgetAndCompletesWithinAgreedBudget() throws Exception {
+        AssetDetailResponse pdf = confirmAsset(ALICE, ALICE_NOTE, "slow-healthy-batch.pdf", "application/pdf",
+                AssetPurpose.NOTE_ASSET, createPdf(10));
+        UUID jobId = jdbc.queryForObject(
+                "SELECT job_id FROM asset_index_jobs WHERE asset_id = ?", UUID.class, pdf.getAssetId());
+
+        // Real loopback delayed Brain HTTP server: each batch takes ~300ms (simulating a healthy slow 90s-120s scan batch).
+        com.fasterxml.jackson.databind.ObjectMapper mapper = new com.fasterxml.jackson.databind.ObjectMapper();
+        com.sun.net.httpserver.HttpServer delayedBrain =
+                com.sun.net.httpserver.HttpServer.create(new java.net.InetSocketAddress("127.0.0.1", 0), 0);
+        java.util.concurrent.atomic.AtomicInteger httpCalls = new java.util.concurrent.atomic.AtomicInteger();
+        delayedBrain.createContext("/internal/v1/index/batches", exchange -> {
+            try {
+                byte[] reqBytes = exchange.getRequestBody().readAllBytes();
+                var node = mapper.readTree(reqBytes);
+                httpCalls.incrementAndGet();
+                Thread.sleep(400);
+                int startPage = node.get("start_page").asInt();
+                int endPage = node.get("end_page").asInt();
+                int totalPages = node.get("total_pages").asInt();
+                String indexStatus = endPage >= totalPages ? "READY" : "INDEXING";
+                String respJson = """
+                        {
+                          "contract_version": "internal-index-v1",
+                          "job_id": "%s",
+                          "note_id": "%s",
+                          "asset_id": "%s",
+                          "sha256": "%s",
+                          "extraction_version": "%s",
+                          "start_page": %d,
+                          "end_page": %d,
+                          "total_pages": %d,
+                          "batch_status": "SUCCEEDED",
+                          "index_status": "%s",
+                          "processed_pages": %d,
+                          "indexed_pages": %d,
+                          "succeeded_pages": %d,
+                          "limited_pages": 0,
+                          "failed_pages": 0,
+                          "vlm_calls": %d,
+                          "pages": []
+                        }
+                        """.formatted(
+                        node.get("job_id").asText(),
+                        node.get("note_id").asText(),
+                        node.get("asset_id").asText(),
+                        node.get("sha256").asText(),
+                        node.get("extraction_version").asText(),
+                        startPage, endPage, totalPages, indexStatus,
+                        endPage, endPage, endPage, (endPage - startPage + 1));
+                byte[] out = respJson.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                exchange.getResponseHeaders().add("Content-Type", "application/json");
+                exchange.sendResponseHeaders(200, out.length);
+                exchange.getResponseBody().write(out);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            } finally {
+                exchange.close();
+            }
+        });
+        delayedBrain.start();
+
+        try {
+            var brainProps = new com.proovy.global.infra.brain.BrainClientProperties(
+                    java.net.URI.create("http://127.0.0.1:" + delayedBrain.getAddress().getPort()),
+                    new com.proovy.global.infra.brain.BrainClientProperties.Auth(
+                            com.proovy.global.infra.brain.BrainClientProperties.AuthMode.SHARED_TOKEN, null, "test-token"),
+                    java.time.Duration.ofSeconds(2),
+                    java.time.Duration.ofSeconds(5),
+                    java.time.Duration.ofSeconds(15),
+                    java.time.Duration.ofSeconds(15),
+                    java.time.Duration.ofSeconds(15),
+                    java.time.Duration.ofSeconds(30),
+                    org.springframework.util.unit.DataSize.ofMegabytes(2));
+            com.proovy.global.infra.brain.BrainIndexClient realClient =
+                    new com.proovy.global.infra.brain.HttpBrainIndexClient(
+                            brainProps,
+                            new com.proovy.global.infra.brain.SharedTokenCredentials("test-token"),
+                            java.time.Duration.ofSeconds(180));
+            org.springframework.beans.factory.ObjectProvider<com.proovy.global.infra.brain.BrainIndexClient> realProvider =
+                    new org.springframework.beans.factory.ObjectProvider<>() {
+                        @Override
+                        public com.proovy.global.infra.brain.BrainIndexClient getIfAvailable() {
+                            return realClient;
+                        }
+
+                        @Override
+                        public com.proovy.global.infra.brain.BrainIndexClient getObject() {
+                            return realClient;
+                        }
+
+                        @Override
+                        public com.proovy.global.infra.brain.BrainIndexClient getObject(Object... args) {
+                            return realClient;
+                        }
+
+                        @Override
+                        public com.proovy.global.infra.brain.BrainIndexClient getIfUnique() {
+                            return realClient;
+                        }
+                    };
+            AssetIndexProperties maintProps = new AssetIndexProperties(
+                    "pdf-index-v1", false, 1, 20, 5,
+                    java.time.Duration.ofSeconds(90), java.time.Duration.ofSeconds(180),
+                    java.time.Duration.ofSeconds(2), 5, 3, java.time.Duration.ofSeconds(1),
+                    10, java.time.Duration.ofSeconds(5), java.time.Duration.ofMinutes(5),
+                    java.time.Duration.ofSeconds(45), java.time.Duration.ofSeconds(5),
+                    false);
+            AssetIndexWorker worker = new AssetIndexWorker(
+                    jobStore, grantProvider, coordinationService, realProvider, maintProps, "maint-slow-batch");
+
+            // 1. Repeated short passes (< minBatchStartBudgetMs=450ms) defer BEFORE claiming and never burn retry budget.
+            for (int i = 0; i < 5; i++) {
+                var shortRes = worker.drainDueIndexBatchesBounded(4, 250L, 450L, 80L, System::nanoTime);
+                assertThat(shortRes.batchesProcessed()).isZero();
+                assertThat(shortRes.jobsClaimed()).isZero();
+                assertThat(shortRes.deferred()).isTrue();
+            }
+            assertThat(httpCalls.get()).isZero();
+            AssetIndexJob afterShortPasses = jobStore.findById(jobId).orElseThrow();
+            assertThat(afterShortPasses.status()).isEqualTo(AssetIndexJobStatus.PENDING);
+            assertThat(afterShortPasses.batchRetryCount()).isZero();
+
+            // 2. Tight pass that admits a batch but hits local maintenance budget timeout (~150ms < 400ms)
+            //    releases lease back to PENDING (with 1000ms commit reserve) without consuming fault retry budget.
+            var tightRes = worker.drainDueIndexBatchesBounded(4, 1_150L, 100L, 1_000L, System::nanoTime);
+            assertThat(tightRes.batchesProcessed()).isZero();
+            assertThat(tightRes.deferred()).isTrue();
+            AssetIndexJob afterTightPass = jobStore.findById(jobId).orElseThrow();
+            assertThat(afterTightPass.status()).isEqualTo(AssetIndexJobStatus.PENDING);
+            assertThat(afterTightPass.batchRetryCount()).isZero();
+            assertThat(afterTightPass.leaseOwner()).isNull();
+
+            // 3. After the deferral delay elapses (next scheduled maintenance pass), pass with agreed budget
+            //    (2200ms total, 1900ms min start, 300ms commit reserve):
+            //    admits batch 1 (1..5, ~400ms), commits next_page=6, then defers batch 2 cleanly (remaining < 1900ms).
+            jdbc.update("UPDATE asset_index_jobs SET next_attempt_at = now() - interval '1 second' WHERE job_id = ?", jobId);
+            var pass1 = worker.drainDueIndexBatchesBounded(4, 2_200L, 1_900L, 300L, System::nanoTime);
+            assertThat(pass1.batchesProcessed()).isEqualTo(1);
+            assertThat(pass1.deferred()).isTrue();
+            AssetIndexJob afterPass1 = jobStore.findById(jobId).orElseThrow();
+            assertThat(afterPass1.status()).isEqualTo(AssetIndexJobStatus.PENDING);
+            assertThat(afterPass1.nextPage()).isEqualTo(6);
+            assertThat(afterPass1.batchRetryCount()).isZero();
+            assertThat(afterPass1.leaseOwner()).isNull();
+
+            // 4. Next maintenance pass resumes from next_page=6 and completes to READY with 0 fault retries.
+            var pass2 = worker.drainDueIndexBatchesBounded(4, 2_500L, 1_900L, 300L, System::nanoTime);
+            assertThat(pass2.batchesProcessed()).isEqualTo(1);
+            assertThat(pass2.deferred()).isFalse();
+            AssetIndexJob completed = jobStore.findById(jobId).orElseThrow();
+            assertThat(completed.status()).isEqualTo(AssetIndexJobStatus.READY);
+            assertThat(completed.batchRetryCount()).isZero();
+            assertPublicIndexStatus(pdf.getAssetId(), "READY", 10, 10);
+        } finally {
+            delayedBrain.stop(0);
+        }
+    }
+
+    @Test
+    void blockedDbMutationRespectsRemainingStageDeadlineForIndexAndRevoke() throws Exception {
+        AssetDetailResponse pdf = confirmAsset(ALICE, ALICE_NOTE, "blocked-db.pdf", "application/pdf",
+                AssetPurpose.NOTE_ASSET, createPdf(5));
+        AssetIndexJob claimedJob = jobStore.claimNext("owner-x", "fence-x", java.time.Duration.ofSeconds(90))
+                .orElseThrow();
+        UUID jobId = claimedJob.jobId();
+        long outboxId = revokeOutboxStore.enqueueInCurrentTx(ALICE_NOTE, 99123L, null, "asset_deleted");
+        var claimedRevokes = revokeOutboxStore.claimPendingByIds(
+                List.of(outboxId), "owner-x", java.time.Duration.ofSeconds(45));
+        assertThat(claimedRevokes).hasSize(1);
+
+        var lockExecutor = java.util.concurrent.Executors.newSingleThreadExecutor();
+        try {
+            // 1. Hold FOR UPDATE lock on asset_index_jobs row for 1,200ms; bounded progress update with 180ms deadline must fail fast.
+            java.util.concurrent.CountDownLatch jobLockHeld = new java.util.concurrent.CountDownLatch(1);
+            var jobBlocker = lockExecutor.submit(() -> {
+                try (java.sql.Connection conn = java.sql.DriverManager.getConnection(
+                        db.jdbcUrl(), PostgresTestDatabase.adminUser(), PostgresTestDatabase.adminPassword())) {
+                    conn.setAutoCommit(false);
+                    try (java.sql.PreparedStatement ps = conn.prepareStatement(
+                            "SELECT job_id FROM asset_index_jobs WHERE job_id = ? FOR UPDATE")) {
+                        ps.setObject(1, jobId);
+                        ps.executeQuery().next();
+                    }
+                    jobLockHeld.countDown();
+                    Thread.sleep(1_200);
+                    conn.rollback();
+                } catch (Exception ignored) {
+                }
+            });
+            assertThat(jobLockHeld.await(5, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+
+            long jobDeadline = System.nanoTime() + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(180L);
+            long t0 = System.nanoTime();
+            assertThatThrownBy(() -> jobStore.recordBatchProgress(
+                    jobId, "fence-x", "owner-x", 6, 5, 5, 5, 0, 0,
+                    AssetIndexJobStatus.READY, java.time.Duration.ofSeconds(90), jobDeadline, System::nanoTime))
+                    .satisfies(ex -> assertThat(
+                            com.proovy.global.maintenance.DbDeadlineSupport.isPostgresTimeout(ex)
+                                    || ex instanceof com.proovy.global.maintenance.DbDeadlineSupport.DeadlineExceededException)
+                            .isTrue());
+            long jobElapsedMs = java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - t0);
+            assertThat(jobElapsedMs).isLessThan(900L);
+            jobBlocker.get(5, java.util.concurrent.TimeUnit.SECONDS);
+
+            // 2. Hold FOR UPDATE lock on asset_index_revoke_outbox row for 1,200ms; bounded markCompleted with 180ms deadline must fail fast.
+            java.util.concurrent.CountDownLatch revokeLockHeld = new java.util.concurrent.CountDownLatch(1);
+            var revokeBlocker = lockExecutor.submit(() -> {
+                try (java.sql.Connection conn = java.sql.DriverManager.getConnection(
+                        db.jdbcUrl(), PostgresTestDatabase.adminUser(), PostgresTestDatabase.adminPassword())) {
+                    conn.setAutoCommit(false);
+                    try (java.sql.PreparedStatement ps = conn.prepareStatement(
+                            "SELECT id FROM asset_index_revoke_outbox WHERE id = ? FOR UPDATE")) {
+                        ps.setLong(1, outboxId);
+                        ps.executeQuery().next();
+                    }
+                    revokeLockHeld.countDown();
+                    Thread.sleep(1_200);
+                    conn.rollback();
+                } catch (Exception ignored) {
+                }
+            });
+            assertThat(revokeLockHeld.await(5, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+
+            long revokeDeadline = System.nanoTime() + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(180L);
+            long t1 = System.nanoTime();
+            assertThatThrownBy(() -> revokeOutboxStore.markCompleted(outboxId, "owner-x", revokeDeadline, System::nanoTime))
+                    .satisfies(ex -> assertThat(
+                            com.proovy.global.maintenance.DbDeadlineSupport.isPostgresTimeout(ex)
+                                    || ex instanceof com.proovy.global.maintenance.DbDeadlineSupport.DeadlineExceededException)
+                            .isTrue());
+            long revokeElapsedMs = java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - t1);
+            assertThat(revokeElapsedMs).isLessThan(900L);
+            revokeBlocker.get(5, java.util.concurrent.TimeUnit.SECONDS);
+        } finally {
+            lockExecutor.shutdownNow();
+        }
+    }
+
+    @Test
+    void oldestAlwaysBudgetExceedingJobDoesNotStarveNewerHealthyJob() throws Exception {
+        AssetDetailResponse oldPdf = confirmAsset(ALICE, ALICE_NOTE, "oldest-slow.pdf", "application/pdf",
+                AssetPurpose.NOTE_ASSET, createPdf(5));
+        UUID oldJobId = jdbc.queryForObject(
+                "SELECT job_id FROM asset_index_jobs WHERE asset_id = ?", UUID.class, oldPdf.getAssetId());
+        // Make oldPdf strictly older in created_at and next_attempt_at
+        jdbc.update("""
+                UPDATE asset_index_jobs
+                SET created_at = now() - interval '10 minutes',
+                    next_attempt_at = now() - interval '10 minutes'
+                WHERE job_id = ?
+                """, oldJobId);
+
+        AssetDetailResponse newPdf = confirmAsset(ALICE, ALICE_NOTE, "newer-healthy.pdf", "application/pdf",
+                AssetPurpose.NOTE_ASSET, createPdf(5));
+        UUID newJobId = jdbc.queryForObject(
+                "SELECT job_id FROM asset_index_jobs WHERE asset_id = ?", UUID.class, newPdf.getAssetId());
+        jdbc.update("""
+                UPDATE asset_index_jobs
+                SET created_at = now() - interval '5 minutes',
+                    next_attempt_at = now() - interval '5 minutes'
+                WHERE job_id = ?
+                """, newJobId);
+
+        AssetIndexProperties maintProps = new AssetIndexProperties(
+                "pdf-index-v1", false, 1, 20, 5,
+                java.time.Duration.ofSeconds(90), java.time.Duration.ofSeconds(180),
+                java.time.Duration.ofSeconds(2), 5, 3, java.time.Duration.ofSeconds(1),
+                10, java.time.Duration.ofSeconds(5), java.time.Duration.ofMinutes(5),
+                java.time.Duration.ofSeconds(45), java.time.Duration.ofSeconds(5),
+                false);
+        AssetIndexWorker worker = new AssetIndexWorker(
+                jobStore, grantProvider, coordinationService, brainIndexClientProvider, maintProps, "maint-fair");
+
+        // Old job always exceeds local maintenance budget (TIMEOUT < 180s batchTimeout); newer job succeeds immediately.
+        doAnswer(inv -> {
+            BrainIndexWire.BatchRequest req = inv.getArgument(0);
+            if (oldJobId.toString().equals(req.jobId())) {
+                throw BrainIndexCallException.of(BrainIndexCallException.Kind.TIMEOUT);
+            }
+            return new BrainIndexWire.BatchResponse(
+                    BrainIndexWire.CONTRACT_VERSION, req.jobId(), req.noteId(), req.assetId(), req.sha256(),
+                    req.extractionVersion(), req.startPage(), req.endPage(), req.totalPages(),
+                    "SUCCEEDED", "READY", 5, 5, 5, 0, 0, 5, List.of());
+        }).when(brainIndexClient).indexBatch(any(), any());
+
+        // Pass 1: claims oldest first -> times out locally -> deferred with 60s delay (retry=0) ->
+        //         remaining budget still allows claiming newer job -> newer job completes READY!
+        var res = worker.drainDueIndexBatchesBounded(4, 2_000L, 500L, 200L, 60_000L, System::nanoTime);
+        assertThat(res.batchesProcessed()).isEqualTo(1);
+        assertThat(res.jobsClaimed()).isEqualTo(2);
+        assertThat(res.deferred()).isTrue();
+
+        AssetIndexJob oldAfter = jobStore.findById(oldJobId).orElseThrow();
+        assertThat(oldAfter.status()).isEqualTo(AssetIndexJobStatus.PENDING);
+        assertThat(oldAfter.batchRetryCount()).isZero();
+        assertThat(oldAfter.leaseOwner()).isNull();
+
+        AssetIndexJob newAfter = jobStore.findById(newJobId).orElseThrow();
+        assertThat(newAfter.status()).isEqualTo(AssetIndexJobStatus.READY);
+        assertPublicIndexStatus(newPdf.getAssetId(), "READY", 5, 5);
+    }
+
+    @Test
+    void productionSigningHonorsGcsDeadlineContextAndExhaustedRevokeDefersWithoutRemoteFailure() throws Exception {
+        // 1a. Production Cloud Run ADC ComputeEngineCredentials transport is bound to DeadlineAwareHttpTransport
+        //     so IAM signBlob RPCs honor GcsDeadlineContext at the network transport layer.
+        com.google.auth.oauth2.ComputeEngineCredentials rawCec = com.google.auth.oauth2.ComputeEngineCredentials.create();
+        com.google.auth.Credentials boundCreds = com.proovy.global.infra.gcs.GcsServiceImpl.bindDeadlineTransport(rawCec);
+        assertThat(boundCreds).isInstanceOf(com.google.auth.oauth2.ComputeEngineCredentials.class);
+        var boundCec = (com.google.auth.oauth2.ComputeEngineCredentials) boundCreds;
+        assertThat(boundCec.toBuilder().getHttpTransportFactory().create())
+                .isInstanceOf(com.proovy.global.infra.gcs.DeadlineAwareHttpTransport.class);
+
+        // 1b. Real GcsServiceImpl.generatePresignedReadUrl under active GcsDeadlineContext must abort AND actually
+        //     interrupt the signing worker thread (not leave an orphaned CompletableFuture supplier running).
+        java.util.concurrent.atomic.AtomicBoolean workerInterrupted = new java.util.concurrent.atomic.AtomicBoolean();
+        java.util.concurrent.CountDownLatch workerExited = new java.util.concurrent.CountDownLatch(1);
+        com.google.cloud.storage.Storage slowStorage = org.mockito.Mockito.mock(com.google.cloud.storage.Storage.class);
+        when(slowStorage.getOptions()).thenReturn(null);
+        when(slowStorage.signUrl(any(), anyLong(), any(), any(com.google.cloud.storage.Storage.SignUrlOption[].class)))
+                .thenAnswer(inv -> {
+                    try {
+                        Thread.sleep(2_000);
+                    } catch (InterruptedException ie) {
+                        workerInterrupted.set(true);
+                        Thread.currentThread().interrupt();
+                        throw new IllegalStateException("interrupted", ie);
+                    } finally {
+                        workerExited.countDown();
+                    }
+                    return java.net.URI.create("https://storage.googleapis.com/late-url").toURL();
+                });
+        var realGcsService = new com.proovy.global.infra.gcs.GcsServiceImpl(
+                slowStorage, "proovy-test-bucket", "", com.proovy.global.infra.gcs.GcsLocalSigning.disabled());
+
+        long t0 = System.nanoTime();
+        try (var ignored = com.proovy.global.infra.gcs.GcsDeadlineContext.scopeBudgetMs(150L)) {
+            assertThatThrownBy(() -> realGcsService.generatePresignedReadUrl("users/1/test.pdf", 5))
+                    .isInstanceOf(com.proovy.global.maintenance.DbDeadlineSupport.DeadlineExceededException.class);
+        }
+        long signElapsedMs = java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - t0);
+        assertThat(signElapsedMs).isLessThan(500L);
+        assertThat(workerExited.await(1, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+        assertThat(workerInterrupted.get()).isTrue();
+
+        // 1c. SDK wrapping an IAM timeout into StorageException once the deadline has expired maps to
+        //     typed DeadlineExceededException (fault-free deferral) and never leaks a signing permit.
+        com.google.cloud.storage.Storage wrappedTimeoutStorage =
+                org.mockito.Mockito.mock(com.google.cloud.storage.Storage.class);
+        when(wrappedTimeoutStorage.getOptions()).thenReturn(null);
+        when(wrappedTimeoutStorage.signUrl(any(), anyLong(), any(),
+                any(com.google.cloud.storage.Storage.SignUrlOption[].class)))
+                .thenAnswer(inv -> {
+                    Thread.sleep(160);
+                    throw new com.google.cloud.storage.StorageException(
+                            0, "IAM signBlob timed out", new java.net.SocketTimeoutException("deadline"));
+                });
+        var wrappedTimeoutGcs = new com.proovy.global.infra.gcs.GcsServiceImpl(
+                wrappedTimeoutStorage, "proovy-test-bucket", "", com.proovy.global.infra.gcs.GcsLocalSigning.disabled());
+        try (var ignored = com.proovy.global.infra.gcs.GcsDeadlineContext.scopeBudgetMs(120L)) {
+            assertThatThrownBy(() -> wrappedTimeoutGcs.generatePresignedReadUrl("users/1/wrapped.pdf", 5))
+                    .isInstanceOf(com.proovy.global.maintenance.DbDeadlineSupport.DeadlineExceededException.class);
+        }
+        // Subsequent bounded signing still acquires a permit (no leaked permits across timeouts).
+        com.google.cloud.storage.Storage fastStorage = org.mockito.Mockito.mock(com.google.cloud.storage.Storage.class);
+        when(fastStorage.getOptions()).thenReturn(null);
+        when(fastStorage.signUrl(any(), anyLong(), any(), any(com.google.cloud.storage.Storage.SignUrlOption[].class)))
+                .thenReturn(java.net.URI.create("https://storage.googleapis.com/ok-url").toURL());
+        var fastGcs = new com.proovy.global.infra.gcs.GcsServiceImpl(
+                fastStorage, "proovy-test-bucket", "", com.proovy.global.infra.gcs.GcsLocalSigning.disabled());
+        for (int i = 0; i < 6; i++) {
+            try (var ignored = com.proovy.global.infra.gcs.GcsDeadlineContext.scopeBudgetMs(1_000L)) {
+                assertThat(fastGcs.generatePresignedReadUrl("users/1/ok.pdf", 5))
+                        .isEqualTo("https://storage.googleapis.com/ok-url");
+            }
+        }
+
+        // 1d. Stepped clock expiring during clientForRemainingBudget() setup OR during final validation
+        //     must throw typed DeadlineExceededException (retry-neutral), never plain BusinessException.
+        java.util.concurrent.atomic.AtomicInteger setupTicks = new java.util.concurrent.atomic.AtomicInteger();
+        long baseNanos = 1_000_000_000L;
+        long setupDeadline = baseNanos + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(50L);
+        java.util.function.LongSupplier setupExpiryClock = () -> setupTicks.getAndIncrement() == 0
+                ? baseNanos
+                : setupDeadline + 1_000_000L;
+        try (var ignored = com.proovy.global.infra.gcs.GcsDeadlineContext.scope(setupDeadline, setupExpiryClock)) {
+            assertThatThrownBy(() -> fastGcs.generatePresignedReadUrl("users/1/setup-expired.pdf", 5))
+                    .isInstanceOf(com.proovy.global.maintenance.DbDeadlineSupport.DeadlineExceededException.class);
+        }
+
+        java.util.concurrent.atomic.AtomicLong finalValClock = new java.util.concurrent.atomic.AtomicLong(baseNanos);
+        long finalValDeadline = baseNanos + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(500L);
+        com.google.cloud.storage.Storage lateUrlStorage = org.mockito.Mockito.mock(com.google.cloud.storage.Storage.class);
+        when(lateUrlStorage.getOptions()).thenReturn(null);
+        when(lateUrlStorage.signUrl(any(), anyLong(), any(),
+                any(com.google.cloud.storage.Storage.SignUrlOption[].class)))
+                .thenAnswer(inv -> {
+                    finalValClock.set(finalValDeadline + 1_000_000L);
+                    return java.net.URI.create("https://storage.googleapis.com/late-after-expiry").toURL();
+                });
+        var lateUrlGcs = new com.proovy.global.infra.gcs.GcsServiceImpl(
+                lateUrlStorage, "proovy-test-bucket", "", com.proovy.global.infra.gcs.GcsLocalSigning.disabled());
+        try (var ignored = com.proovy.global.infra.gcs.GcsDeadlineContext.scope(finalValDeadline, finalValClock::get)) {
+            assertThatThrownBy(() -> lateUrlGcs.generatePresignedReadUrl("users/1/final-expired.pdf", 5))
+                    .isInstanceOf(com.proovy.global.maintenance.DbDeadlineSupport.DeadlineExceededException.class);
+        }
+
+        // 2a. Configured remote transport TIMEOUT arriving INSIDE the write reserve window
+        //     (past workDeadline = 800ms, still before total deadline = 1000ms) must preserve TIMEOUT
+        //     and increment durable retry/backoff instead of deferring as local exhaustion.
+        long remoteTimeoutOutboxId = revokeOutboxStore.enqueueInCurrentTx(ALICE_NOTE, 99887L, null, "asset_deleted");
+        long revokeBaseNanos = System.nanoTime();
+        java.util.concurrent.atomic.AtomicLong revokeClock = new java.util.concurrent.atomic.AtomicLong(revokeBaseNanos);
+        doAnswer(inv -> {
+            // Advance clock to 850ms (50ms past 800ms work cutoff, 150ms left in 200ms write reserve)
+            revokeClock.set(revokeBaseNanos + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(850L));
+            throw BrainIndexCallException.of(BrainIndexCallException.Kind.TIMEOUT);
+        }).when(brainIndexClient).revoke(any(), any());
+
+        var remoteTimeoutRes = coordinationService.drainDueRevokesBounded(5, 1_000L, revokeClock::get);
+        assertThat(remoteTimeoutRes.completed()).isZero();
+        assertThat(remoteTimeoutRes.deferred()).isFalse();
+
+        var remoteRow = jdbc.queryForMap(
+                "SELECT status, attempt_count, lease_owner, last_error FROM asset_index_revoke_outbox WHERE id = ?",
+                remoteTimeoutOutboxId);
+        assertThat(remoteRow.get("status")).isEqualTo("PENDING");
+        assertThat(remoteRow.get("attempt_count")).isEqualTo(1);
+        assertThat(remoteRow.get("lease_owner")).isNull();
+        assertThat(remoteRow.get("last_error")).isEqualTo("TIMEOUT");
+
+        // 2b. Typed CALLER_BUDGET_EXCEEDED releases lease cleanly without recording a remote failure or attempt_count++.
+        long budgetOutboxId = revokeOutboxStore.enqueueInCurrentTx(ALICE_NOTE, 99888L, null, "asset_deleted");
+        org.mockito.Mockito.doThrow(BrainIndexCallException.of(BrainIndexCallException.Kind.CALLER_BUDGET_EXCEEDED))
+                .when(brainIndexClient).revoke(any(), any());
+
+        var revokeRes = coordinationService.drainDueRevokesBounded(5, 10_000L, System::nanoTime);
+        assertThat(revokeRes.completed()).isZero();
+        assertThat(revokeRes.deferred()).isTrue();
+
+        var budgetRow = jdbc.queryForMap(
+                "SELECT status, attempt_count, lease_owner, last_error FROM asset_index_revoke_outbox WHERE id = ?",
+                budgetOutboxId);
+        assertThat(budgetRow.get("status")).isEqualTo("PENDING");
+        assertThat(budgetRow.get("attempt_count")).isEqualTo(0);
+        assertThat(budgetRow.get("lease_owner")).isNull();
+        assertThat(budgetRow.get("last_error")).isNull();
     }
 
     @Test

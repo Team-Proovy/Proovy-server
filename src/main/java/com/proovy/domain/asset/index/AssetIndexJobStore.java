@@ -3,6 +3,7 @@ package com.proovy.domain.asset.index;
 import com.proovy.domain.asset.entity.Asset;
 import com.proovy.domain.asset.entity.AssetPurpose;
 import com.proovy.domain.asset.entity.AssetStatus;
+import com.proovy.global.maintenance.DbDeadlineSupport;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Timestamp;
@@ -16,9 +17,16 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.function.LongSupplier;
+import java.util.function.Supplier;
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.core.RowMapper;
 import org.springframework.stereotype.Repository;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionDefinition;
+import org.springframework.transaction.support.TransactionTemplate;
 
 /**
  * {@code asset_index_jobs} 영속 저장소.
@@ -54,7 +62,7 @@ public class AssetIndexJobStore {
                 FROM asset_index_jobs
                 WHERE (status = 'PENDING' AND next_attempt_at <= now())
                    OR (status = 'RUNNING' AND lease_expires_at <= now())
-                ORDER BY created_at, job_id
+                ORDER BY COALESCE(next_attempt_at, created_at), created_at, job_id
                 LIMIT 1
                 FOR UPDATE SKIP LOCKED
             )
@@ -181,9 +189,43 @@ public class AssetIndexJobStore {
     private static final RowMapper<AssetIndexJob> ROW_MAPPER = AssetIndexJobStore::mapRow;
 
     private final JdbcTemplate jdbc;
+    private final TransactionTemplate boundedTx;
 
     public AssetIndexJobStore(JdbcTemplate jdbc) {
+        this(jdbc, (PlatformTransactionManager) null);
+    }
+
+    @Autowired
+    public AssetIndexJobStore(JdbcTemplate jdbc, ObjectProvider<PlatformTransactionManager> txManagerProvider) {
+        this(jdbc, txManagerProvider != null ? txManagerProvider.getIfAvailable() : null);
+    }
+
+    AssetIndexJobStore(JdbcTemplate jdbc, PlatformTransactionManager transactionManager) {
         this.jdbc = Objects.requireNonNull(jdbc, "jdbc");
+        if (transactionManager != null) {
+            TransactionTemplate tx = new TransactionTemplate(transactionManager);
+            tx.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+            this.boundedTx = tx;
+        } else {
+            this.boundedTx = null;
+        }
+    }
+
+    private <T> T executeBounded(long deadlineNanos, LongSupplier clock, Supplier<T> action) {
+        if (!DbDeadlineSupport.isBounded(deadlineNanos)) {
+            return action.get();
+        }
+        LongSupplier effectiveClock = clock != null ? clock : System::nanoTime;
+        DbDeadlineSupport.requireRemainingMs(
+                deadlineNanos, effectiveClock, DbDeadlineSupport.MAX_SINGLE_STATEMENT_TIMEOUT_MS);
+        if (boundedTx == null) {
+            return action.get();
+        }
+        return boundedTx.execute(status -> {
+            DbDeadlineSupport.applyToJdbc(
+                    jdbc, deadlineNanos, effectiveClock, DbDeadlineSupport.MAX_SINGLE_STATEMENT_TIMEOUT_MS);
+            return action.get();
+        });
     }
 
     /**
@@ -218,17 +260,30 @@ public class AssetIndexJobStore {
 
     /** 가장 오래된 실행 가능 PENDING job 또는 lease 만료된 RUNNING job 하나를 펜싱 claim한다. */
     public Optional<AssetIndexJob> claimNext(String owner, String fenceToken, Duration leaseTtl) {
-        List<AssetIndexJob> claimed = jdbc.query(
-                CLAIM_NEXT_SQL,
-                ROW_MAPPER,
-                fenceToken,
-                owner,
-                seconds(leaseTtl));
-        return claimed.stream().findFirst();
+        return claimNext(owner, fenceToken, leaseTtl, Long.MAX_VALUE, null);
+    }
+
+    public Optional<AssetIndexJob> claimNext(
+            String owner, String fenceToken, Duration leaseTtl, long deadlineNanos, LongSupplier clock) {
+        return executeBounded(deadlineNanos, clock, () -> {
+            List<AssetIndexJob> claimed = jdbc.query(
+                    CLAIM_NEXT_SQL,
+                    ROW_MAPPER,
+                    fenceToken,
+                    owner,
+                    seconds(leaseTtl));
+            return claimed.stream().findFirst();
+        });
     }
 
     public boolean renewLease(UUID jobId, String fenceToken, String owner, Duration leaseTtl) {
-        return jdbc.update(RENEW_LEASE_SQL, seconds(leaseTtl), jobId, fenceToken, owner) == 1;
+        return renewLease(jobId, fenceToken, owner, leaseTtl, Long.MAX_VALUE, null);
+    }
+
+    public boolean renewLease(
+            UUID jobId, String fenceToken, String owner, Duration leaseTtl, long deadlineNanos, LongSupplier clock) {
+        return Boolean.TRUE.equals(executeBounded(deadlineNanos, clock,
+                () -> jdbc.update(RENEW_LEASE_SQL, seconds(leaseTtl), jobId, fenceToken, owner) == 1));
     }
 
     /**
@@ -247,62 +302,152 @@ public class AssetIndexJobStore {
             int failedPages,
             AssetIndexJobStatus nextStatus,
             Duration leaseTtl) {
-        if (nextStatus.isTerminal()) {
+        return recordBatchProgress(jobId, fenceToken, owner, nextPage, processedPages, indexedPages,
+                succeededPages, limitedPages, failedPages, nextStatus, leaseTtl, Long.MAX_VALUE, null);
+    }
+
+    public boolean recordBatchProgress(
+            UUID jobId,
+            String fenceToken,
+            String owner,
+            int nextPage,
+            int processedPages,
+            int indexedPages,
+            int succeededPages,
+            int limitedPages,
+            int failedPages,
+            AssetIndexJobStatus nextStatus,
+            Duration leaseTtl,
+            long deadlineNanos,
+            LongSupplier clock) {
+        return Boolean.TRUE.equals(executeBounded(deadlineNanos, clock, () -> {
+            if (nextStatus.isTerminal()) {
+                return jdbc.update(
+                        RECORD_PROGRESS_TERMINAL_SQL,
+                        nextStatus.name(),
+                        nextPage,
+                        processedPages,
+                        indexedPages,
+                        succeededPages,
+                        limitedPages,
+                        failedPages,
+                        jobId,
+                        fenceToken,
+                        owner) == 1;
+            }
             return jdbc.update(
-                    RECORD_PROGRESS_TERMINAL_SQL,
-                    nextStatus.name(),
+                    RECORD_PROGRESS_RUNNING_SQL,
                     nextPage,
                     processedPages,
                     indexedPages,
                     succeededPages,
                     limitedPages,
                     failedPages,
+                    seconds(leaseTtl),
                     jobId,
                     fenceToken,
                     owner) == 1;
-        }
-        return jdbc.update(
-                RECORD_PROGRESS_RUNNING_SQL,
-                nextPage,
-                processedPages,
-                indexedPages,
-                succeededPages,
-                limitedPages,
-                failedPages,
-                seconds(leaseTtl),
-                jobId,
-                fenceToken,
-                owner) == 1;
+        }));
     }
 
     /** 재시도 가능한 배치 오류 기록. 한도 초과 시 같은 문장에서 FAILED로 전이한다. */
     public boolean recordRetryableFailure(
             UUID jobId, String fenceToken, String owner, String errorCode, Duration backoff) {
-        return jdbc.update(
+        return recordRetryableFailure(jobId, fenceToken, owner, errorCode, backoff, Long.MAX_VALUE, null);
+    }
+
+    public boolean recordRetryableFailure(
+            UUID jobId, String fenceToken, String owner, String errorCode, Duration backoff,
+            long deadlineNanos, LongSupplier clock) {
+        return Boolean.TRUE.equals(executeBounded(deadlineNanos, clock, () -> jdbc.update(
                 RECORD_RETRY_OR_FAIL_SQL,
                 seconds(backoff),
                 truncateError(errorCode),
                 jobId,
                 fenceToken,
-                owner) == 1;
+                owner) == 1));
     }
 
     public boolean markTerminalFailure(UUID jobId, String fenceToken, String owner, String errorCode) {
-        return jdbc.update(
+        return markTerminalFailure(jobId, fenceToken, owner, errorCode, Long.MAX_VALUE, null);
+    }
+
+    public boolean markTerminalFailure(
+            UUID jobId, String fenceToken, String owner, String errorCode, long deadlineNanos, LongSupplier clock) {
+        return Boolean.TRUE.equals(executeBounded(deadlineNanos, clock, () -> jdbc.update(
                 MARK_TERMINAL_FAILURE_SQL,
                 truncateError(errorCode),
                 jobId,
                 fenceToken,
-                owner) == 1;
+                owner) == 1));
     }
 
     public boolean markCanceledIfOwned(UUID jobId, String fenceToken, String owner, String errorCode) {
-        return jdbc.update(
+        return markCanceledIfOwned(jobId, fenceToken, owner, errorCode, Long.MAX_VALUE, null);
+    }
+
+    public boolean markCanceledIfOwned(
+            UUID jobId, String fenceToken, String owner, String errorCode, long deadlineNanos, LongSupplier clock) {
+        return Boolean.TRUE.equals(executeBounded(deadlineNanos, clock, () -> jdbc.update(
                 MARK_CANCELED_IF_OWNED_SQL,
                 truncateError(errorCode),
                 jobId,
                 fenceToken,
-                owner) == 1;
+                owner) == 1));
+    }
+
+    /**
+     * 유한 예산(유지보수 Job 등)에서 남은 페이지를 다음 실행·워커가 즉시 이어받을 수 있도록
+     * 현재 펜스를 유지한 채 lease만 반납하고 {@code PENDING}(즉시 실행 가능)으로 되돌린다.
+     * 이미 취소되거나 다른 워커가 takeover한 경우 0 rows로 무시된다.
+     */
+    public boolean releaseLeaseForContinuation(UUID jobId, String fenceToken, String owner) {
+        return releaseLeaseForContinuation(jobId, fenceToken, owner, Duration.ZERO, Long.MAX_VALUE, null);
+    }
+
+    public boolean releaseLeaseForContinuation(
+            UUID jobId, String fenceToken, String owner, long deadlineNanos, LongSupplier clock) {
+        return releaseLeaseForContinuation(jobId, fenceToken, owner, Duration.ZERO, deadlineNanos, clock);
+    }
+
+    /**
+     * 유한 예산에서 lease를 반납하고 {@code PENDING}으로 되돌린다.
+     * {@code deferDelay > 0}이면 {@code next_attempt_at}을 뒤로 미뤄 반복 지연 job이 후속 job을 굶기지 않게 한다.
+     * {@code batch_retry_count}는 증가시키지 않는다.
+     */
+    public boolean releaseLeaseForContinuation(
+            UUID jobId, String fenceToken, String owner, Duration deferDelay, long deadlineNanos, LongSupplier clock) {
+        double deferSecs = (deferDelay != null && !deferDelay.isNegative() && !deferDelay.isZero())
+                ? seconds(deferDelay)
+                : 0.0d;
+        return Boolean.TRUE.equals(executeBounded(deadlineNanos, clock, () -> jdbc.update("""
+                UPDATE asset_index_jobs
+                SET status = 'PENDING',
+                    lease_owner = NULL,
+                    lease_expires_at = NULL,
+                    next_attempt_at = now() + make_interval(secs => ?),
+                    updated_at = now()
+                WHERE job_id = ?
+                  AND status = 'RUNNING'
+                  AND fence_token = ?
+                  AND lease_owner = ?
+                """, deferSecs, jobId, fenceToken, owner) == 1));
+    }
+
+    /** 현재 즉시 선점 가능한(PENDING 만기 또는 lease 만료 RUNNING) job이 남아 있는지 확인한다. */
+    public boolean hasClaimableWork() {
+        return hasClaimableWork(Long.MAX_VALUE, null);
+    }
+
+    public boolean hasClaimableWork(long deadlineNanos, LongSupplier clock) {
+        return Boolean.TRUE.equals(executeBounded(deadlineNanos, clock, () -> jdbc.queryForObject("""
+                SELECT EXISTS (
+                    SELECT 1
+                    FROM asset_index_jobs
+                    WHERE (status = 'PENDING' AND next_attempt_at <= now())
+                       OR (status = 'RUNNING' AND (lease_expires_at IS NULL OR lease_expires_at <= now()))
+                )
+                """, Boolean.class)));
     }
 
     /** 자산 삭제 트랜잭션 안에서 진행 중(PENDING/RUNNING) job을 즉시 취소하고 lease/fence를 제거한다. */

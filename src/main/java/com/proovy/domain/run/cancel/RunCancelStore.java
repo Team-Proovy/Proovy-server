@@ -126,7 +126,7 @@ public class RunCancelStore {
         Instant now = now();
         int updated = jdbc.update("""
                 UPDATE ai_runs SET status = 'CANCELING', cancel_cause = ?, cancel_requested_from = status,
-                       cancel_requested_at = now(), grant_digest = NULL, grant_expires_at = NULL
+                       cancel_requested_at = clock_timestamp(), grant_digest = NULL, grant_expires_at = NULL
                 WHERE run_id = ? AND status IN ('RUNNING', 'RETRYING') AND attempt = ? AND fence_token = ?
                 """, cause.wireValue(), run.runId(), run.attempt(), run.fenceToken());
         requireOne(updated, "canceling transition lost its guard", run);

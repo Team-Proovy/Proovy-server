@@ -47,7 +47,7 @@ public final class PdfIsolationRunner {
         if (pdfBytes.length > AssetContentValidator.PDF_MAX_BYTES) {
             throw new BusinessException(ErrorCode.ASSET4002);
         }
-        byte[] result = runWorker("VALIDATE", pdfBytes, VALIDATE_TIMEOUT_SECONDS);
+        byte[] result = runWorker("VALIDATE", pdfBytes, TimeUnit.SECONDS.toMillis(VALIDATE_TIMEOUT_SECONDS));
         try {
             return MAPPER.readValue(result, AssetContentValidator.ValidatedAssetMetadata.class);
         } catch (Exception e) {
@@ -57,13 +57,23 @@ public final class PdfIsolationRunner {
     }
 
     public static byte[] renderPdfThumbnail(byte[] pdfBytes) {
+        return renderPdfThumbnail(pdfBytes, TimeUnit.SECONDS.toMillis(RENDER_TIMEOUT_SECONDS));
+    }
+
+    /**
+     * 호출자의 남은 시간 예산({@code maxBudgetMs})과 기본 상한(20초) 중 작은 값으로
+     * 워커 permit 대기 및 프로세스 실행 전체를 단일 deadline으로 제한한다.
+     */
+    public static byte[] renderPdfThumbnail(byte[] pdfBytes, long maxBudgetMs) {
         if (pdfBytes == null || pdfBytes.length == 0) {
             throw new BusinessException(ErrorCode.ASSET4001);
         }
         if (pdfBytes.length > AssetContentValidator.PDF_MAX_BYTES) {
             throw new BusinessException(ErrorCode.ASSET4002);
         }
-        return runWorker("RENDER_THUMBNAIL", pdfBytes, RENDER_TIMEOUT_SECONDS);
+        long defaultMs = TimeUnit.SECONDS.toMillis(RENDER_TIMEOUT_SECONDS);
+        long effectiveMs = maxBudgetMs > 0L ? Math.min(defaultMs, maxBudgetMs) : defaultMs;
+        return runWorker("RENDER_THUMBNAIL", pdfBytes, Math.max(1L, effectiveMs));
     }
 
     private static String resolveWorkerClasspath() {
@@ -97,16 +107,26 @@ public final class PdfIsolationRunner {
         }
     }
 
-    private static byte[] runWorker(String mode, byte[] input, long timeoutSeconds) {
+    private static byte[] runWorker(String mode, byte[] input, long timeoutMs) {
+        long boundedTimeoutMs = Math.max(1L, timeoutMs);
+        final long deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(boundedTimeoutMs);
+        long permitWaitMs = Math.min(TimeUnit.SECONDS.toMillis(PERMIT_ACQUIRE_TIMEOUT_SECONDS), boundedTimeoutMs);
+
         boolean acquired = false;
         try {
-            acquired = WORKER_PERMITS.tryAcquire(PERMIT_ACQUIRE_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+            acquired = WORKER_PERMITS.tryAcquire(Math.max(1L, permitWaitMs), TimeUnit.MILLISECONDS);
             if (!acquired) {
-                log.warn("[PdfIsolation] 워커 동시 실행 슬롯 대기 초과 - mode: {}", mode);
+                log.warn("[PdfIsolation] 워커 동시 실행 슬롯 대기 초과 ({}ms) - mode: {}", permitWaitMs, mode);
                 throw new BusinessException(ErrorCode.COMMON500);
             }
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
+            throw new BusinessException(ErrorCode.COMMON500);
+        }
+
+        if (remainingDeadlineMs(deadlineNanos) <= 0L) {
+            WORKER_PERMITS.release();
+            log.warn("[PdfIsolation] permit 획득 직후 남은 시간 예산 소진 ({}ms) - mode: {}", boundedTimeoutMs, mode);
             throw new BusinessException(ErrorCode.COMMON500);
         }
 
@@ -116,7 +136,6 @@ public final class PdfIsolationRunner {
 
         Path outputFile = null;
         Process process = null;
-        final long deadlineNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(timeoutSeconds);
 
         try {
             outputFile = Files.createTempFile("proovy-pdf-out-", ".bin");
@@ -172,8 +191,8 @@ public final class PdfIsolationRunner {
             if (!finished) {
                 process.destroyForcibly();
                 stdinWriter.interrupt();
-                log.warn("[PdfIsolation] 워커 실행/전송 deadline 초과 ({}s, 재시도 가능 오류로 보존) - mode: {}, stderr: {}",
-                        timeoutSeconds, mode, stderrBuf);
+                log.warn("[PdfIsolation] 워커 실행/전송 deadline 초과 ({}ms, 재시도 가능 오류로 보존) - mode: {}, stderr: {}",
+                        boundedTimeoutMs, mode, stderrBuf);
                 // 시작/전송 지연 타임아웃은 파일 검증 거부가 아니므로 PENDING 보존을 위해 COMMON500 반환
                 throw new BusinessException(ErrorCode.COMMON500);
             }

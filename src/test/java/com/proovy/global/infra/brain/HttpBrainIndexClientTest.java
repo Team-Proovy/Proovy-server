@@ -233,12 +233,180 @@ class HttpBrainIndexClientTest {
                 .isEqualTo(BrainIndexCallException.Kind.MALFORMED_RESPONSE);
     }
 
+    @Test
+    void indexBatchAndRevokeClampHttpTimeoutToShorterCallerBudget() throws Exception {
+        server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/internal/v1/index/batches", exchange -> {
+            try {
+                Thread.sleep(800);
+            } catch (InterruptedException ignored) {
+                Thread.currentThread().interrupt();
+            }
+            exchange.sendResponseHeaders(200, -1);
+            exchange.close();
+        });
+        server.createContext("/internal/v1/index/revoke", exchange -> {
+            try {
+                Thread.sleep(800);
+            } catch (InterruptedException ignored) {
+                Thread.currentThread().interrupt();
+            }
+            exchange.sendResponseHeaders(200, -1);
+            exchange.close();
+        });
+        server.start();
+
+        HttpBrainIndexClient client = newClient(server.getAddress().getPort());
+        BrainIndexWire.BatchRequest batchReq = new BrainIndexWire.BatchRequest(
+                BrainIndexWire.CONTRACT_VERSION, "job-timeout", 1, "fence-1", "10", "20",
+                BrainIndexWire.ASSET_KIND_NOTE_ASSET, BrainIndexWire.MIME_PDF,
+                "a".repeat(64), 1024L, 5, 1, 5, "pdf-index-v1", "https://storage.example/signed");
+        BrainIndexWire.RevokeRequest revokeReq = new BrainIndexWire.RevokeRequest(
+                BrainIndexWire.CONTRACT_VERSION, "10", "20", null, "asset_deleted");
+
+        assertThatThrownBy(() -> client.indexBatch(batchReq, Duration.ofMillis(120)))
+                .isInstanceOf(BrainIndexCallException.class)
+                .extracting(e -> ((BrainIndexCallException) e).kind())
+                .isEqualTo(BrainIndexCallException.Kind.CALLER_BUDGET_EXCEEDED);
+
+        assertThatThrownBy(() -> client.revoke(revokeReq, Duration.ofMillis(120)))
+                .isInstanceOf(BrainIndexCallException.class)
+                .extracting(e -> ((BrainIndexCallException) e).kind())
+                .isEqualTo(BrainIndexCallException.Kind.CALLER_BUDGET_EXCEEDED);
+    }
+
+    @Test
+    void configuredRequestTimeoutShorterThanCallerBudgetProducesRemoteTimeout() throws Exception {
+        server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/internal/v1/index/revoke", exchange -> {
+            try {
+                Thread.sleep(600);
+            } catch (InterruptedException ignored) {
+                Thread.currentThread().interrupt();
+            }
+            exchange.sendResponseHeaders(200, -1);
+            exchange.close();
+        });
+        server.start();
+
+        BrainClientProperties shortRequestProps = new BrainClientProperties(
+                URI.create("http://127.0.0.1:" + server.getAddress().getPort()),
+                new BrainClientProperties.Auth(BrainClientProperties.AuthMode.SHARED_TOKEN, null, "test-shared-token"),
+                Duration.ofSeconds(2),
+                Duration.ofMillis(150),
+                Duration.ofSeconds(15),
+                Duration.ofSeconds(15),
+                Duration.ofSeconds(15),
+                Duration.ofSeconds(30),
+                DataSize.ofMegabytes(2));
+        HttpBrainIndexClient client = new HttpBrainIndexClient(
+                shortRequestProps, new SharedTokenCredentials("test-shared-token"), Duration.ofSeconds(5));
+        BrainIndexWire.RevokeRequest revokeReq = new BrainIndexWire.RevokeRequest(
+                BrainIndexWire.CONTRACT_VERSION, "10", "20", null, "asset_deleted");
+
+        // Configured requestTimeout (150ms) is shorter than caller stage budget (2000ms) -> real remote TIMEOUT.
+        assertThatThrownBy(() -> client.revoke(revokeReq, Duration.ofSeconds(2)))
+                .isInstanceOf(BrainIndexCallException.class)
+                .extracting(e -> ((BrainIndexCallException) e).kind())
+                .isEqualTo(BrainIndexCallException.Kind.TIMEOUT);
+    }
+
+    @Test
+    void slowBearerTokenAcquisitionSharesSingleDeadlineWithHttpCall() throws Exception {
+        server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/internal/v1/index/batches", exchange -> {
+            try {
+                Thread.sleep(350);
+            } catch (InterruptedException ignored) {
+                Thread.currentThread().interrupt();
+            }
+            exchange.sendResponseHeaders(200, -1);
+            exchange.close();
+        });
+        server.createContext("/internal/v1/index/revoke", exchange -> {
+            try {
+                Thread.sleep(350);
+            } catch (InterruptedException ignored) {
+                Thread.currentThread().interrupt();
+            }
+            exchange.sendResponseHeaders(200, -1);
+            exchange.close();
+        });
+        server.start();
+
+        BrainClientProperties props = new BrainClientProperties(
+                URI.create("http://127.0.0.1:" + server.getAddress().getPort()),
+                new BrainClientProperties.Auth(BrainClientProperties.AuthMode.SHARED_TOKEN, null, "test-shared-token"),
+                Duration.ofSeconds(2),
+                Duration.ofSeconds(25),
+                Duration.ofSeconds(15),
+                Duration.ofSeconds(15),
+                Duration.ofSeconds(15),
+                Duration.ofSeconds(30),
+                DataSize.ofMegabytes(2));
+
+        // 1. Slow token acquisition (600ms) must be cut off by caller's 150ms budget, not 25s requestTimeout.
+        BrainServiceCredentials slowCreds = () -> {
+            try {
+                Thread.sleep(600);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new RuntimeException(e);
+            }
+            return "late-token";
+        };
+        HttpBrainIndexClient slowAuthClient = new HttpBrainIndexClient(props, slowCreds, Duration.ofSeconds(30));
+        BrainIndexWire.BatchRequest batchReq = new BrainIndexWire.BatchRequest(
+                BrainIndexWire.CONTRACT_VERSION, "job-slow-auth", 1, "fence-1", "10", "20",
+                BrainIndexWire.ASSET_KIND_NOTE_ASSET, BrainIndexWire.MIME_PDF,
+                "a".repeat(64), 1024L, 5, 1, 5, "pdf-index-v1", "https://storage.example/signed");
+        BrainIndexWire.RevokeRequest revokeReq = new BrainIndexWire.RevokeRequest(
+                BrainIndexWire.CONTRACT_VERSION, "10", "20", null, "asset_deleted");
+
+        long t0 = System.nanoTime();
+        assertThatThrownBy(() -> slowAuthClient.indexBatch(batchReq, Duration.ofMillis(150)))
+                .isInstanceOf(BrainIndexCallException.class)
+                .extracting(e -> ((BrainIndexCallException) e).kind())
+                .isEqualTo(BrainIndexCallException.Kind.CALLER_BUDGET_EXCEEDED);
+        long elapsedAuthBatchMs = java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - t0);
+        assertThat(elapsedAuthBatchMs).isLessThan(550L);
+
+        long t1 = System.nanoTime();
+        assertThatThrownBy(() -> slowAuthClient.revoke(revokeReq, Duration.ofMillis(150)))
+                .isInstanceOf(BrainIndexCallException.class)
+                .extracting(e -> ((BrainIndexCallException) e).kind())
+                .isEqualTo(BrainIndexCallException.Kind.CALLER_BUDGET_EXCEEDED);
+        long elapsedAuthRevokeMs = java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - t1);
+        assertThat(elapsedAuthRevokeMs).isLessThan(550L);
+
+        // 2. Partial auth delay (120ms) + slow HTTP (350ms) must share one 220ms total deadline.
+        BrainServiceCredentials partialCreds = () -> {
+            try {
+                Thread.sleep(120);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new RuntimeException(e);
+            }
+            return "test-shared-token";
+        };
+        HttpBrainIndexClient sharedBudgetClient = new HttpBrainIndexClient(props, partialCreds, Duration.ofSeconds(30));
+        long t2 = System.nanoTime();
+        assertThatThrownBy(() -> sharedBudgetClient.indexBatch(batchReq, Duration.ofMillis(220)))
+                .isInstanceOf(BrainIndexCallException.class)
+                .extracting(e -> ((BrainIndexCallException) e).kind())
+                .isEqualTo(BrainIndexCallException.Kind.CALLER_BUDGET_EXCEEDED);
+        long elapsedCombinedMs = java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - t2);
+        assertThat(elapsedCombinedMs).isLessThan(450L);
+    }
+
     private static HttpBrainIndexClient newClient(int port) {
         BrainClientProperties props = new BrainClientProperties(
                 URI.create("http://127.0.0.1:" + port),
                 new BrainClientProperties.Auth(BrainClientProperties.AuthMode.SHARED_TOKEN, null, "test-shared-token"),
                 Duration.ofSeconds(2),
                 Duration.ofSeconds(5),
+                Duration.ofSeconds(15),
+                Duration.ofSeconds(15),
                 Duration.ofSeconds(15),
                 Duration.ofSeconds(30),
                 DataSize.ofMegabytes(2));
