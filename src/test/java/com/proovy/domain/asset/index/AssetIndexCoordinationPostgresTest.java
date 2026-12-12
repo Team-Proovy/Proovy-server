@@ -1126,12 +1126,49 @@ class AssetIndexCoordinationPostgresTest {
             }
         }
 
-        // 2a. Configured remote transport TIMEOUT (with stage budget still remaining) increments durable retry/backoff.
-        long remoteTimeoutOutboxId = revokeOutboxStore.enqueueInCurrentTx(ALICE_NOTE, 99887L, null, "asset_deleted");
-        org.mockito.Mockito.doThrow(BrainIndexCallException.of(BrainIndexCallException.Kind.TIMEOUT))
-                .when(brainIndexClient).revoke(any(), any());
+        // 1d. Stepped clock expiring during clientForRemainingBudget() setup OR during final validation
+        //     must throw typed DeadlineExceededException (retry-neutral), never plain BusinessException.
+        java.util.concurrent.atomic.AtomicInteger setupTicks = new java.util.concurrent.atomic.AtomicInteger();
+        long baseNanos = 1_000_000_000L;
+        long setupDeadline = baseNanos + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(50L);
+        java.util.function.LongSupplier setupExpiryClock = () -> setupTicks.getAndIncrement() == 0
+                ? baseNanos
+                : setupDeadline + 1_000_000L;
+        try (var ignored = com.proovy.global.infra.gcs.GcsDeadlineContext.scope(setupDeadline, setupExpiryClock)) {
+            assertThatThrownBy(() -> fastGcs.generatePresignedReadUrl("users/1/setup-expired.pdf", 5))
+                    .isInstanceOf(com.proovy.global.maintenance.DbDeadlineSupport.DeadlineExceededException.class);
+        }
 
-        var remoteTimeoutRes = coordinationService.drainDueRevokesBounded(5, 10_000L, System::nanoTime);
+        java.util.concurrent.atomic.AtomicLong finalValClock = new java.util.concurrent.atomic.AtomicLong(baseNanos);
+        long finalValDeadline = baseNanos + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(500L);
+        com.google.cloud.storage.Storage lateUrlStorage = org.mockito.Mockito.mock(com.google.cloud.storage.Storage.class);
+        when(lateUrlStorage.getOptions()).thenReturn(null);
+        when(lateUrlStorage.signUrl(any(), anyLong(), any(),
+                any(com.google.cloud.storage.Storage.SignUrlOption[].class)))
+                .thenAnswer(inv -> {
+                    finalValClock.set(finalValDeadline + 1_000_000L);
+                    return java.net.URI.create("https://storage.googleapis.com/late-after-expiry").toURL();
+                });
+        var lateUrlGcs = new com.proovy.global.infra.gcs.GcsServiceImpl(
+                lateUrlStorage, "proovy-test-bucket", "", com.proovy.global.infra.gcs.GcsLocalSigning.disabled());
+        try (var ignored = com.proovy.global.infra.gcs.GcsDeadlineContext.scope(finalValDeadline, finalValClock::get)) {
+            assertThatThrownBy(() -> lateUrlGcs.generatePresignedReadUrl("users/1/final-expired.pdf", 5))
+                    .isInstanceOf(com.proovy.global.maintenance.DbDeadlineSupport.DeadlineExceededException.class);
+        }
+
+        // 2a. Configured remote transport TIMEOUT arriving INSIDE the write reserve window
+        //     (past workDeadline = 800ms, still before total deadline = 1000ms) must preserve TIMEOUT
+        //     and increment durable retry/backoff instead of deferring as local exhaustion.
+        long remoteTimeoutOutboxId = revokeOutboxStore.enqueueInCurrentTx(ALICE_NOTE, 99887L, null, "asset_deleted");
+        long revokeBaseNanos = System.nanoTime();
+        java.util.concurrent.atomic.AtomicLong revokeClock = new java.util.concurrent.atomic.AtomicLong(revokeBaseNanos);
+        doAnswer(inv -> {
+            // Advance clock to 850ms (50ms past 800ms work cutoff, 150ms left in 200ms write reserve)
+            revokeClock.set(revokeBaseNanos + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(850L));
+            throw BrainIndexCallException.of(BrainIndexCallException.Kind.TIMEOUT);
+        }).when(brainIndexClient).revoke(any(), any());
+
+        var remoteTimeoutRes = coordinationService.drainDueRevokesBounded(5, 1_000L, revokeClock::get);
         assertThat(remoteTimeoutRes.completed()).isZero();
         assertThat(remoteTimeoutRes.deferred()).isFalse();
 

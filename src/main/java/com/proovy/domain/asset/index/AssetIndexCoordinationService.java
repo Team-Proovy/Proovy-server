@@ -366,11 +366,7 @@ public class AssetIndexCoordinationService implements DisposableBean {
                             entry.id(), entry.assetId());
                 }
             } catch (BrainIndexCallException e) {
-                if (bounded
-                        && clock != null
-                        && (e.kind() == BrainIndexCallException.Kind.CALLER_BUDGET_EXCEEDED
-                            || (e.kind() == BrainIndexCallException.Kind.TIMEOUT
-                                && clock.getAsLong() >= (deadlineNanos - commitReserveNanos)))) {
+                if (bounded && e.kind() == BrainIndexCallException.Kind.CALLER_BUDGET_EXCEEDED) {
                     List<Long> unprocessedIds = entries.subList(i, entries.size()).stream()
                             .filter(it -> claimToken.equals(it.leaseOwner()))
                             .map(AssetIndexRevokeOutboxStore.RevokeOutboxEntry::id)

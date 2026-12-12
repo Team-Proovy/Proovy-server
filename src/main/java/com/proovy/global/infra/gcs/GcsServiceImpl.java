@@ -32,6 +32,7 @@ import java.util.concurrent.Future;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Collectors;
 
@@ -529,10 +530,18 @@ public class GcsServiceImpl implements GcsService {
             throw DbDeadlineSupport.deadlineExceeded();
         }
         long deadlineNanos = System.nanoTime() + initialRemainingNanos;
-        Storage scopedClient = clientForRemainingBudget();
+        Storage scopedClient;
+        try {
+            scopedClient = clientForRemainingBudget();
+        } catch (BusinessException e) {
+            if (deadlineNanos - System.nanoTime() <= 0L || GcsDeadlineContext.isExpired()) {
+                throw DbDeadlineSupport.deadlineExceeded();
+            }
+            throw e;
+        }
 
         long acquireWaitNanos = deadlineNanos - System.nanoTime();
-        if (acquireWaitNanos <= 0L) {
+        if (acquireWaitNanos <= 0L || GcsDeadlineContext.isExpired()) {
             throw DbDeadlineSupport.deadlineExceeded();
         }
         boolean acquired;
@@ -547,22 +556,23 @@ public class GcsServiceImpl implements GcsService {
         }
 
         long preSubmitRemainingNanos = deadlineNanos - System.nanoTime();
-        if (preSubmitRemainingNanos <= 0L) {
+        if (preSubmitRemainingNanos <= 0L || GcsDeadlineContext.isExpired()) {
             BOUNDED_SIGN_PERMITS.release();
             throw DbDeadlineSupport.deadlineExceeded();
         }
 
         // Do not call future.cancel(true): cancelling an unstarted FutureTask prevents its finally block
-        // from releasing BOUNDED_SIGN_PERMITS. Instead leave the task scheduled so it checks the absolute
-        // deadline before signing and always releases the permit on actual exit, while interrupting only
-        // an actively executing worker thread.
+        // from releasing BOUNDED_SIGN_PERMITS. Instead leave the task scheduled with callerAborted so it
+        // skips signing if aborted/expired before start and always releases the permit on actual exit,
+        // while interrupting only an actively executing worker thread.
+        AtomicBoolean callerAborted = new AtomicBoolean(false);
         AtomicReference<Thread> runningWorker = new AtomicReference<>();
         Future<URL> future;
         try {
             future = BOUNDED_SIGN_EXECUTOR.submit(() -> {
                 runningWorker.set(Thread.currentThread());
                 try {
-                    if (deadlineNanos - System.nanoTime() <= 0L) {
+                    if (callerAborted.get() || deadlineNanos - System.nanoTime() <= 0L) {
                         throw DbDeadlineSupport.deadlineExceeded();
                     }
                     try (GcsDeadlineContext.Scope ignored = GcsDeadlineContext.scope(deadlineNanos, System::nanoTime)) {
@@ -580,7 +590,8 @@ public class GcsServiceImpl implements GcsService {
         }
 
         long waitNanos = deadlineNanos - System.nanoTime();
-        if (waitNanos <= 0L) {
+        if (waitNanos <= 0L || GcsDeadlineContext.isExpired()) {
+            callerAborted.set(true);
             Thread active = runningWorker.get();
             if (active != null) {
                 active.interrupt();
@@ -589,18 +600,19 @@ public class GcsServiceImpl implements GcsService {
         }
         try {
             URL signedUrl = future.get(waitNanos, TimeUnit.NANOSECONDS);
-            if (deadlineNanos - System.nanoTime() <= 0L) {
+            if (deadlineNanos - System.nanoTime() <= 0L || GcsDeadlineContext.isExpired()) {
                 throw DbDeadlineSupport.deadlineExceeded();
             }
-            GcsDeadlineContext.requireRemainingBudgetMsOrNull();
             return signedUrl;
         } catch (TimeoutException e) {
+            callerAborted.set(true);
             Thread active = runningWorker.get();
             if (active != null) {
                 active.interrupt();
             }
             throw DbDeadlineSupport.deadlineExceeded();
         } catch (InterruptedException e) {
+            callerAborted.set(true);
             Thread active = runningWorker.get();
             if (active != null) {
                 active.interrupt();
