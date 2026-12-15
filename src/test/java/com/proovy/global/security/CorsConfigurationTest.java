@@ -99,10 +99,64 @@ class CorsConfigurationTest {
         assertThat(properties.allowedOriginPatterns()).hasSize(3);
     }
 
+    @Test
+    @DisplayName("staging 환경의 CORS_ALLOWED_ORIGIN 값만 허용하고 기존 운영 origin과 미허용 origin은 거부한다")
+    void environmentOriginAllowsConfiguredStagingOriginOnly() {
+        String stagingOrigin = "https://proovy-staging-example.web.app";
+        context.withPropertyValues(
+                        "spring.profiles.active=prod",
+                        "CORS_ALLOWED_ORIGIN=" + stagingOrigin)
+                .run(ctx -> {
+                    CorsProperties properties = ctx.getBean(CorsProperties.class);
+                    assertThat(properties.allowedOriginPatterns()).containsExactly(stagingOrigin);
+                    CorsConfigurationSource source = SecurityConfig.corsConfigurationSource(properties);
+
+                    assertThat(post(source, stagingOrigin).getStatus()).isEqualTo(200);
+                    assertThat(post(source, SERVICE_ORIGIN).getStatus()).isEqualTo(403);
+                    assertThat(post(source, "https://evil.example").getStatus()).isEqualTo(403);
+                });
+    }
+
+    @Test
+    @DisplayName("SSE 응답 경로(/api/conversations, /api/ai-runs/{runId}/events)에도 허용 Origin만 CORS 헤더가 적용된다")
+    void sseEndpointsEnforceConfiguredCorsOrigin() throws Exception {
+        String stagingOrigin = "https://proovy-staging-example.web.app";
+        context.withPropertyValues(
+                        "spring.profiles.active=prod",
+                        "CORS_ALLOWED_ORIGIN=" + stagingOrigin)
+                .run(ctx -> {
+                    CorsConfigurationSource source = SecurityConfig.corsConfigurationSource(ctx.getBean(CorsProperties.class));
+
+                    MockHttpServletResponse allowedGetSse = request(source, "GET", "/api/ai-runs/run-1/events",
+                            stagingOrigin, "text/event-stream");
+                    assertThat(allowedGetSse.getStatus()).isEqualTo(200);
+                    assertThat(allowedGetSse.getHeader("Access-Control-Allow-Origin")).isEqualTo(stagingOrigin);
+                    assertThat(allowedGetSse.getHeader("Access-Control-Allow-Credentials")).isEqualTo("true");
+
+                    MockHttpServletResponse deniedGetSse = request(source, "GET", "/api/ai-runs/run-1/events",
+                            "https://evil.example", "text/event-stream");
+                    assertThat(deniedGetSse.getStatus()).isEqualTo(403);
+                    assertThat(deniedGetSse.getHeader("Access-Control-Allow-Origin")).isNull();
+
+                    MockHttpServletResponse allowedPostSse = request(source, "POST", "/api/conversations",
+                            stagingOrigin, "text/event-stream");
+                    assertThat(allowedPostSse.getStatus()).isEqualTo(200);
+                    assertThat(allowedPostSse.getHeader("Access-Control-Allow-Origin")).isEqualTo(stagingOrigin);
+                });
+    }
+
     /** Origin을 단 POST가 CORS filter를 통과하면(chain 진행) 200, 거부되면 403. */
     private static MockHttpServletResponse post(CorsConfigurationSource source, String origin) throws Exception {
-        MockHttpServletRequest request = new MockHttpServletRequest("POST", "/api/conversations");
+        return request(source, "POST", "/api/conversations", origin, null);
+    }
+
+    private static MockHttpServletResponse request(
+            CorsConfigurationSource source, String method, String path, String origin, String accept) throws Exception {
+        MockHttpServletRequest request = new MockHttpServletRequest(method, path);
         request.addHeader("Origin", origin);
+        if (accept != null) {
+            request.addHeader("Accept", accept);
+        }
         MockHttpServletResponse response = new MockHttpServletResponse();
         MockFilterChain chain = new MockFilterChain();
         new CorsFilter(source).doFilter(request, response, chain);

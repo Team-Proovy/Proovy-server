@@ -27,7 +27,7 @@ public class RunAdmissionRejectedException extends BusinessException {
         this.retryAfterSeconds = retryAfterSeconds;
     }
 
-    static RunAdmissionRejectedException of(ErrorCode errorCode) {
+    public static RunAdmissionRejectedException of(ErrorCode errorCode) {
         return new RunAdmissionRejectedException(errorCode, null, null);
     }
 
@@ -35,7 +35,7 @@ public class RunAdmissionRejectedException extends BusinessException {
         return new RunAdmissionRejectedException(ErrorCode.RUN4091, new ActiveRunConflict(activeRunId.toString()), null);
     }
 
-    static RunAdmissionRejectedException rateLimited(long retryAfterSeconds) {
+    public static RunAdmissionRejectedException rateLimited(long retryAfterSeconds) {
         return new RunAdmissionRejectedException(ErrorCode.RUN4291, null, retryAfterSeconds);
     }
 

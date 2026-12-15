@@ -13,10 +13,12 @@ public enum ErrorCode {
     COMMON201("COMMON201", "생성되었습니다.", HttpStatus.CREATED),
     COMMON400("COMMON400", "잘못된 요청입니다.", HttpStatus.BAD_REQUEST),
     COMMON500("COMMON500", "서버 내부 오류가 발생했습니다.", HttpStatus.INTERNAL_SERVER_ERROR),
+    COMMON503("COMMON503", "일시적으로 요청을 처리할 수 없습니다. 잠시 후 다시 시도해 주세요.", HttpStatus.SERVICE_UNAVAILABLE),
 
     // Auth
     AUTH4001("AUTH4001", "Redirect URI가 일치하지 않습니다.", HttpStatus.BAD_REQUEST),
     AUTH4002("AUTH4002", "state 값이 일치하지 않습니다.", HttpStatus.UNAUTHORIZED),
+    AUTH4003("AUTH4003", "현재 비활성화된 소셜 로그인입니다.", HttpStatus.BAD_REQUEST),
     AUTH4010("AUTH4010", "인증 토큰이 필요합니다.", HttpStatus.UNAUTHORIZED),
     AUTH4011("AUTH4011", "유효하지 않은 인증 코드입니다.", HttpStatus.UNAUTHORIZED),
     AUTH4012("AUTH4012", "토큰이 만료되었습니다.", HttpStatus.UNAUTHORIZED),

@@ -1,5 +1,6 @@
 package com.proovy.domain.run.controller;
 
+import com.proovy.domain.run.dispatch.RunDispatchUnavailableException;
 import com.proovy.global.exception.BusinessException;
 import com.proovy.global.response.ApiResponse;
 import com.proovy.global.response.ErrorCode;
@@ -7,6 +8,7 @@ import jakarta.servlet.http.HttpServletResponse;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.core.Ordered;
 import org.springframework.core.annotation.Order;
+import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.http.converter.HttpMessageNotReadableException;
@@ -31,6 +33,15 @@ public class BrowserRunExceptionHandler {
     public ResponseEntity<ApiResponse<Object>> rejected(BusinessException e) {
         log.info("browser run request rejected: {}", e.getErrorCode().getCode());
         return failure(e.getErrorCode());
+    }
+
+    @ExceptionHandler(RunDispatchUnavailableException.class)
+    public ResponseEntity<ApiResponse<Object>> dispatchUnavailable(RunDispatchUnavailableException e) {
+        log.warn("browser run dispatch unavailable: {}", e.getMessage());
+        return ResponseEntity.status(ErrorCode.COMMON503.getHttpStatus())
+                .contentType(MediaType.APPLICATION_JSON)
+                .header(HttpHeaders.RETRY_AFTER, Long.toString(e.retryAfterSeconds()))
+                .body(ApiResponse.failure(ErrorCode.COMMON503));
     }
 
     /** 읽을 수 없는 JSON·지원하지 않는 Content-Type의 POST body는 구조 위반(RUN4001)이다. */

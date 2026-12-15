@@ -211,3 +211,14 @@ provider·Cloud Run identity는 이 테스트가 인증하지 않는다(S14).
 ## API 문서
 
 - **Swagger UI**: https://api.proovy.ai.kr/swagger-ui/index.html#/
+
+## Cloud Run 배포·유지보수·롤백 경계
+
+- `.github/workflows/deploy.yml`은 `refs/heads/dev`에서만 실행할 수 있으며, `drain_confirmed=true`는 **운영자가 사전에 수행한 차단/배수 확인 게이트**입니다(불리언 입력 자체가 트래픽을 배수하지 않음).
+- **Zero-Scale(`min=0`) fail-closed 게이트 (Task 2.40)**: 스테이징과 운영 모두 `MIN_INSTANCES=0` 배포는 `RUN_DISPATCH_MODE=cloud-tasks`를 필수 요구하며, 동일 프로젝트·리전(`asia-northeast3`)의 `CLOUD_TASKS_RUN_QUEUE_PATH`, 전용 `PROOVY_TASKS_SA_EMAIL`, `RUN_WORKER_AUTH_MODE=oidc`, `https://` `RUN_WORKER_AUDIENCE == status.url` 검증을 통과하지 못하면 인증·배포 전에 즉시 차단됩니다.
+- **긴급 `min=1` 롤백 스위치**: 코드 변경 없이 지연·콜드 스타트 완화가 필요하면 `workflow_dispatch`에서 `min_instances_override=1`을 선택해 즉시 `MIN_INSTANCES=1`로 복귀할 수 있습니다(`--max=1` 단일 인스턴스 상한 및 `--cpu-boost` 유지).
+- **유지보수 Cloud Run Job 동기화**: `cloud-tasks` 모드(`sync_maintenance_job=true`)에서는 서비스 승격 전 `proovy-server-maintenance-job`도 동일한 `${IMAGE}@${PUSHED_DIGEST}`와 `SPRING_PROFILES_ACTIVE=prod,maintenance-job`으로 갱신·검증합니다(`proovyCloudRunDeployer`에 `run.jobs.get`, `run.jobs.update` 권한 필요).
+- **최초 배포 재시도**. Scheduler가 아직 없으면 첫 Job 이미지 동기화에서 Job에 `proovy-maintenance-bootstrap=pending` 라벨을 함께 기록합니다. Job 갱신 뒤 배포가 끊겼다면 접수 차단과 실행 금지를 유지하고 같은 배포 워크플로를 다시 실행합니다. Ready 상태와 generation이 일치하고, Job이 skeleton이거나 digest 이미지와 해당 라벨을 가지고 있으며 실행 이력이 비어 있어야 Scheduler 부재가 허용됩니다. Scheduler를 확인한 후의 Job 동기화는 이 라벨을 제거합니다. 운영자가 라벨을 수동으로 추가할 필요는 없습니다.
+- 기존 앱 서비스에 Flyway(V10–V13)를 포함한 새 리비전을 올리기 전에는 라이브 경로 및 tag 경로의 신규 접수를 중지하고, 진행 중인 요청·업로드·비종료 run과 백그라운드 작업(예약된 자산 정리 포함)이 모두 정지·배수될 때까지 대기한 뒤 현재 이미지 digest·트래픽·스키마 기준선을 기록하고 검증이 끝날 때까지 접수 차단을 유지해야 합니다(초기 skeleton 서비스는 기존 앱 writer가 없음을 명시 확인; 실제 운영자 배수 증빙은 별도 릴리스 선행 조건).
+- 배포 시 기존 revision tag 유무를 먼저 검사하고, `--no-traffic`으로 리비전을 생성해 `Ready=True`와 `imageDigest` 일치를 확인한 뒤에만 `--to-revisions <REV>=100`으로 전환합니다.
+- 후보 전용/혼합 쓰기(V10 `purpose`·outbox, V11 `turn_attachment` staging, V12 `run_dispatch_reservations`, V13 유지보수 커서·썸네일 작업)가 발생한 뒤에는 **트래픽 전환만으로는 DB 롤백이 성립하지 않으므로**, 신규 접수를 닫은 상태에서 forward fix 또는 별도 계획된 스키마/데이터 복구를 사용하고 Brain·Front 버전 호환성을 함께 맞춥니다.

@@ -17,6 +17,7 @@ public class BrainIndexCallException extends RuntimeException {
         ASSET_READ_FAILED(true),
         UNAVAILABLE(true),
         TIMEOUT(true),
+        CALLER_BUDGET_EXCEEDED(true),
         TRANSPORT_LOST(true),
         CREDENTIALS_UNAVAILABLE(true),
         MALFORMED_RESPONSE(false),

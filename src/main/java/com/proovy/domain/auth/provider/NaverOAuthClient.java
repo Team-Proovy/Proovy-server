@@ -22,13 +22,16 @@ public class NaverOAuthClient {
 
     private final WebClient webClient;
 
-    @Value("${oauth.naver.client-id}")
+    @Value("${oauth.naver.enabled:true}")
+    private boolean enabled;
+
+    @Value("${oauth.naver.client-id:}")
     private String clientId;
 
-    @Value("${oauth.naver.client-secret}")
+    @Value("${oauth.naver.client-secret:}")
     private String clientSecret;
 
-    @Value("${oauth.naver.redirect-uri}")
+    @Value("${oauth.naver.redirect-uri:}")
     private String redirectUri;
 
     @Value("${oauth.naver.authorize-uri}")
@@ -40,10 +43,24 @@ public class NaverOAuthClient {
     @Value("${oauth.naver.user-info-uri}")
     private String userInfoUri;
 
+    public boolean isEnabled() {
+        return enabled
+                && clientId != null && !clientId.isBlank()
+                && clientSecret != null && !clientSecret.isBlank()
+                && redirectUri != null && !redirectUri.isBlank();
+    }
+
+    private void ensureEnabled() {
+        if (!isEnabled()) {
+            throw new BusinessException(ErrorCode.AUTH4003);
+        }
+    }
+
     /**
      * 네이버 로그인 URL 생성
      */
     public String generateAuthUrl(String state) {
+        ensureEnabled();
         return authorizeUri +
                 "?response_type=code" +
                 "&client_id=" + clientId +
@@ -57,6 +74,7 @@ public class NaverOAuthClient {
      * state는 프론트엔드에서 이미 검증됨
      */
     public NaverTokenResponse getAccessToken(String code) {
+        ensureEnabled();
         try {
             NaverTokenResponse response = webClient.post()
                     .uri(tokenUri)
@@ -103,6 +121,7 @@ public class NaverOAuthClient {
      * 액세스 토큰으로 사용자 정보 조회
      */
     public NaverUserResponse getUserInfo(String accessToken) {
+        ensureEnabled();
         try {
             NaverUserResponse response = webClient.get()
                     .uri(userInfoUri)

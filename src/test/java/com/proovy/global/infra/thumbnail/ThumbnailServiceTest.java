@@ -200,4 +200,27 @@ class ThumbnailServiceTest {
                 .extracting(e -> ((BusinessException) e).getErrorCode())
                 .isEqualTo(ErrorCode.ASSET4002);
     }
+
+    @Test
+    void createPdfThumbnailTimesOutWithinRemainingBudgetWhenRenderPermitsAreExhausted() throws Exception {
+        ThumbnailService thumbnailService = new ThumbnailService(
+                mock(GcsService.class),
+                mock(AssetRepository.class),
+                mock(ApplicationContext.class));
+
+        int totalPermits = thumbnailService.renderPermitsForTest().availablePermits();
+        thumbnailService.renderPermitsForTest().acquire(totalPermits);
+        try {
+            long startMs = System.currentTimeMillis();
+            assertThatThrownBy(() -> thumbnailService.createPdfThumbnail(new byte[] {'%', 'P', 'D', 'F'}, 80L))
+                    .isInstanceOf(BusinessException.class)
+                    .extracting(e -> ((BusinessException) e).getErrorCode())
+                    .isEqualTo(ErrorCode.COMMON500);
+            long elapsedMs = System.currentTimeMillis() - startMs;
+            // 무기한 대기(acquire)가 아니라 남은 시간 예산(80ms) 근방에서 즉시 실패해야 한다
+            assertThat(elapsedMs).isLessThan(1_500L);
+        } finally {
+            thumbnailService.renderPermitsForTest().release(totalPermits);
+        }
+    }
 }

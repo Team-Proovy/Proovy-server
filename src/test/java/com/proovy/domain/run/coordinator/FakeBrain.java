@@ -16,6 +16,7 @@ import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
@@ -50,7 +51,9 @@ final class FakeBrain implements AutoCloseable {
         /** 400 invalid_request */
         BAD_REQUEST,
         /** 검증된 substantive terminal이지만 run scope 밖 asset을 인용한다(수락 거부) */
-        OUT_OF_SCOPE_TERMINAL
+        OUT_OF_SCOPE_TERMINAL,
+        /** HTTP 요청을 받은 뒤 응답 헤더·첫 frame 없이 연결을 붙잡는다(cold Brain stall 재현) */
+        STALL_BEFORE_FIRST_FRAME
     }
 
     enum StatusMode {
@@ -72,6 +75,8 @@ final class FakeBrain implements AutoCloseable {
     private final Map<String, AtomicInteger> cursor = new ConcurrentHashMap<>();
     private final Map<String, StatusMode> statusModes = new ConcurrentHashMap<>();
     private final Map<String, AtomicInteger> statusFailures = new ConcurrentHashMap<>();
+    private final Map<String, Duration> firstFrameDelays = new ConcurrentHashMap<>();
+    private final Map<String, Duration> firstStatusDelays = new ConcurrentHashMap<>();
     private final Map<String, Delivery> lastByRun = new ConcurrentHashMap<>();
     private final Map<String, CountDownLatch> holds = new ConcurrentHashMap<>();
     private final List<Delivery> deliveries = new CopyOnWriteArrayList<>();
@@ -106,6 +111,16 @@ final class FakeBrain implements AutoCloseable {
     /** request_id의 다음 status 조회 {@code count}번을 500으로 답한다(조회 응답 유실 주입). */
     void failStatus(String requestId, int count) {
         statusFailures.put(requestId, new AtomicInteger(count));
+    }
+
+    /** request_id의 첫 stream 응답(헤더·첫 frame 전)을 한 번 지연시킨다(cold Brain 기동 재현). */
+    void delayFirstFrame(String requestId, Duration delay) {
+        firstFrameDelays.put(requestId, delay);
+    }
+
+    /** request_id의 첫 status 응답을 한 번 지연시킨다(cold Brain 기동 재현). */
+    void delayFirstStatus(String requestId, Duration delay) {
+        firstStatusDelays.put(requestId, delay);
     }
 
     void release(String requestId) {
@@ -149,6 +164,10 @@ final class FakeBrain implements AutoCloseable {
             if ("GET".equals(exchange.getRequestMethod())) {
                 statusCalls.add(runId);
                 Delivery last = lastByRun.get(runId);
+                Duration statusDelay = last == null ? null : firstStatusDelays.remove(last.requestId());
+                if (statusDelay != null) {
+                    sleepQuietly(statusDelay);
+                }
                 AtomicInteger failures = last == null ? null : statusFailures.get(last.requestId());
                 if (failures != null && failures.getAndDecrement() > 0) {
                     json(exchange, 500, JSON.createObjectNode().put("error", "internal"));
@@ -177,11 +196,32 @@ final class FakeBrain implements AutoCloseable {
         deliveries.add(delivery);
         lastByRun.put(runId, delivery);
         Step step = next(delivery.requestId());
+        if (step == Step.STALL_BEFORE_FIRST_FRAME) {
+            CountDownLatch hold = holds.computeIfAbsent(delivery.requestId(), key -> new CountDownLatch(1));
+            try {
+                hold.await(30, TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            return;
+        }
+        Duration delay = firstFrameDelays.remove(delivery.requestId());
+        if (delay != null) {
+            sleepQuietly(delay);
+        }
         switch (step) {
             case CAPACITY -> json(exchange, 503, JSON.createObjectNode().put("error", "unavailable")
                     .put("reason", "capacity"));
             case BAD_REQUEST -> json(exchange, 400, JSON.createObjectNode().put("error", "invalid_request"));
             default -> sse(exchange, delivery, step);
+        }
+    }
+
+    private static void sleepQuietly(Duration delay) {
+        try {
+            Thread.sleep(delay.toMillis());
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
         }
     }
 

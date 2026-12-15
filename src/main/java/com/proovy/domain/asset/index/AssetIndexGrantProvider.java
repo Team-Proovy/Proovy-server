@@ -1,6 +1,7 @@
 package com.proovy.domain.asset.index;
 
 import java.util.Optional;
+import java.util.function.LongSupplier;
 
 /**
  * 색인 job 전용 단기 서명 URL 발급 경계.
@@ -34,6 +35,13 @@ public interface AssetIndexGrantProvider {
      * {@link GrantOutcome}을 반환한다.
      */
     GrantOutcome resolveGrantFor(AssetIndexJob job);
+
+    /**
+     * 절대 {@code deadlineNanos}({@code Long.MAX_VALUE}이면 무제한) 내에서 DB 검증과 GCS 서명 URL 발급을 수행한다.
+     */
+    default GrantOutcome resolveGrantFor(AssetIndexJob job, long deadlineNanos, LongSupplier nanoTimeSupplier) {
+        return resolveGrantFor(job);
+    }
 
     /** 편의 메서드: 발급 성공 시에만 {@link JobAssetGrant}를 반환한다. */
     default Optional<JobAssetGrant> issueGrantFor(AssetIndexJob job) {

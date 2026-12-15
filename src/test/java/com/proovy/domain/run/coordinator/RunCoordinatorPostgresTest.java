@@ -6,6 +6,7 @@ import static org.mockito.Mockito.doThrow;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.proovy.domain.asset.service.StorageCleanupOutboxService;
 import com.proovy.domain.run.admission.RunAdmission;
 import com.proovy.domain.run.admission.RunAdmissionService;
 import com.proovy.domain.run.coordinator.FakeBrain.Delivery;
@@ -16,6 +17,7 @@ import com.proovy.domain.run.event.RunEventStore;
 import com.proovy.domain.run.terminal.RunTerminalService;
 import com.proovy.domain.usage.service.RequestUsageService;
 import com.proovy.support.db.PostgresTestDatabase;
+import java.lang.management.ManagementFactory;
 import java.sql.Connection;
 import java.sql.ResultSet;
 import java.sql.Statement;
@@ -33,9 +35,14 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.locks.LockSupport;
 import java.util.function.BooleanSupplier;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
@@ -44,12 +51,15 @@ import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
+import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
 import org.springframework.transaction.CannotCreateTransactionException;
 import org.springframework.transaction.support.TransactionTemplate;
+import org.springframework.transaction.support.DefaultTransactionStatus;
 
 /**
  * 실제 Postgres + 실제 {@code BrainRunClient} + loopback 가짜 Brain으로 coordinator(1.83)를 검사한다. 브라우저·SSE
@@ -72,7 +82,10 @@ import org.springframework.transaction.support.TransactionTemplate;
         "proovy.subscription.auto-renew-fixed-delay-ms=3600000",
         "proovy.brain.auth.mode=shared-token",
         "proovy.brain.auth.shared-token=t183-shared-token",
-        "proovy.brain.stream-idle-timeout=3s",
+        "proovy.brain.request-timeout=700ms",
+        "proovy.brain.first-status-timeout=2500ms",
+        "proovy.brain.stream-first-frame-timeout=3s",
+        "proovy.brain.stream-idle-timeout=1500ms",
         "proovy.run.coordinator.enabled=true",
         "proovy.run.coordinator.instance-id=t183-coordinator",
         "proovy.run.coordinator.max-concurrent-runs=2",
@@ -94,6 +107,9 @@ class RunCoordinatorPostgresTest {
 
     private static PostgresTestDatabase db;
     private static FakeBrain brain;
+
+    @MockitoBean
+    private StorageCleanupOutboxService storageCleanupOutboxService;
 
     @BeforeAll
     static void setUp() {
@@ -344,6 +360,48 @@ class RunCoordinatorPostgresTest {
     }
 
     @Test
+    void coldBrainFirstFrameLongerThanIdleTimeoutSucceedsOnFirstDelivery() {
+        String requestId = UUID.randomUUID().toString();
+        // 첫 frame이 stream-idle-timeout(1500ms)보다 길지만 stream-first-frame-timeout(3s) 안이다
+        brain.delayFirstFrame(requestId, Duration.ofMillis(1900));
+        RunAdmission run = admit(newUser(), requestId, null, Step.COMPLETE);
+
+        awaitStatus(run.runId(), "COMPLETED");
+
+        assertThat(brain.deliveries(requestId)).singleElement().satisfies(d -> {
+            assertThat(d.attempt()).isEqualTo(1);
+            assertThat(d.requestId()).isEqualTo(requestId);
+        });
+        assertThat(brain.statusCalls(run.runId().toString())).isZero();
+    }
+
+    @Test
+    void stalledFirstFrameReconcilesWithFirstStatusStartupBudgetAndPreservesIdsAndDeadline() {
+        String requestId = UUID.randomUUID().toString();
+        // 첫 stream은 헤더 없이 stall → stream-first-frame-timeout(3s) 후 reconcile 진입
+        // 첫 status 조회는 일반 request-timeout(700ms)보다 길지만 first-status-timeout(2500ms) 안이다
+        brain.delayFirstStatus(requestId, Duration.ofMillis(1100));
+        RunAdmission run = admit(newUser(), requestId, StatusMode.ABSENT,
+                Step.STALL_BEFORE_FIRST_FRAME, Step.COMPLETE);
+        try {
+            awaitStatus(run.runId(), "COMPLETED");
+        } finally {
+            brain.release(requestId);
+        }
+
+        assertThat(brain.statusCalls(run.runId().toString())).isEqualTo(1);
+        List<Delivery> sent = brain.deliveries(requestId);
+        assertThat(sent).hasSize(2);
+        assertThat(sent).extracting(Delivery::runId).containsOnly(run.runId().toString());
+        assertThat(sent).extracting(Delivery::requestId).containsOnly(requestId);
+        assertThat(sent).extracting(Delivery::attempt).containsOnly(1);
+        assertThat(sent).extracting(Delivery::fenceToken).containsOnly(sent.get(0).fenceToken());
+        assertThat(sent).extracting(Delivery::fingerprint).containsOnly(sent.get(0).fingerprint());
+        assertThat(sent).extracting(Delivery::deadline).containsOnly(sent.get(0).deadline());
+        assertThat(runRow(run.runId()).get("attempt")).isEqualTo(1);
+    }
+
+    @Test
     void transactionAcquisitionFailureDuringStreamReconcilesInsteadOfAbandoningTheRun() {
         String requestId = UUID.randomUUID().toString();
         // 첫 Activity 저장에서 transaction을 열지 못한다(연결 획득 실패). 다음 시도부터는 실제 저장소
@@ -465,6 +523,285 @@ class RunCoordinatorPostgresTest {
         terminals.failByServer(run.runId(), 1, (String) row.get("fence_token"), RunFailureCode.INTERNAL_ERROR, true);
         awaitStatus(run.runId(), "FAILED");
         await(coordinator::isLeader);
+    }
+
+    @Test
+    void shutdownCancelsStalledColdBrainWaitQuicklyAndExpiresLeaseWithoutCancelingBrain() {
+        String requestId = UUID.randomUUID().toString();
+        RunAdmission run = admit(newUser(), requestId, StatusMode.ABSENT, Step.STALL_BEFORE_FIRST_FRAME);
+        await(() -> !brain.deliveries(requestId).isEmpty());
+
+        long started = System.nanoTime();
+        coordinator.stop();
+        Duration stopElapsed = Duration.ofNanos(System.nanoTime() - started);
+        try {
+            // stalled first-frame(3s)을 기다리지 않고 shutdown 신호로 즉시 정리된다
+            assertThat(stopElapsed).isLessThan(Duration.ofSeconds(2));
+            Map<String, Object> row = runRow(run.runId());
+            assertThat(row.get("status")).isEqualTo("RUNNING");
+            assertThat(row.get("completed_at")).isNull();
+            assertThat(jdbc.queryForObject("SELECT lease_expires_at <= now() FROM ai_runs WHERE run_id = ?",
+                    Boolean.class, run.runId())).isTrue();
+            assertThat(coordinator.slotsInUse()).isZero();
+            assertThat(coordinator.isExecuting(run.runId())).isFalse();
+        } finally {
+            brain.release(requestId);
+            Map<String, Object> row = runRow(run.runId());
+            terminals.failByServer(run.runId(), 1, (String) row.get("fence_token"), RunFailureCode.INTERNAL_ERROR, true);
+            coordinator.start();
+        }
+        awaitStatus(run.runId(), "FAILED");
+        await(coordinator::isLeader);
+    }
+
+    @Test
+    void wakeExpiresClaimCommittedAfterStopStarts() throws Exception {
+        coordinator.stop();
+        UUID runId = insertPendingRun(newUser(), Instant.now().plusSeconds(300));
+        var atCommit = new CountDownLatch(1);
+        var interruptedAtCommit = new AtomicBoolean();
+        var firstCommit = new AtomicBoolean(true);
+        var manager = new DataSourceTransactionManager(jdbc.getDataSource()) {
+            @Override
+            protected void doCommit(DefaultTransactionStatus status) {
+                boolean gated = firstCommit.getAndSet(false);
+                if (gated) {
+                    atCommit.countDown();
+                    try {
+                        new CountDownLatch(1).await(5, TimeUnit.SECONDS);
+                        throw new AssertionError("stop did not interrupt the committing wake");
+                    } catch (InterruptedException expected) {
+                        interruptedAtCommit.set(true);
+                    }
+                }
+                super.doCommit(status);
+                if (gated) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+        };
+        var isolatedClaims = new RunClaimStore(jdbc, new TransactionTemplate(manager));
+        var wakeCoordinator = isolatedWakeCoordinator(isolatedClaims);
+        ExecutorService pool = Executors.newSingleThreadExecutor();
+        try {
+            wakeCoordinator.start();
+            Future<RunCoordinator.WakeExecutionOutcome> wake =
+                    pool.submit(() -> wakeCoordinator.executeSynchronouslyForWake(runId));
+            assertThat(atCommit.await(5, TimeUnit.SECONDS)).isTrue();
+            assertThat(runRow(runId).get("status")).isEqualTo("PENDING");
+            wakeCoordinator.stop();
+            assertThat(interruptedAtCommit).isTrue();
+            assertThat(wake.get(5, TimeUnit.SECONDS)).isEqualTo(RunCoordinator.WakeExecutionOutcome.NONTERMINAL_RETRY);
+            assertThat(runRow(runId)).containsEntry("status", "RUNNING").containsEntry("attempt", 1);
+            assertThat(wakeCoordinator.slotsInUse()).isZero();
+            assertThat(brain.deliveries()).noneMatch(delivery -> delivery.runId().equals(runId.toString()));
+            assertThat(claims.takeOverById(runId, "next-instance", Duration.ofSeconds(30))).isPresent();
+        } finally {
+            wakeCoordinator.stop();
+            pool.shutdownNow();
+            Map<String, Object> row = runRow(runId);
+            terminals.failByServer(runId, (int) row.get("attempt"), (String) row.get("fence_token"),
+                    RunFailureCode.INTERNAL_ERROR, true);
+            coordinator.start();
+            await(coordinator::isLeader);
+        }
+    }
+
+    @Test
+    void claimPhaseInterruptCannotReachCommittedLeaseHandoff() throws Exception {
+        coordinator.stop();
+        UUID runId = insertPendingRun(newUser(), Instant.now().plusSeconds(300));
+        var atCommit = new CountDownLatch(1);
+        var allowCommit = new CountDownLatch(1);
+        var claimInterruptDelivered = new CountDownLatch(1);
+        var expiryEntered = new CountDownLatch(1);
+        var phaseBlockedOnStop = new AtomicBoolean();
+        var firstCommit = new AtomicBoolean(true);
+        var manager = new DataSourceTransactionManager(jdbc.getDataSource()) {
+            @Override
+            protected void doCommit(DefaultTransactionStatus status) {
+                if (firstCommit.getAndSet(false)) {
+                    atCommit.countDown();
+                    try {
+                        assertThat(allowCommit.await(5, TimeUnit.SECONDS)).isTrue();
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        throw new AssertionError(e);
+                    }
+                }
+                super.doCommit(status);
+            }
+        };
+        var isolatedClaims = new RunClaimStore(jdbc, new TransactionTemplate(manager)) {
+            @Override
+            public boolean expireLeaseBounded(ClaimedRun claim, String owner, Duration timeout,
+                    BooleanSupplier shouldAbort) {
+                expiryEntered.countDown();
+                try {
+                    assertThat(claimInterruptDelivered.await(2, TimeUnit.SECONDS)).isTrue();
+                } catch (InterruptedException expected) {
+                    Thread.currentThread().interrupt();
+                }
+                return super.expireLeaseBounded(claim, owner, timeout, shouldAbort);
+            }
+        };
+        var wakeCoordinator = isolatedWakeCoordinator(isolatedClaims);
+        var wake = new FutureTask<>(() -> wakeCoordinator.executeSynchronouslyForWake(runId));
+        Thread stopper = Thread.currentThread();
+        var threads = ManagementFactory.getThreadMXBean();
+        Thread wakeThread = new Thread(wake, "committed-wake-test") {
+            @Override
+            public void interrupt() {
+                if (Thread.currentThread() == stopper && claimInterruptDelivered.getCount() != 0) {
+                    // Give the committed wake a chance to cross phases before delivering stop's interrupt.
+                    allowCommit.countDown();
+                    long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+                    while (expiryEntered.getCount() != 0 && System.nanoTime() < until) {
+                        var info = threads.getThreadInfo(threadId());
+                        if (info != null && info.getThreadState() == State.BLOCKED
+                                && info.getLockOwnerId() == stopper.threadId()) {
+                            phaseBlockedOnStop.set(true);
+                            break;
+                        }
+                        LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(1));
+                    }
+                    try {
+                        super.interrupt();
+                    } finally {
+                        claimInterruptDelivered.countDown();
+                    }
+                } else {
+                    super.interrupt();
+                }
+            }
+        };
+        try {
+            wakeCoordinator.start();
+            wakeThread.start();
+            assertThat(atCommit.await(5, TimeUnit.SECONDS)).isTrue();
+            long stopStarted = System.nanoTime();
+            wakeCoordinator.stop();
+            assertThat(Duration.ofNanos(System.nanoTime() - stopStarted)).isLessThan(Duration.ofMillis(3_500));
+            assertThat(wake.get(5, TimeUnit.SECONDS)).isEqualTo(RunCoordinator.WakeExecutionOutcome.NONTERMINAL_RETRY);
+            assertThat(runRow(runId)).containsEntry("status", "RUNNING").containsEntry("attempt", 1);
+            assertThat(wakeCoordinator.slotsInUse()).isZero();
+            assertThat(brain.deliveries()).noneMatch(delivery -> delivery.runId().equals(runId.toString()));
+            assertThat(claims.takeOverById(runId, "next-instance", Duration.ofSeconds(30))).isPresent();
+            assertThat(phaseBlockedOnStop).isTrue();
+        } finally {
+            allowCommit.countDown();
+            claimInterruptDelivered.countDown();
+            wakeCoordinator.stop();
+            wakeThread.join(5_000);
+            Map<String, Object> row = runRow(runId);
+            terminals.failByServer(runId, (int) row.get("attempt"), (String) row.get("fence_token"),
+                    RunFailureCode.INTERNAL_ERROR, true);
+            coordinator.start();
+            await(coordinator::isLeader);
+        }
+    }
+
+    private RunCoordinator isolatedWakeCoordinator(RunClaimStore isolatedClaims) {
+        var props = new RunCoordinatorProperties(
+                true, "commit-stop-test", 1,
+                new RunCoordinatorProperties.BrainCapacity(1, 1),
+                Duration.ofSeconds(10), Duration.ofSeconds(10), Duration.ofSeconds(90),
+                Duration.ofSeconds(10), Duration.ZERO,
+                new RunCoordinatorProperties.Redelivery(1, 1, Duration.ofMillis(100), Duration.ofMillis(500)),
+                new RunCoordinatorProperties.Recovery(Duration.ofSeconds(10), 1, 1),
+                Duration.ZERO, Duration.ofSeconds(3));
+        var metrics = new RunCoordinatorMetrics(new io.micrometer.core.instrument.simple.SimpleMeterRegistry());
+        var deps = new RunExecution.Dependencies(null, null, null, isolatedClaims, null, null, props, metrics,
+                "commit-stop-test", java.time.Clock.systemUTC());
+        return new RunCoordinator(props, isolatedClaims, null, deps, metrics, false);
+    }
+
+    @Test
+    void stopDuringRealHikariConnectionWaitAbortsClaimWithZeroWritesAndBoundedPoolClose() throws Exception {
+        // 별도 1-커넥션 HikariDataSource를 포화시켜 실제 HikariPool.getConnection() 대기 중 stop() 경합을 강제한다.
+        // Spring 공용 coordinator가 PENDING run을 가로채지 않게 일시 중지 후 복원한다.
+        coordinator.stop();
+        com.zaxxer.hikari.HikariConfig cfg = new com.zaxxer.hikari.HikariConfig();
+        cfg.setJdbcUrl(db.jdbcUrl());
+        cfg.setUsername(PostgresTestDatabase.adminUser());
+        cfg.setPassword(PostgresTestDatabase.adminPassword());
+        cfg.setMaximumPoolSize(1);
+        cfg.setMinimumIdle(1);
+        // 의도적으로 shutdownTimeout(600ms)보다 훨씬 긴 5s connectionTimeout을 설정해 stop() 인터럽트 경로를 검증한다.
+        cfg.setConnectionTimeout(5_000);
+        cfg.setValidationTimeout(1_000);
+        cfg.addDataSourceProperty("connectTimeout", "2");
+        cfg.addDataSourceProperty("socketTimeout", "5");
+        cfg.addDataSourceProperty("cancelSignalTimeout", "1");
+
+        UUID runId = insertPendingRun(newUser(), Instant.now().plusSeconds(300));
+        com.zaxxer.hikari.HikariDataSource ds = new com.zaxxer.hikari.HikariDataSource(cfg);
+        ExecutorService pool = Executors.newSingleThreadExecutor();
+        Connection heldConnection = null;
+        try {
+            JdbcTemplate isolatedJdbc = new JdbcTemplate(ds);
+            TransactionTemplate isolatedTx = new TransactionTemplate(
+                    new org.springframework.jdbc.datasource.DataSourceTransactionManager(ds));
+            RunClaimStore isolatedClaims = new RunClaimStore(isolatedJdbc, isolatedTx);
+            RunCoordinatorProperties shortStopProps = new RunCoordinatorProperties(
+                    true, "t238-hikari-stop", 1,
+                    new RunCoordinatorProperties.BrainCapacity(1, 1),
+                    Duration.ofSeconds(10), Duration.ofSeconds(10), Duration.ofSeconds(30),
+                    Duration.ofSeconds(10), Duration.ZERO,
+                    new RunCoordinatorProperties.Redelivery(1, 1, Duration.ofMillis(100), Duration.ofMillis(500)),
+                    new RunCoordinatorProperties.Recovery(Duration.ofSeconds(10), 1, 1),
+                    Duration.ZERO, Duration.ofMillis(600));
+            RunCoordinatorMetrics isolatedMetrics = new RunCoordinatorMetrics(
+                    new io.micrometer.core.instrument.simple.SimpleMeterRegistry());
+            RunExecution.Dependencies deps = new RunExecution.Dependencies(
+                    null, null, null, isolatedClaims, null, null, shortStopProps, isolatedMetrics,
+                    "t238-hikari-stop", java.time.Clock.systemUTC());
+            RunCoordinator isolatedCoordinator = new RunCoordinator(
+                    shortStopProps, isolatedClaims, null, deps, isolatedMetrics, false);
+            isolatedCoordinator.start();
+
+            // 1) 유일한 Hikari 커넥션을 점유해 풀을 완전히 고갈시킨다.
+            heldConnection = ds.getConnection();
+            Future<RunCoordinator.WakeExecutionOutcome> wakeFuture =
+                    pool.submit(() -> isolatedCoordinator.executeSynchronouslyForWake(runId));
+            await(() -> ds.getHikariPoolMXBean().getThreadsAwaitingConnection() == 1);
+
+            // 2) 연결 획득 대기 중 stop() 호출: 5s connectionTimeout을 기다리지 않고 shutdownTimeout(600ms) 안에 끝나야 한다.
+            long stopStarted = System.nanoTime();
+            isolatedCoordinator.stop();
+            Duration stopElapsed = Duration.ofNanos(System.nanoTime() - stopStarted);
+            assertThat(stopElapsed).isLessThan(Duration.ofMillis(1_200));
+            assertThat(wakeFuture.get(3, java.util.concurrent.TimeUnit.SECONDS))
+                    .isEqualTo(RunCoordinator.WakeExecutionOutcome.NONTERMINAL_RETRY);
+            assertThat(isolatedCoordinator.slotsInUse()).isZero();
+
+            // 3) 커넥션을 반환한 뒤에도 늦은 RUNNING claim 쓰기가 커밋되지 않았음을 실제 DB에서 검증한다.
+            heldConnection.close();
+            heldConnection = null;
+            Map<String, Object> row = runRow(runId);
+            assertThat(row.get("status")).isEqualTo("PENDING");
+            assertThat(row.get("attempt")).isEqualTo(0);
+            assertThat(row.get("lease_owner")).isNull();
+
+            // 4) 실제 HikariDataSource.close()가 Cloud Run pool-close 예산(1.5s) 안에 완료된다.
+            long closeStarted = System.nanoTime();
+            ds.close();
+            assertThat(Duration.ofNanos(System.nanoTime() - closeStarted)).isLessThan(Duration.ofMillis(1_500));
+        } finally {
+            if (heldConnection != null) {
+                try {
+                    heldConnection.close();
+                } catch (Exception ignored) {
+                }
+            }
+            if (!ds.isClosed()) {
+                ds.close();
+            }
+            pool.shutdownNow();
+            terminals.failByServer(runId, 0, null, RunFailureCode.INTERNAL_ERROR, true);
+            coordinator.start();
+            await(coordinator::isLeader);
+        }
     }
 
     // ------------------------------------------------------------------
