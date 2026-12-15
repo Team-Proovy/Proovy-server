@@ -34,6 +34,7 @@ import com.proovy.global.infra.brain.BrainIndexCallException;
 import com.proovy.global.infra.brain.BrainIndexClient;
 import com.proovy.global.infra.brain.BrainIndexWire;
 import com.proovy.global.infra.gcs.GcsService;
+import com.proovy.global.infra.thumbnail.ThumbnailService;
 import com.proovy.support.db.PostgresTestDatabase;
 import java.awt.Color;
 import java.awt.image.BufferedImage;
@@ -124,6 +125,8 @@ class AssetIndexCoordinationPostgresTest {
 
     @MockitoBean GcsService gcsService;
     @MockitoBean BrainIndexClient brainIndexClient;
+    // PDF 커밋 직후의 비동기 썸네일 읽기가 다음 업로드의 GCS stubbing과 경합하지 않게 한다.
+    @MockitoBean ThumbnailService thumbnailService;
 
     @BeforeEach
     void resetMocksAndTables() {
@@ -172,6 +175,8 @@ class AssetIndexCoordinationPostgresTest {
         Integer imgJobCount = jdbc.queryForObject(
                 "SELECT count(*) FROM asset_index_jobs WHERE asset_id = ?", Integer.class, noteImg.getAssetId());
         assertThat(imgJobCount).isZero();
+        verify(thumbnailService).enqueuePdfThumbnailJobInCurrentTx(notePdf.getAssetId());
+        verify(thumbnailService).enqueuePdfThumbnailJobInCurrentTx(turnPdf.getAssetId());
     }
 
     @Test
