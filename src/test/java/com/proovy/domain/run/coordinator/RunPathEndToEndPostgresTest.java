@@ -173,11 +173,17 @@ class RunPathEndToEndPostgresTest {
 
     @Test
     void onlyTheNewRunRoutesExistForExecutionAndUsage() {
+        java.util.Set<String> allowedInternalWorkerRoutes = java.util.Set.of(
+                "/internal/v1/worker/runs/execute",
+                "/internal/v1/worker/runs/cancel-finalize",
+                "/internal/v1/worker/runs/repair",
+                "/internal/v1/worker/wakes");
         Map<String, String> routes = mappings.getHandlerMethods().keySet().stream()
                 .flatMap(info -> info.getPatternValues().stream()
                         .map(pattern -> Map.entry(pattern, info.getMethodsCondition().toString())))
                 .collect(Collectors.toMap(Map.Entry::getKey, Map.Entry::getValue, (a, b) -> a + b));
-        assertThat(routes.keySet()).noneMatch(path -> path.startsWith("/internal"))
+        assertThat(routes.keySet())
+                .noneMatch(path -> path.startsWith("/internal") && !allowedInternalWorkerRoutes.contains(path))
                 .noneMatch(path -> path.contains("/stream"))
                 .noneMatch(path -> path.startsWith("/api/credits/") && !path.equals("/api/credits/balance")
                         && !path.equals("/api/credits/history"));

@@ -7,6 +7,7 @@ import org.springframework.boot.context.properties.EnableConfigurationProperties
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.transaction.PlatformTransactionManager;
 
 @Configuration
 @EnableConfigurationProperties(AssetIndexProperties.class)
@@ -16,8 +17,11 @@ public class AssetIndexConfig {
     public AssetIndexGrantProvider assetIndexGrantProvider(
             JdbcTemplate jdbcTemplate,
             GcsService gcsService,
-            AssetIndexProperties properties) {
-        return new StorageBackedAssetIndexGrantProvider(jdbcTemplate, gcsService, properties.grantTtlMinutes());
+            AssetIndexProperties properties,
+            ObjectProvider<PlatformTransactionManager> transactionManagerProvider) {
+        return new StorageBackedAssetIndexGrantProvider(
+                jdbcTemplate, gcsService, properties.grantTtlMinutes(),
+                transactionManagerProvider.getIfAvailable());
     }
 
     @Bean

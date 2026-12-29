@@ -1,9 +1,15 @@
 package com.proovy.domain.asset.index;
 
+import com.proovy.global.infra.gcs.GcsDeadlineContext;
 import com.proovy.global.infra.gcs.GcsService;
+import com.proovy.global.maintenance.DbDeadlineSupport;
 import java.util.List;
 import java.util.Objects;
+import java.util.function.LongSupplier;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionDefinition;
+import org.springframework.transaction.support.TransactionTemplate;
 
 /**
  * DB 승인 상태(job RUNNING·유효 lease/fence + asset ACTIVE NOTE_ASSET PDF + note ACTIVE + sha256/page_count 일치)를
@@ -42,22 +48,84 @@ public class StorageBackedAssetIndexGrantProvider implements AssetIndexGrantProv
     private final JdbcTemplate jdbc;
     private final GcsService gcsService;
     private final int grantTtlMinutes;
+    private final TransactionTemplate readOnlyTx;
 
     public StorageBackedAssetIndexGrantProvider(JdbcTemplate jdbc, GcsService gcsService, int grantTtlMinutes) {
+        this(jdbc, gcsService, grantTtlMinutes, null);
+    }
+
+    public StorageBackedAssetIndexGrantProvider(
+            JdbcTemplate jdbc,
+            GcsService gcsService,
+            int grantTtlMinutes,
+            PlatformTransactionManager transactionManager) {
         this.jdbc = Objects.requireNonNull(jdbc, "jdbc");
         this.gcsService = Objects.requireNonNull(gcsService, "gcsService");
         if (grantTtlMinutes <= 0) {
             throw new IllegalArgumentException("grantTtlMinutes must be positive");
         }
         this.grantTtlMinutes = grantTtlMinutes;
+        if (transactionManager != null) {
+            TransactionTemplate tx = new TransactionTemplate(transactionManager);
+            tx.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+            tx.setReadOnly(true);
+            this.readOnlyTx = tx;
+        } else {
+            this.readOnlyTx = null;
+        }
     }
 
     @Override
     public GrantOutcome resolveGrantFor(AssetIndexJob job) {
+        return resolveGrantFor(job, Long.MAX_VALUE, null);
+    }
+
+    @Override
+    public GrantOutcome resolveGrantFor(AssetIndexJob job, long deadlineNanos, LongSupplier nanoTimeSupplier) {
         if (job == null || job.fenceToken() == null || job.leaseOwner() == null) {
             return new GrantOutcome.LeaseLost();
         }
-        List<InspectionRow> rows = jdbc.query(
+        LongSupplier clock = nanoTimeSupplier != null ? nanoTimeSupplier : System::nanoTime;
+        List<InspectionRow> rows;
+        if (DbDeadlineSupport.isBounded(deadlineNanos)) {
+            DbDeadlineSupport.requireRemainingMs(deadlineNanos, clock, DbDeadlineSupport.MAX_SINGLE_STATEMENT_TIMEOUT_MS);
+            if (readOnlyTx != null) {
+                rows = readOnlyTx.execute(status -> {
+                    DbDeadlineSupport.applyToJdbc(
+                            jdbc, deadlineNanos, clock, DbDeadlineSupport.MAX_SINGLE_STATEMENT_TIMEOUT_MS);
+                    return queryInspectionRows(job);
+                });
+            } else {
+                rows = queryInspectionRows(job);
+            }
+        } else {
+            rows = queryInspectionRows(job);
+        }
+        if (rows == null || rows.isEmpty()) {
+            return new GrantOutcome.LeaseLost();
+        }
+        InspectionRow row = rows.getFirst();
+        if (!row.leaseValid()) {
+            return new GrantOutcome.LeaseLost();
+        }
+        if (!row.assetValid() || row.objectKey() == null || row.objectKey().isBlank()) {
+            return new GrantOutcome.AssetUnavailable();
+        }
+        if (DbDeadlineSupport.isBounded(deadlineNanos)) {
+            DbDeadlineSupport.requireRemainingMs(deadlineNanos, clock, DbDeadlineSupport.MAX_SINGLE_STATEMENT_TIMEOUT_MS);
+        }
+        String readUrl;
+        try (GcsDeadlineContext.Scope ignored = GcsDeadlineContext.scope(deadlineNanos, clock)) {
+            readUrl = gcsService.generatePresignedReadUrl(row.objectKey(), grantTtlMinutes);
+        }
+        if (readUrl == null || readUrl.isBlank()) {
+            throw new IllegalStateException("GCS signed read URL returned blank");
+        }
+        return new GrantOutcome.Issued(new JobAssetGrant(readUrl, row.fileSize()));
+    }
+
+    private List<InspectionRow> queryInspectionRows(AssetIndexJob job) {
+        return jdbc.query(
                 INSPECT_JOB_ASSET_SQL,
                 (rs, rowNum) -> {
                     long size = rs.getLong("file_size");
@@ -70,20 +138,5 @@ public class StorageBackedAssetIndexGrantProvider implements AssetIndexGrantProv
                 job.fenceToken(),
                 job.leaseOwner(),
                 job.jobId());
-        if (rows.isEmpty()) {
-            return new GrantOutcome.LeaseLost();
-        }
-        InspectionRow row = rows.getFirst();
-        if (!row.leaseValid()) {
-            return new GrantOutcome.LeaseLost();
-        }
-        if (!row.assetValid() || row.objectKey() == null || row.objectKey().isBlank()) {
-            return new GrantOutcome.AssetUnavailable();
-        }
-        String readUrl = gcsService.generatePresignedReadUrl(row.objectKey(), grantTtlMinutes);
-        if (readUrl == null || readUrl.isBlank()) {
-            throw new IllegalStateException("GCS signed read URL returned blank");
-        }
-        return new GrantOutcome.Issued(new JobAssetGrant(readUrl, row.fileSize()));
     }
 }

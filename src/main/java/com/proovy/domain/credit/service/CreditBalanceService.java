@@ -11,7 +11,6 @@ import jakarta.persistence.EntityManager;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.dao.DataIntegrityViolationException;
-import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
@@ -177,13 +176,23 @@ public class CreditBalanceService {
     }
 
     /**
-     * 매일 0시에 만료된 일일 크레딧 초기화 (Asia/Seoul 기준)
+     * 만료된 일일 크레딧 잔여 안전 스윕 (Asia/Seoul 기준).
+     *
+     * <p>1차 경로는 조회({@link #getBalanceSnapshot}) 및 잠금 차감/지급({@link #lockAndRefresh}) 시 지연 초기화이며,
+     * 이 메서드는 유지보수 Job 또는 선택적 스케줄러에서 미접속 계정의 잔여 만료 행을 bounded 시간 예산 내 정리한다.
      */
-    @Scheduled(cron = "0 0 0 * * *", zone = "Asia/Seoul")
     @Transactional(readOnly = true)
     public void resetExpiredDailyCredits() {
+        resetExpiredDailyCredits(Long.MAX_VALUE);
+    }
+
+    @Transactional(readOnly = true)
+    public int resetExpiredDailyCredits(long timeBudgetMs) {
+        long deadlineNanos = timeBudgetMs == Long.MAX_VALUE
+                ? Long.MAX_VALUE
+                : System.nanoTime() + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(Math.max(1L, timeBudgetMs));
         LocalDateTime now = nowInBillingZone();
-        log.info("[DailyCredit] 일일 크레딧 초기화 스케줄러 시작: {}", now);
+        log.info("[DailyCredit] 일일 크레딧 잔여 만료 안전 스윕 시작: {}", now);
 
         List<Long> expiredCreditIds = creditBalanceRepository.findExpiredDailyCreditIds(
                 now, DAILY_CREDIT_RESET_BATCH_SIZE);
@@ -191,11 +200,16 @@ public class CreditBalanceService {
         int totalProcessed = 0;
         int iteration = 0;
 
-        while (!expiredCreditIds.isEmpty() && iteration < MAX_DAILY_CREDIT_RESET_ITERATIONS) {
+        while (!expiredCreditIds.isEmpty()
+                && iteration < MAX_DAILY_CREDIT_RESET_ITERATIONS
+                && System.nanoTime() < deadlineNanos) {
             iteration++;
             int processedCount = 0;
 
             for (Long creditBalanceId : expiredCreditIds) {
+                if (System.nanoTime() >= deadlineNanos) {
+                    break;
+                }
                 if (resetDailyCreditInNewTransaction(creditBalanceId, now)) {
                     processedCount++;
                 }
@@ -205,17 +219,22 @@ public class CreditBalanceService {
             log.info("[DailyCredit] 일일 크레딧 초기화 배치 완료: batchSize={}, processed={}, total={}",
                     expiredCreditIds.size(), processedCount, totalProcessed);
 
+            if (processedCount == 0 || System.nanoTime() >= deadlineNanos) {
+                break;
+            }
+
             // 다음 배치 조회
             expiredCreditIds = creditBalanceRepository.findExpiredDailyCreditIds(
                     now, DAILY_CREDIT_RESET_BATCH_SIZE);
         }
 
-        if (!expiredCreditIds.isEmpty()) {
+        if (!expiredCreditIds.isEmpty() && iteration >= MAX_DAILY_CREDIT_RESET_ITERATIONS) {
             log.warn("[DailyCredit] 최대 반복 횟수 초과로 배치 중단: iteration={}, remainingBatchSize={}, totalProcessed={}",
                     iteration, expiredCreditIds.size(), totalProcessed);
         }
 
-        log.info("[DailyCredit] 일일 크레딧 초기화 스케줄러 완료: totalProcessed={}", totalProcessed);
+        log.info("[DailyCredit] 일일 크레딧 잔여 만료 안전 스윕 완료: totalProcessed={}", totalProcessed);
+        return totalProcessed;
     }
 
     private boolean resetDailyCreditInNewTransaction(Long creditBalanceId, LocalDateTime now) {

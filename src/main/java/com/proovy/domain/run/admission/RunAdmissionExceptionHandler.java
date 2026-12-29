@@ -1,5 +1,6 @@
 package com.proovy.domain.run.admission;
 
+import com.proovy.domain.run.dispatch.RunDispatchUnavailableException;
 import com.proovy.global.response.ApiResponse;
 import com.proovy.global.response.ErrorCode;
 import lombok.extern.slf4j.Slf4j;
@@ -30,5 +31,14 @@ public class RunAdmissionExceptionHandler {
         e.retryAfterSeconds().ifPresent(seconds -> response.header(HttpHeaders.RETRY_AFTER, Long.toString(seconds)));
         return response.body(e.activeRun().<ApiResponse<Object>>map(conflict -> ApiResponse.failure(code, conflict))
                 .orElseGet(() -> ApiResponse.failure(code)));
+    }
+
+    @ExceptionHandler(RunDispatchUnavailableException.class)
+    public ResponseEntity<ApiResponse<Object>> handleUnavailable(RunDispatchUnavailableException e) {
+        log.warn("run dispatch unavailable before commit: {}", e.getMessage());
+        return ResponseEntity.status(ErrorCode.COMMON503.getHttpStatus())
+                .contentType(MediaType.APPLICATION_JSON)
+                .header(HttpHeaders.RETRY_AFTER, Long.toString(e.retryAfterSeconds()))
+                .body(ApiResponse.failure(ErrorCode.COMMON503));
     }
 }

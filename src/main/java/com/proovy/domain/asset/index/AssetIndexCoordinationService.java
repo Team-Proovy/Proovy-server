@@ -5,6 +5,7 @@ import com.proovy.domain.run.brain.NoteAssetIndexStatus;
 import com.proovy.global.infra.brain.BrainIndexCallException;
 import com.proovy.global.infra.brain.BrainIndexClient;
 import com.proovy.global.infra.brain.BrainIndexWire;
+import com.proovy.global.maintenance.DbDeadlineSupport;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collection;
@@ -20,6 +21,7 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.LongSupplier;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.DisposableBean;
 import org.springframework.beans.factory.ObjectProvider;
@@ -201,6 +203,9 @@ public class AssetIndexCoordinationService implements DisposableBean {
         }
     }
 
+    public record BoundedRevokeDrainResult(int completed, boolean deferred) {
+    }
+
     /** 만기된 PENDING revoke outbox 항목을 유한 청크 + 호출별 고유 토큰으로 선점 후 재전송한다. */
     public int drainDueRevokes(int batchLimit) {
         if (brainIndexClientProvider.getIfAvailable() == null || batchLimit <= 0) {
@@ -225,24 +230,120 @@ public class AssetIndexCoordinationService implements DisposableBean {
         return totalCompleted;
     }
 
+    /**
+     * 유지보수 Job 등 유한 예산 호출자용: 만기 PENDING revoke outbox 항목을
+     * {@code batchLimit}와 절대 시간 예산({@code timeBudgetMs}) 내에서 선점·전달한다.
+     * 예산이 소진되면 미처리 선점 행의 lease를 반납하고 {@code deferred=true}를 반환한다.
+     */
+    public BoundedRevokeDrainResult drainDueRevokesBounded(
+            int batchLimit, long timeBudgetMs, LongSupplier nanoTimeSupplier) {
+        if (brainIndexClientProvider.getIfAvailable() == null || batchLimit <= 0) {
+            return new BoundedRevokeDrainResult(0, false);
+        }
+        LongSupplier clock = nanoTimeSupplier != null ? nanoTimeSupplier : System::nanoTime;
+        long totalBudgetMs = Math.max(1L, timeBudgetMs);
+        long deadlineNanos = clock.getAsLong() + TimeUnit.MILLISECONDS.toNanos(totalBudgetMs);
+        long commitReserveNanos = TimeUnit.MILLISECONDS.toNanos(
+                Math.min(2_000L, Math.max(0L, totalBudgetMs / 5L)));
+
+        int totalCompleted = 0;
+        int remaining = batchLimit;
+        boolean deferred = false;
+        try {
+            while (remaining > 0) {
+                if (deadlineNanos - clock.getAsLong() <= commitReserveNanos) {
+                    deferred = hasDuePendingSafely(deadlineNanos, clock);
+                    break;
+                }
+                int chunk = Math.min(remaining, MAX_CLAIM_BATCH_SIZE);
+                String claimToken = newClaimToken();
+                List<AssetIndexRevokeOutboxStore.RevokeOutboxEntry> claimed =
+                        revokeOutboxStore.claimDuePending(
+                                claimToken, properties.revokeLeaseTtl(), chunk, deadlineNanos, clock);
+                if (claimed.isEmpty()) {
+                    break;
+                }
+                BoundedRevokeDrainResult chunkRes = dispatchRevokeEntriesBounded(
+                        claimed, deadlineNanos, commitReserveNanos, clock);
+                totalCompleted += chunkRes.completed();
+                remaining -= claimed.size();
+                if (chunkRes.deferred()) {
+                    deferred = true;
+                    break;
+                }
+                if (claimed.size() < chunk) {
+                    break;
+                }
+            }
+            if (!deferred && remaining <= 0 && hasDuePendingSafely(deadlineNanos, clock)) {
+                deferred = true;
+            }
+        } catch (RuntimeException failure) {
+            if (!DbDeadlineSupport.isBudgetExhaustion(failure, deadlineNanos, clock)) {
+                throw failure;
+            }
+            deferred = true;
+        }
+        return new BoundedRevokeDrainResult(totalCompleted, deferred);
+    }
+
+    private boolean hasDuePendingSafely(long deadlineNanos, LongSupplier clock) {
+        if (DbDeadlineSupport.isExpired(deadlineNanos, clock)) {
+            return true;
+        }
+        try {
+            return revokeOutboxStore.hasDuePending(deadlineNanos, clock);
+        } catch (RuntimeException failure) {
+            if (DbDeadlineSupport.isBudgetExhaustion(failure, deadlineNanos, clock)) {
+                return true;
+            }
+            throw failure;
+        }
+    }
+
     /** 운영 복구: 영구 오류로 FAILED에 머문 revoke outbox 항목을 다시 PENDING으로 되돌린다. */
     public int requeueFailedRevokes() {
         return revokeOutboxStore.requeueAllFailed();
     }
 
     int dispatchRevokeEntries(List<AssetIndexRevokeOutboxStore.RevokeOutboxEntry> entries) {
+        return dispatchRevokeEntriesBounded(entries, Long.MAX_VALUE, 0L, null).completed();
+    }
+
+    BoundedRevokeDrainResult dispatchRevokeEntriesBounded(
+            List<AssetIndexRevokeOutboxStore.RevokeOutboxEntry> entries,
+            long deadlineNanos,
+            long commitReserveNanos,
+            LongSupplier clock) {
         if (entries == null || entries.isEmpty()) {
-            return 0;
+            return new BoundedRevokeDrainResult(0, false);
         }
         BrainIndexClient client = brainIndexClientProvider.getIfAvailable();
         if (client == null) {
-            return 0;
+            return new BoundedRevokeDrainResult(0, false);
         }
+        boolean bounded = DbDeadlineSupport.isBounded(deadlineNanos);
         int completed = 0;
-        for (AssetIndexRevokeOutboxStore.RevokeOutboxEntry entry : entries) {
+        boolean deferred = false;
+        for (int i = 0; i < entries.size(); i++) {
+            AssetIndexRevokeOutboxStore.RevokeOutboxEntry entry = entries.get(i);
             String claimToken = entry.leaseOwner();
             if (claimToken == null || claimToken.isBlank()) {
                 continue;
+            }
+            Duration timeoutOverride = null;
+            if (bounded && clock != null) {
+                long remainingWorkNanos = (deadlineNanos - commitReserveNanos) - clock.getAsLong();
+                if (remainingWorkNanos <= 0L) {
+                    List<Long> unprocessedIds = entries.subList(i, entries.size()).stream()
+                            .filter(e -> claimToken.equals(e.leaseOwner()))
+                            .map(AssetIndexRevokeOutboxStore.RevokeOutboxEntry::id)
+                            .toList();
+                    releaseRevokeLeasesSafely(unprocessedIds, claimToken, deadlineNanos, clock);
+                    deferred = true;
+                    break;
+                }
+                timeoutOverride = Duration.ofNanos(Math.max(1_000_000L, remainingWorkNanos));
             }
             BrainIndexWire.RevokeRequest request = new BrainIndexWire.RevokeRequest(
                     BrainIndexWire.CONTRACT_VERSION,
@@ -251,8 +352,10 @@ public class AssetIndexCoordinationService implements DisposableBean {
                     entry.jobId() != null ? entry.jobId().toString() : null,
                     entry.reason());
             try {
-                BrainIndexWire.RevokeResponse response = client.revoke(request);
-                boolean marked = revokeOutboxStore.markCompleted(entry.id(), claimToken);
+                BrainIndexWire.RevokeResponse response = timeoutOverride != null
+                        ? client.revoke(request, timeoutOverride)
+                        : client.revoke(request);
+                boolean marked = revokeOutboxStore.markCompleted(entry.id(), claimToken, deadlineNanos, clock);
                 if (marked) {
                     completed++;
                     log.info("[AssetIndex] Brain revoke 완료 - outboxId: {}, noteId: {}, assetId: {}, alreadyRevoked: {}, purgedPages: {}",
@@ -263,11 +366,22 @@ public class AssetIndexCoordinationService implements DisposableBean {
                             entry.id(), entry.assetId());
                 }
             } catch (BrainIndexCallException e) {
+                if (bounded && e.kind() == BrainIndexCallException.Kind.CALLER_BUDGET_EXCEEDED) {
+                    List<Long> unprocessedIds = entries.subList(i, entries.size()).stream()
+                            .filter(it -> claimToken.equals(it.leaseOwner()))
+                            .map(AssetIndexRevokeOutboxStore.RevokeOutboxEntry::id)
+                            .toList();
+                    releaseRevokeLeasesSafely(unprocessedIds, claimToken, deadlineNanos, clock);
+                    log.info("[AssetIndex] 유지보수 revoke 예산 마감으로 원격 오류 기록 없이 이월 - outboxId: {}, remaining: {}",
+                            entry.id(), unprocessedIds.size());
+                    deferred = true;
+                    break;
+                }
                 Duration backoff = computeBackoff(
                         properties.revokeRetryBackoff(), entry.attemptCount(), properties.revokeMaxBackoff());
                 if (e.isRetryable()) {
                     boolean recorded = revokeOutboxStore.recordTransientFailure(
-                            entry.id(), claimToken, e.safeErrorCode(), backoff);
+                            entry.id(), claimToken, e.safeErrorCode(), backoff, deadlineNanos, clock);
                     if (recorded) {
                         log.warn("[AssetIndex] Brain revoke 일시 실패 (PENDING 재시도 유지) - outboxId: {}, assetId: {}, attempt: {}, error: {}",
                                 entry.id(), entry.assetId(), entry.attemptCount() + 1, e.safeErrorCode());
@@ -276,7 +390,8 @@ public class AssetIndexCoordinationService implements DisposableBean {
                     }
                 } else {
                     boolean recorded = revokeOutboxStore.recordPermanentFailure(
-                            entry.id(), claimToken, e.safeErrorCode(), backoff, properties.revokeMaxAttempts());
+                            entry.id(), claimToken, e.safeErrorCode(), backoff, properties.revokeMaxAttempts(),
+                            deadlineNanos, clock);
                     if (recorded) {
                         log.warn("[AssetIndex] Brain revoke 비재시도 오류 - outboxId: {}, assetId: {}, attempt: {}, error: {}",
                                 entry.id(), entry.assetId(), entry.attemptCount() + 1, e.safeErrorCode());
@@ -285,14 +400,30 @@ public class AssetIndexCoordinationService implements DisposableBean {
                     }
                 }
             } catch (RuntimeException e) {
+                if (bounded && DbDeadlineSupport.isBudgetExhaustion(e, deadlineNanos, clock)) {
+                    deferred = true;
+                    break;
+                }
                 Duration backoff = computeBackoff(
                         properties.revokeRetryBackoff(), entry.attemptCount(), properties.revokeMaxBackoff());
-                revokeOutboxStore.recordTransientFailure(entry.id(), claimToken, "UNEXPECTED_ERROR", backoff);
+                revokeOutboxStore.recordTransientFailure(
+                        entry.id(), claimToken, "UNEXPECTED_ERROR", backoff, deadlineNanos, clock);
                 log.warn("[AssetIndex] Brain revoke 예기치 못한 오류 (PENDING 재시도 유지) - outboxId: {}, assetId: {}",
                         entry.id(), entry.assetId());
             }
         }
-        return completed;
+        return new BoundedRevokeDrainResult(completed, deferred);
+    }
+
+    private void releaseRevokeLeasesSafely(
+            List<Long> ids, String claimToken, long deadlineNanos, LongSupplier clock) {
+        try {
+            revokeOutboxStore.releaseLeases(ids, claimToken, deadlineNanos, clock);
+        } catch (RuntimeException failure) {
+            if (!DbDeadlineSupport.isBudgetExhaustion(failure, deadlineNanos, clock)) {
+                throw failure;
+            }
+        }
     }
 
     static String newClaimToken() {

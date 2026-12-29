@@ -1,6 +1,7 @@
 package com.proovy.domain.asset.repository;
 
 import com.proovy.domain.asset.entity.StorageCleanupOutbox;
+import org.springframework.data.domain.Pageable;
 import org.springframework.data.jpa.repository.JpaRepository;
 import org.springframework.data.jpa.repository.Modifying;
 import org.springframework.data.jpa.repository.Query;
@@ -16,6 +17,12 @@ public interface StorageCleanupOutboxRepository extends JpaRepository<StorageCle
            "AND (o.claimedUntil IS NULL OR o.claimedUntil <= :now) " +
            "ORDER BY o.id ASC")
     List<StorageCleanupOutbox> findDueItems(@Param("now") LocalDateTime now);
+
+    @Query("SELECT o FROM StorageCleanupOutbox o " +
+           "WHERE o.notBefore <= :now " +
+           "AND (o.claimedUntil IS NULL OR o.claimedUntil <= :now) " +
+           "ORDER BY o.id ASC")
+    List<StorageCleanupOutbox> findDueItems(@Param("now") LocalDateTime now, Pageable pageable);
 
     @Modifying(clearAutomatically = true, flushAutomatically = true)
     @Query("UPDATE StorageCleanupOutbox o " +

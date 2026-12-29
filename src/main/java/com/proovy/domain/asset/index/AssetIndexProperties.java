@@ -30,7 +30,8 @@ public record AssetIndexProperties(
         @DefaultValue("5s") Duration revokeRetryBackoff,
         @DefaultValue("5m") Duration revokeMaxBackoff,
         @DefaultValue("45s") Duration revokeLeaseTtl,
-        @DefaultValue("5s") Duration revokePollInterval) {
+        @DefaultValue("5s") Duration revokePollInterval,
+        @DefaultValue("true") boolean revokeRecoveryEnabled) {
 
     /** 운영 기본 Server 배치 HTTP 타임아웃(Brain 120s 스캔 마감 대비 60s 여유). */
     public static final Duration DEFAULT_BATCH_TIMEOUT = Duration.ofSeconds(180);
@@ -86,7 +87,8 @@ public record AssetIndexProperties(
                 Duration.ofSeconds(5),
                 Duration.ofMinutes(5),
                 Duration.ofSeconds(45),
-                Duration.ofSeconds(5));
+                Duration.ofSeconds(5),
+                true);
     }
 
     private static void requirePositive(Duration value, String name) {

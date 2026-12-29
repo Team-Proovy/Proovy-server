@@ -92,6 +92,29 @@ public class RunSnapshotFactory {
     }
 
     /**
+     * 사전 커밋 wake 예약 전(큐 호출 전) 읽기 전용 Note·첨부·Viewer Focus 유효성 검사.
+     * Note를 생성하거나 DB 상태를 변경하지 않으며, 잘못된 참조·타인 첨부는 {@link RunSnapshotRejectedException}으로 차단한다.
+     */
+    public void validateReferencesReadOnly(long userId, Long noteId, ConversationRunRequest request) {
+        List<UUID> attachmentIds = request.turnAttachmentIds() == null ? List.of()
+                : request.turnAttachmentIds().stream().map(UUID::fromString).toList();
+        if (noteId == null) {
+            if (!attachmentIds.isEmpty() || request.viewerFocus() != null) {
+                throw RunSnapshotRejectedException.referenceUnavailable();
+            }
+            return;
+        }
+        if (!sources.isActiveNoteOwnedBy(noteId, userId)) {
+            throw RunSnapshotRejectedException.noteUnavailable();
+        }
+        List<CurrentAttachment> current = assetFacts.currentAttachments(userId, noteId, attachmentIds);
+        requireCurrentAttachments(attachmentIds, current);
+        if (request.viewerFocus() != null) {
+            assetFacts.viewerAsset(userId, noteId, request.viewerFocus());
+        }
+    }
+
+    /**
      * @param runId   접수가 발급한 run ID
      * @param userId  인증된 사용자
      * @param noteId  요청 Note(새 Note면 같은 transaction에서 방금 만든 ID)

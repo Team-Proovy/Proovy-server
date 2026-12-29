@@ -69,7 +69,6 @@ class GcsLocalEmulatorHttpChainTest {
             GcsProperties props = new GcsProperties(
                     "local-project",
                     BUCKET,
-                    null,
                     emulator.baseUrl(),
                     15,
                     new LocalEmulator(true, "https://" + PUBLIC_HOST, null, pem, "local-signer@proovy.local"));

@@ -17,6 +17,16 @@ public interface GcsService {
     }
 
     /**
+     * GCS 목록 조회에 전달된 {@code pageToken}이 만료·무효로 확정된 경우에만 발생하는 예외.
+     * 일시적 네트워크/5xx/429 오류({@link BusinessException})와 구분해 커서 초기화 여부를 결정한다.
+     */
+    final class InvalidPageTokenException extends RuntimeException {
+        public InvalidPageTokenException(String message, Throwable cause) {
+            super(message, cause);
+        }
+    }
+
+    /**
      * 지정 prefix 아래 저장된 GCS 객체 메타데이터 목록을 조회한다 (지속적 고아 객체 대조용).
      */
     default List<ListedBlob> listObjects(String prefix) {

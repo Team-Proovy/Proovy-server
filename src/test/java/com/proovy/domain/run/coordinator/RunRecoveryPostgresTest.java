@@ -65,7 +65,10 @@ import org.springframework.transaction.support.TransactionTemplate;
         "proovy.subscription.auto-renew-fixed-delay-ms=3600000",
         "proovy.brain.auth.mode=shared-token",
         "proovy.brain.auth.shared-token=t185-shared-token",
-        "proovy.brain.stream-idle-timeout=3s",
+        "proovy.brain.request-timeout=700ms",
+        "proovy.brain.first-status-timeout=2500ms",
+        "proovy.brain.stream-first-frame-timeout=3s",
+        "proovy.brain.stream-idle-timeout=1500ms",
         "proovy.run.coordinator.enabled=true",
         "proovy.run.coordinator.instance-id=t185-coordinator",
         "proovy.run.coordinator.max-concurrent-runs=2",
@@ -299,6 +302,30 @@ class RunRecoveryPostgresTest {
         // 인수 한도를 넘은 run은 max-status-checks(2)가 아니라 한 번만 조회한다
         assertThat(brain.statusCalls(run.runId().toString())).isEqualTo(1);
         assertThat(brain.deliveries(run.requestId())).hasSize(1);
+        assertThat(compensations(run.requestId())).isEqualTo(1);
+        assertThat(credits(user)).isEqualTo(DAILY_CREDITS);
+    }
+
+    @Test
+    void coldBrainFirstStatusDuringRecoveryAndFinalCheckSettlesStoredTerminalWithoutResend() {
+        long user = newUser();
+        RunAdmission run = admit(user, Step.HOLD);
+        // FINAL_CHECK(인수 한도 도달: status 1회만 허용)에서도 첫 status가 일반 request-timeout(700ms)을 넘는
+        // cold Brain 기동 지연(1100ms < first-status-timeout 2500ms)을 버텨 저장 terminal을 한 번에 확정한다.
+        String fence = interruptByRestart(run, StatusMode.TERMINAL, () -> {
+            brain.delayFirstStatus(run.requestId(), Duration.ofMillis(1100));
+            jdbc.update("UPDATE ai_runs SET recovery_count = 2 WHERE run_id = ?", run.runId());
+        });
+
+        awaitStatus(run.runId(), "COMPLETED");
+
+        assertThat(brain.statusCalls(run.runId().toString())).isEqualTo(1);
+        assertThat(brain.deliveries(run.requestId())).hasSize(1);
+        Map<String, Object> row = runRow(run.runId());
+        assertThat(row.get("attempt")).isEqualTo(1);
+        assertThat(row.get("fence_token")).isEqualTo(fence);
+        assertThat(row.get("recovery_count")).isEqualTo(3);
+        assertThat(eventCount(run.runId(), "run.completed")).isEqualTo(1);
         assertThat(compensations(run.requestId())).isEqualTo(1);
         assertThat(credits(user)).isEqualTo(DAILY_CREDITS);
     }

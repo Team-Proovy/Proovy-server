@@ -5,14 +5,13 @@ import org.springframework.boot.context.properties.bind.DefaultValue;
 
 /**
  * {@code gcs.*} 스토리지 설정.
- * 기본값({@code gcs.local-emulator.enabled=false})에서는 기존 운영 GCS + ADC/SA JSON 경로를 그대로 유지하며,
+ * 기본값({@code gcs.local-emulator.enabled=false})에서는 Cloud Run 서비스 계정 ADC 경로를 사용하며,
  * 로컬 에뮬레이터·오프라인 RSA V4 서명은 명시적 opt-in 시에만 활성화된다.
  */
 @ConfigurationProperties(prefix = "gcs")
 public record GcsProperties(
         String projectId,
         @DefaultValue("proovy-assets-dev") String bucket,
-        String credentialsJson,
         String endpoint,
         @DefaultValue("15") int readUrlTtlMinutes,
         LocalEmulator localEmulator) {

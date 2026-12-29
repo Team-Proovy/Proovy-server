@@ -76,6 +76,27 @@ public interface UserPlanRepository extends JpaRepository<UserPlan, Long> {
     @Lock(LockModeType.PESSIMISTIC_WRITE)
     @Query("""
             SELECT up FROM UserPlan up
+            WHERE up.user.id = :userId
+              AND up.isActive = true
+              AND up.canceledAt IS NULL
+              AND up.expiredAt IS NOT NULL
+              AND up.expiredAt <= :now
+              AND up.planType != 'FREE'
+            ORDER BY up.expiredAt ASC, up.id ASC
+            """)
+    List<UserPlan> findDueAutoRenewByUserIdForUpdate(
+            @Param("userId") Long userId,
+            @Param("now") LocalDateTime now,
+            Pageable pageable
+    );
+
+    default Optional<UserPlan> findDueAutoRenewByUserIdForUpdate(Long userId, LocalDateTime now) {
+        return findDueAutoRenewByUserIdForUpdate(userId, now, PageRequest.of(0, 1)).stream().findFirst();
+    }
+
+    @Lock(LockModeType.PESSIMISTIC_WRITE)
+    @Query("""
+            SELECT up FROM UserPlan up
             WHERE up.isActive = true
               AND up.canceledAt IS NOT NULL
               AND up.expiredAt IS NOT NULL
